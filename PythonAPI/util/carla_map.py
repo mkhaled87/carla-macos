@@ -86,6 +86,20 @@ try:
         import_and_pack_osm_3d_models,
         save_osm_3d_models_manifest,
     )
+    from Util.MapBuilder.osm_bridges import (
+        BridgeQuayConfig,
+        generate_bridges_and_quays_layers,
+    )
+    from Util.MapBuilder.osm_railways import (
+        RailwayConfig,
+        extract_elevated_railway_corridors,
+        generate_railways_layers,
+        point_under_elevated_railway,
+    )
+    from Util.MapBuilder.osm_elevation import (
+        ElevationModel,
+        read_xodr_elevation_datum,
+    )
     from Util.MapBuilder.osm_hdlm_xodr import (
         convert_hdlm_osm_to_xodr,
         generate_hdlm_stop_line_meshes,
@@ -183,6 +197,7 @@ try:
         generate_traffic_signs_texture_atlas,
         generate_traffic_signs_mesh,
         inject_traffic_signs_into_opendrive,
+        sanitize_opendrive_signals_off_driving_lanes,
         generate_traffic_sign_obstacle_geometry,
         audit_traffic_sign_metrics,
         save_traffic_signs_manifest,
@@ -219,6 +234,20 @@ except ImportError:
         find_overlapping_building_way_ids,
         import_and_pack_osm_3d_models,
         save_osm_3d_models_manifest,
+    )
+    from osm_bridges import (
+        BridgeQuayConfig,
+        generate_bridges_and_quays_layers,
+    )
+    from osm_railways import (
+        RailwayConfig,
+        extract_elevated_railway_corridors,
+        generate_railways_layers,
+        point_under_elevated_railway,
+    )
+    from osm_elevation import (
+        ElevationModel,
+        read_xodr_elevation_datum,
     )
     from osm_hdlm_xodr import (
         convert_hdlm_osm_to_xodr,
@@ -317,6 +346,7 @@ except ImportError:
         generate_traffic_signs_texture_atlas,
         generate_traffic_signs_mesh,
         inject_traffic_signs_into_opendrive,
+        sanitize_opendrive_signals_off_driving_lanes,
         generate_traffic_sign_obstacle_geometry,
         audit_traffic_sign_metrics,
         save_traffic_signs_manifest,
@@ -860,8 +890,31 @@ def cmd_build(args: argparse.Namespace) -> int:
     m3d_res: dict[str, Any] | None = None
     m3d_found_manifest: Path | None = None
 
+    elevation_model: ElevationModel | None = None
     if osm_path:
-        project_lat_lon = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml_content)
+        base_project_lat_lon = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml_content)
+        try:
+            xodr_z_ref = read_xodr_elevation_datum(xodr_xml_content)
+            elevation_model = ElevationModel.from_osm(
+                osm_path,
+                project_xy_fn=lambda lat, lon: base_project_lat_lon(lat, lon)[:2],
+                z_ref_override=xodr_z_ref,
+            )
+            if elevation_model.has_elevation:
+                print(
+                    f"[carla-map] 3D Elevation DEM active (datum={elevation_model.z_ref:.2f}m, "
+                    f"road Z=[{elevation_model.min_z:+.2f}, {elevation_model.max_z:+.2f}]m, "
+                    f"water Z={elevation_model.water_z:+.2f}m)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: 3D elevation model notice: {exc}")
+            elevation_model = None
+
+        project_lat_lon = make_lat_lon_projector(
+            carla_map=carla_map,
+            xodr_xml=xodr_xml_content,
+            elevation_fn=(elevation_model.sample_ground_z if (elevation_model and elevation_model.has_elevation) else None),
+        )
 
         # 3b. Ingest OSM-referenced 3D landmark models (node/way `3d:model` / `model` tags)
         osm_3d_cfg = recipe_dict.get("osm_3d_models", {"enabled": True})
@@ -1002,6 +1055,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                             textures_dir=bundle_dir / "Textures",
                             region_theme=osm_bldgs_cfg.get("region_theme"),
                             use_pbr_facades=osm_bldgs_cfg.get("use_pbr_facades", True),
+                            elevation_model=elevation_model,
                         )
                         total_b_verts = 0
                         total_b_tris = 0
@@ -1098,6 +1152,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                 subbase_margin=subbase_margin,
                 walkways=terrain_walkways,
                 carla_map=carla_map,
+                elevation_model=elevation_model,
+                textures_dir=bundle_dir / "Textures",
             )
 
             for cat_name, t_layer in terrain_layers.items():
@@ -1116,19 +1172,119 @@ def cmd_build(args: argparse.Namespace) -> int:
                     uvs=t_layer["uvs"],
                 )
 
-                layers.append({
+                t_entry: dict[str, Any] = {
                     "name": t_layer["name"],
                     "mesh_file": cmesh_filename,
                     "semantic_label": t_layer["semantic_label"],
                     "material_preset": t_layer["material_preset"],
                     "enable_collision": t_layer["enable_collision"],
-                })
+                }
+                if t_layer.get("material_params"):
+                    t_entry["material_params"] = dict(t_layer["material_params"])
+                layers.append(t_entry)
 
                 if cat_name in ("plaza", "walkways", "unpaved_walkways", "grass", "subbase"):
                     mat_tag = "sidewalk" if cat_name in ("plaza", "walkways", "unpaved_walkways") else "grass"
                     walkable_surfaces.append((t_verts, t_tris, mat_tag))
 
                 print(f"[carla-map] Generated terrain layer '{t_layer['name']}': {len(t_verts)} vertices, {len(t_tris)} triangles (preset: {t_layer['material_preset']}).")
+
+            # 4c. 3D Road Bridges, Footbridges, Guardrails & River Quay Walls
+            osm_bridges_cfg = recipe_dict.get("osm_bridges", {"enabled": True})
+            if osm_bridges_cfg.get("enabled", True) and carla_map is not None:
+                try:
+                    br_layers = generate_bridges_and_quays_layers(
+                        osm_path,
+                        carla_map=carla_map,
+                        xodr_xml=xodr_xml_content,
+                        project_xy_fn=lambda lat, lon: project_lat_lon(lat, lon)[:2],
+                        elevation_model=elevation_model,
+                        textures_dir=bundle_dir / "Textures",
+                        config=BridgeQuayConfig(),
+                    )
+                    for b_key in ("structure", "railings"):
+                        bl = br_layers.get(b_key)
+                        if not bl or not bl.get("vertices"):
+                            continue
+                        b_cmesh = bundle_dir / bl["mesh_file"]
+                        write_cmesh_file(
+                            b_cmesh,
+                            vertices=bl["vertices"],
+                            triangles=bl["triangles"],
+                            normals=bl["normals"],
+                            uvs=bl["uvs"],
+                        )
+                        b_entry: dict[str, Any] = {
+                            "name": bl["name"],
+                            "mesh_file": bl["mesh_file"],
+                            "semantic_label": bl["semantic_label"],
+                            "material_preset": bl["material_preset"],
+                            "enable_collision": bool(bl.get("enable_collision", True)),
+                        }
+                        if "material_params" in bl:
+                            b_entry["material_params"] = dict(bl["material_params"])
+                        layers.append(b_entry)
+                        if b_key == "structure":
+                            obstacle_surfaces.append((bl["vertices"], bl["triangles"]))
+                    bm = br_layers.get("metrics", {})
+                    print(
+                        f"[carla-map] Generated bridges & river quays: "
+                        f"{bm.get('road_bridge_spans', 0)} road bridge spans, "
+                        f"{bm.get('piers_and_abutments', 0)} piers/abutments, "
+                        f"{bm.get('footbridges', 0)} footbridges, "
+                        f"{bm.get('quay_walls_length_m', 0.0):.0f}m quay walls."
+                    )
+                except Exception as exc:
+                    print(f"[carla-map] Warning: Bridges/quays generation notice: {exc}")
+
+            # 4d. 3D Railways & Elevated Viaducts
+            osm_railways_cfg = recipe_dict.get("osm_railways", {"enabled": True})
+            if osm_railways_cfg.get("enabled", True):
+                try:
+                    rw_layers = generate_railways_layers(
+                        osm_path,
+                        carla_map=carla_map,
+                        project_xy_fn=lambda lat, lon: project_lat_lon(lat, lon)[:2],
+                        elevation_model=elevation_model,
+                        textures_dir=bundle_dir / "Textures",
+                        config=RailwayConfig(),
+                    )
+                    for r_key in ("viaduct", "ballast", "sleepers", "rails"):
+                        rl = rw_layers.get(r_key)
+                        if not rl or not rl.get("vertices"):
+                            continue
+                        r_cmesh = bundle_dir / rl["mesh_file"]
+                        write_cmesh_file(
+                            r_cmesh,
+                            vertices=rl["vertices"],
+                            triangles=rl["triangles"],
+                            normals=rl["normals"],
+                            uvs=rl["uvs"],
+                        )
+                        r_entry: dict[str, Any] = {
+                            "name": rl["name"],
+                            "mesh_file": rl["mesh_file"],
+                            "semantic_label": rl["semantic_label"],
+                            "material_preset": rl["material_preset"],
+                            "enable_collision": bool(rl.get("enable_collision", False)),
+                        }
+                        if "material_params" in rl:
+                            r_entry["material_params"] = dict(rl["material_params"])
+                        layers.append(r_entry)
+                        if r_key == "viaduct":
+                            obstacle_surfaces.append((rl["vertices"], rl["triangles"]))
+                    rm = rw_layers.get("metrics", {})
+                    if rm.get("elevated_ways", 0) or rm.get("ground_ways", 0):
+                        print(
+                            f"[carla-map] Generated 3D railways: "
+                            f"{rm.get('elevated_ways', 0)} elevated viaducts, "
+                            f"{rm.get('ground_ways', 0)} ground tracks, "
+                            f"{rm.get('total_length_m', 0.0):.0f}m total, "
+                            f"{rm.get('piers', 0)} piers, "
+                            f"{rm.get('catenary_masts', 0)} catenary masts."
+                        )
+                except Exception as exc:
+                    print(f"[carla-map] Warning: Railways generation notice: {exc}")
 
     # -------------------------------------------------------------------------
     # 5b. OSM Pedestrian Crosswalks, Zebra Markings & Tactile Paving
@@ -1145,7 +1301,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             carla_map=carla_map,
         )
         if crosswalk_items:
-            cw_meshes = generate_crosswalk_meshes(crosswalk_items, z_offset=0.035)
+            cw_meshes = generate_crosswalk_meshes(crosswalk_items, z_offset=0.035, carla_map=carla_map)
 
             # Zebra stripes layer
             z_layer = cw_meshes.get("zebra_stripes")
@@ -2007,18 +2163,27 @@ def cmd_build(args: argparse.Namespace) -> int:
     if osm_path and not no_lighting:
         building_polys_for_lighting = list(ground_building_polys)
 
+        elev_rail_corridors = extract_elevated_railway_corridors(
+            osm_path, lambda lat, lon: project_lat_lon(lat, lon)[:2]
+        )
         osm_lamps = extract_osm_street_lamps(
             osm_path,
             project_coord_fn=project_lat_lon,
             carla_map=carla_map,
             building_polygons=building_polys_for_lighting,
         )
+        if elev_rail_corridors:
+            osm_lamps = [
+                l for l in osm_lamps
+                if not point_under_elevated_railway(l.location[0], l.location[1], elev_rail_corridors, half_width_m=3.6)
+            ]
         synth_lamps = synthesize_procedural_street_lamps(
             carla_map,
             existing_lamps=osm_lamps,
             building_polygons=building_polys_for_lighting,
             spacing=20.0,
             min_dist_existing=13.0,
+            elevated_railway_corridors=elev_rail_corridors,
         )
         street_lamps = osm_lamps + synth_lamps
         print(f"[carla-map] Extracted {len(osm_lamps)} OSM street lamps and synthesized {len(synth_lamps)} procedural lamps.")
@@ -2049,6 +2214,13 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         if traffic_signals:
             modified_xodr = inject_signals_into_opendrive(xodr_xml_content, traffic_signals)
+            modified_xodr, san_stats = sanitize_opendrive_signals_off_driving_lanes(modified_xodr)
+            if san_stats.get("nudged") or san_stats.get("dropped"):
+                print(
+                    f"[carla-map] Sanitized OpenDRIVE signals off driving lanes: "
+                    f"{san_stats['nudged']} nudged, {san_stats['dropped']} dropped, "
+                    f"{san_stats['remaining']} remaining overlaps."
+                )
             final_xodr_path.write_text(modified_xodr, encoding="utf-8")
             xodr_xml_content = modified_xodr
             try:

@@ -1205,6 +1205,7 @@ def extrude_building_mesh_multislot(
     roof_shape: str = "flat",
     roof_height: float | None = None,
     roof_orientation: str = "",
+    foundation_depth_m: float = 0.0,
 ) -> dict[str, tuple[list[tuple[float, float, float]], list[tuple[int, int, int]], list[tuple[float, float, float]], list[tuple[float, float]]]]:
     """
     Extrudes a 2D polygonal footprint into separate vertical facade walls, 3D roof
@@ -1300,10 +1301,14 @@ def extrude_building_mesh_multislot(
             eff_eave_h = eff_top_h
 
     # -------------------------------------------------------------------------
-    # 2. Extrude Vertical Facade Walls (from z_bottom to z_eave)
+    # 2. Extrude Vertical Facade Walls (from z_wall_bottom to z_eave)
     # -------------------------------------------------------------------------
-    if z_eave - z_bottom > 0.05:
-        v0 = -eff_min_h / uv_floor_height
+    # Extend ground-level buildings slightly below base_z when foundation_depth_m > 0
+    # so sloped terrain never reveals a gap under the downhill facade.
+    eff_found = float(foundation_depth_m) if (eff_min_h <= 0.05 and foundation_depth_m > 0.0) else 0.0
+    z_wall_bottom = z_bottom - eff_found
+    if z_eave - z_wall_bottom > 0.05:
+        v0 = -(eff_min_h - eff_found) / uv_floor_height
         v1 = -eff_eave_h / uv_floor_height
         for i in range(n):
             j = (i + 1) % n
@@ -1323,8 +1328,8 @@ def extrude_building_mesh_multislot(
             nz = 0.0
 
             v_base = len(wall_verts)
-            v_bl = (p0[0], p0[1], z_bottom)
-            v_br = (p1[0], p1[1], z_bottom)
+            v_bl = (p0[0], p0[1], z_wall_bottom)
+            v_br = (p1[0], p1[1], z_wall_bottom)
             v_tr = (p1[0], p1[1], z_eave)
             v_tl = (p0[0], p0[1], z_eave)
 
@@ -2023,6 +2028,7 @@ def build_osm_buildings_multislot_layers(
     region_theme: str | None = None,
     center_lat_lon: tuple[float, float] | None = None,
     use_pbr_facades: bool = True,
+    elevation_model: Any = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Builds separated, multi-slot architectural layers from OSM building footprints.
@@ -2198,6 +2204,9 @@ def build_osm_buildings_multislot_layers(
         else {}
     )
 
+    has_3d_elev = elevation_model is not None and getattr(elevation_model, "has_elevation", False)
+    found_depth = 2.2 if has_3d_elev else 0.0
+
     prepared: list[tuple[Any, float, float, list[tuple[float, float]], float, dict[str, Any], dict[str, Any]]] = []
     for fp in footprints:
         min_height = parse_building_min_height(fp.tags, level_height)
@@ -2211,6 +2220,10 @@ def build_osm_buildings_multislot_layers(
             xyz = project_coord_fn(lat, lon)
             local_coords.append((xyz[0], xyz[1]))
             base_z = xyz[2]
+        if has_3d_elev and local_coords:
+            cx_b = sum(p[0] for p in local_coords) / len(local_coords)
+            cy_b = sum(p[1] for p in local_coords) / len(local_coords)
+            base_z = float(elevation_model.sample_building_z(fp.osm_id, cx_b, cy_b))
 
         if pbr_mode:
             wall_key, roof_key = classify_building_archetype(fp.tags, fp.osm_id, height, theme=resolved_theme)
@@ -2307,6 +2320,7 @@ def build_osm_buildings_multislot_layers(
                         uv_floor_height=tile_v,
                         include_roof=False,
                         uv_anchor_xy=uv_anc,
+                        foundation_depth_m=found_depth,
                     )
                     append_geometry(target_wall, *p_slots["walls"])
                     append_geometry(layer_defs["soffits"], *p_slots["soffits"])
@@ -2344,6 +2358,7 @@ def build_osm_buildings_multislot_layers(
                         roof_shape=roof_shape,
                         roof_height=roof_h_val,
                         roof_orientation=roof_orient,
+                        foundation_depth_m=found_depth,
                     )
                     append_geometry(target_wall, *p_slots["walls"])
                     append_geometry(target_roof, *p_slots["roofs"])
@@ -2363,6 +2378,7 @@ def build_osm_buildings_multislot_layers(
             roof_shape=roof_shape,
             roof_height=roof_h_val,
             roof_orientation=roof_orient,
+            foundation_depth_m=found_depth,
         )
 
         wall_v, wall_t, wall_n, wall_uv = slots["walls"]

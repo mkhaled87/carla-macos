@@ -199,6 +199,38 @@ def generate_osm_vegetation_placements(
                 return True
         return False
 
+    # Extract bridge corridors & water polygons so trees/bushes never spawn on bridge decks or in rivers
+    _bridge_lines: list[list[tuple[float, float]]] = []
+    _water_polys: list[list[tuple[float, float]]] = []
+    try:
+        try:
+            from Util.MapBuilder.osm_bridges import extract_bridge_exclusion_zones, point_on_bridge_or_water
+        except ImportError:
+            from osm_bridges import extract_bridge_exclusion_zones, point_on_bridge_or_water
+
+        def _proj_xy_veg(lat: float, lon: float) -> tuple[float, float]:
+            if project_coord_fn is not None:
+                p = project_coord_fn(lat, lon)
+                return (float(p[0]), float(p[1]))
+            if carla_map is not None:
+                loc = carla_map.geolocation_to_transform(carla.GeoLocation(lat, lon, 0.0))
+                return (float(loc.x), float(loc.y))
+            return (lon * 1000.0, lat * 1000.0)
+
+        _bridge_lines, _water_polys = extract_bridge_exclusion_zones(osm_file, _proj_xy_veg)
+    except Exception:
+        point_on_bridge_or_water = None  # type: ignore
+
+    _elev_rail_corridors: list[list[tuple[float, float]]] = []
+    try:
+        try:
+            from Util.MapBuilder.osm_railways import extract_elevated_railway_corridors, point_under_elevated_railway
+        except ImportError:
+            from osm_railways import extract_elevated_railway_corridors, point_under_elevated_railway
+        _elev_rail_corridors = extract_elevated_railway_corridors(osm_file, _proj_xy_veg)
+    except Exception:
+        point_under_elevated_railway = None  # type: ignore
+
     # Asset transforms buckets
     asset_transforms: dict[str, list[dict[str, Any]]] = {}
     obstacle_surfaces: list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
@@ -206,6 +238,12 @@ def generate_osm_vegetation_placements(
     bushes_meta: list[dict[str, Any]] = []
 
     def add_instance(asset_path: str, x: float, y: float, z: float, yaw: float, scale: float, is_bush: bool = False) -> None:
+        if (_bridge_lines or _water_polys) and point_on_bridge_or_water is not None:
+            if point_on_bridge_or_water(x, y, _bridge_lines, _water_polys, bridge_half_width_m=15.0):
+                return
+        if not is_bush and _elev_rail_corridors and point_under_elevated_railway is not None:
+            if point_under_elevated_railway(x, y, _elev_rail_corridors, half_width_m=3.8):
+                return
         if asset_path not in asset_transforms:
             asset_transforms[asset_path] = []
         asset_transforms[asset_path].append({

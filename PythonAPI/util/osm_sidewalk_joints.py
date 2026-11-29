@@ -1378,6 +1378,7 @@ def generate_junction_fill_mesh(
     road_quads: dict[int, list[list[tuple[float, float]]]] = defaultdict(list)
     road_endpoints: dict[int, list[tuple[float, float]]] = defaultdict(list)
     road_z_avg: dict[int, float] = {}
+    road_xyz_samples: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
 
     def _sample_lane_quads(rid: int, step_m: float = 1.5) -> None:
         rlen = road_len.get(rid, 0.0)
@@ -1411,6 +1412,7 @@ def generate_junction_fill_mesh(
                 yaw = math.radians(w.transform.rotation.yaw)
                 px, py = -math.sin(yaw), math.cos(yaw)
                 pts.append((loc.x, loc.y, px, py, 0.5 * w.lane_width))
+                road_xyz_samples[rid].append((loc.x, loc.y, loc.z))
                 z_sum += loc.z
                 z_cnt += 1
             if len(pts) < 2:
@@ -1518,9 +1520,11 @@ def generate_junction_fill_mesh(
         corr_quads: list[list[tuple[float, float]]] = []
         corr_ends: list[tuple[float, float]] = []
         z_vals: list[float] = []
+        junc_xyz: list[tuple[float, float, float]] = []
         for crid in crids:
             corr_quads.extend(road_quads.get(crid, ()))
             corr_ends.extend(road_endpoints.get(crid, ()))
+            junc_xyz.extend(road_xyz_samples.get(crid, ()))
             if crid in road_z_avg:
                 z_vals.append(road_z_avg[crid])
         if not corr_quads:
@@ -1589,8 +1593,28 @@ def generate_junction_fill_mesh(
         k3 = np.ones((3, 3), dtype=np.uint8)
         fill_mask = (fill_mask | (cv2.dilate(fill_mask, k3) & blocked)).astype(np.uint8)
 
-        # Emit indexed grid mesh with skyward UE CW winding and world-aligned UVs
+        # Emit indexed grid mesh with skyward UE CW winding, tilted-plane 3D elevation, and world-aligned UVs
         base_z = (sum(z_vals) / len(z_vals) if z_vals else 0.0) + z_offset_m
+        plane_c0, plane_c1, plane_c2, plane_mx, plane_my = base_z, 0.0, 0.0, 0.0, 0.0
+        if len(junc_xyz) >= 3:
+            pts_arr = np.array(junc_xyz, dtype=np.float64)
+            z_span_j = float(pts_arr[:, 2].max() - pts_arr[:, 2].min())
+            if z_span_j > 0.01:
+                plane_mx = float(pts_arr[:, 0].mean())
+                plane_my = float(pts_arr[:, 1].mean())
+                A = np.column_stack([
+                    np.ones(len(pts_arr)),
+                    pts_arr[:, 0] - plane_mx,
+                    pts_arr[:, 1] - plane_my,
+                ])
+                try:
+                    coeffs, _, _, _ = np.linalg.lstsq(A, pts_arr[:, 2], rcond=None)
+                    if abs(coeffs[1]) <= 0.15 and abs(coeffs[2]) <= 0.15:
+                        plane_c0 = float(coeffs[0]) + z_offset_m
+                        plane_c1 = float(coeffs[1])
+                        plane_c2 = float(coeffs[2])
+                except Exception:
+                    pass
         ys_idx, xs_idx = np.nonzero(fill_mask)
         if len(xs_idx) == 0:
             continue
@@ -1604,8 +1628,9 @@ def generate_junction_fill_mesh(
                 return vi
             vx = x0 + gx * res_m
             vy = y0 + gy * res_m
+            vz = plane_c0 + plane_c1 * (vx - plane_mx) + plane_c2 * (vy - plane_my)
             vi = len(all_verts)
-            all_verts.append((vx, vy, base_z))
+            all_verts.append((vx, vy, vz))
             all_norms.append((0.0, 0.0, 1.0))
             all_uvs.append((vx * 0.25, vy * 0.25))
             v_map[key] = vi

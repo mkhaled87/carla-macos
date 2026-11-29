@@ -2060,3 +2060,196 @@ def save_traffic_signs_manifest(
     }
 
     manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def sanitize_opendrive_signals_off_driving_lanes(
+    xodr_xml: str,
+    carla_map: Any = None,
+    min_clearance_m: float = 0.35,
+    max_passes: int = 2,
+) -> tuple[str, dict[str, int]]:
+    """
+    Post-processes OpenDRIVE `<signal>` elements (both traffic lights and traffic signs)
+    so no landmark's physical pole sits inside ANY OpenDRIVE driving lane (including
+    crossing/merging adjacent roads or junction mouths near `s=0` / `s=L`).
+
+    Runs up to `max_passes` iterations (to converge on curved roads) and returns
+    `(updated_xodr_xml, {"checked": N, "nudged": M, "dropped": K, "remaining": R})`.
+    """
+    cur_xml = xodr_xml
+    cur_map = carla_map
+    tot_checked = 0
+    tot_nudged = 0
+    tot_dropped = 0
+    remaining = 0
+    for _pass in range(max(1, max_passes)):
+        cur_xml, st = _sanitize_opendrive_signals_single_pass(
+            cur_xml, carla_map=cur_map, min_clearance_m=min_clearance_m
+        )
+        cur_map = None  # re-parse updated XML on pass 2 if needed
+        tot_checked = st["checked"]
+        tot_nudged += st["nudged"]
+        tot_dropped += st["dropped"]
+        remaining = st["remaining"]
+        if remaining == 0 or (st["nudged"] == 0 and st["dropped"] == 0):
+            break
+    return cur_xml, {
+        "checked": tot_checked,
+        "nudged": tot_nudged,
+        "dropped": tot_dropped,
+        "remaining": remaining,
+    }
+
+
+def _sanitize_opendrive_signals_single_pass(
+    xodr_xml: str,
+    carla_map: Any = None,
+    min_clearance_m: float = 0.35,
+) -> tuple[str, dict[str, int]]:
+    """
+    Post-processes OpenDRIVE `<signal>` elements (both traffic lights and traffic signs)
+    so no landmark's physical pole sits inside ANY OpenDRIVE driving lane (including
+    crossing/merging adjacent roads or junction mouths near `s=0` / `s=L`).
+
+    For each offending signal:
+      1. Nudges `s` slightly inward along its host corridor and/or nudges `t` slightly
+         further outward onto the sidewalk until clear of ALL driving lanes.
+      2. Only drops a synthetic procedural sign if its entire short host road is enclosed
+         by crossing driving lanes with no clear sidewalk position.
+
+    Returns `(updated_xodr_xml, {"checked": N, "nudged": M, "dropped": K, "remaining": R})`.
+    """
+    if carla is None:
+        return xodr_xml, {"checked": 0, "nudged": 0, "dropped": 0, "remaining": 0}
+
+    cmap = carla_map if carla_map is not None else carla.Map("sanitize_check", xodr_xml)
+    root = ET.fromstring(xodr_xml)
+
+    roads_by_id: dict[int, tuple[ET.Element, float]] = {}
+    sig_elem_by_id: dict[str, tuple[int, ET.Element, ET.Element]] = {}
+    for road in root.findall("road"):
+        rid = int(road.get("id", "-1"))
+        rlen = float(road.get("length", "0.0") or "0.0")
+        roads_by_id[rid] = (road, rlen)
+        sigs = road.find("signals")
+        if sigs is None:
+            continue
+        for sig in sigs.findall("signal"):
+            sid = sig.get("id", "")
+            if sid:
+                sig_elem_by_id[sid] = (rid, sigs, sig)
+
+    def _overlaps_driving(loc: Any) -> bool:
+        if cmap.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Driving) is not None:
+            return True
+        if min_clearance_m > 0.0:
+            wp_d = cmap.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+            if wp_d is not None:
+                d = math.hypot(loc.x - wp_d.transform.location.x, loc.y - wp_d.transform.location.y)
+                if d < (0.5 * float(wp_d.lane_width) + min_clearance_m):
+                    return True
+        return False
+
+    lms = cmap.get_all_landmarks()
+    nudged = 0
+    dropped = 0
+    remaining = 0
+
+    for lm in lms:
+        loc = lm.transform.location
+        if not _overlaps_driving(loc):
+            continue
+        rec = sig_elem_by_id.get(str(lm.id))
+        if rec is None:
+            remaining += 1
+            continue
+        rid, sigs_elem, sig_elem = rec
+        _road_el, rlen = roads_by_id.get(rid, (None, 0.0))
+        cur_s = float(sig_elem.get("s", "0.0") or "0.0")
+        cur_t = float(sig_elem.get("t", "0.0") or "0.0")
+        t_sign = -1.0 if cur_t < 0.0 else 1.0
+
+        # Find a reference driving lane on host road to compute exact world frame along s
+        ref_wp = cmap.get_waypoint_xodr(rid, -1 if cur_t < 0 else 1, max(0.05, min(cur_s, max(0.05, rlen - 0.05))))
+        if ref_wp is None:
+            for lid_try in (-1, 1, -2, 2, -3, 3):
+                ref_wp = cmap.get_waypoint_xodr(rid, lid_try, max(0.05, min(cur_s, max(0.05, rlen - 0.05))))
+                if ref_wp is not None:
+                    break
+
+        # Build candidate (s_cand, t_cand) offsets: nudge inward from road ends first, then outward in t
+        s_deltas = (
+            [0.0, 1.5, 3.0, 5.0, 8.0, 12.0, -1.5, -3.0]
+            if cur_s < 0.5 * rlen
+            else [0.0, -1.5, -3.0, -5.0, -8.0, -12.0, 1.5, 3.0]
+        )
+        t_deltas = (0.0, 0.6, 1.2, 1.8, -0.5)
+
+        fixed = False
+        if ref_wp is not None and rlen > 0.2:
+            # Estimate host road centerline tangent & normal from reference waypoint
+            base_loc = loc
+            base_yaw = math.radians(ref_wp.transform.rotation.yaw)
+            # In OpenDRIVE, +s direction matches lane_id < 0 yaw (and opposite of lane_id > 0 yaw)
+            s_dir = 1.0 if int(ref_wp.lane_id) < 0 else -1.0
+            fwd_x = math.cos(base_yaw) * s_dir
+            fwd_y = math.sin(base_yaw) * s_dir
+            # +t is LEFT of +s in OpenDRIVE = (fwd_y, -fwd_x) in CARLA LH (Y-right)
+            left_x = fwd_y
+            left_y = -fwd_x
+
+            for dt in t_deltas:
+                for ds in s_deltas:
+                    if dt == 0.0 and ds == 0.0:
+                        continue
+                    s_cand = max(0.05, min(rlen - 0.05, cur_s + ds))
+                    if abs(s_cand - cur_s) < 1e-3 and dt == 0.0:
+                        continue
+                    t_cand = cur_t + t_sign * dt
+                    # Re-evaluate world position at (s_cand, t_cand)
+                    w_c = cmap.get_waypoint_xodr(rid, int(ref_wp.lane_id), s_cand)
+                    if w_c is not None:
+                        # Offset from base_loc by delta along exact road geometry + lateral dt
+                        ds_actual = s_cand - cur_s
+                        cand_loc = carla.Location(
+                            x=base_loc.x + ds_actual * fwd_x + (t_sign * dt) * left_x,
+                            y=base_loc.y + ds_actual * fwd_y + (t_sign * dt) * left_y,
+                            z=w_c.transform.location.z,
+                        )
+                        if not _overlaps_driving(cand_loc):
+                            sig_elem.set("s", f"{s_cand:.2f}")
+                            sig_elem.set("t", f"{t_cand:.2f}")
+                            nudged += 1
+                            fixed = True
+                            break
+                if fixed:
+                    break
+
+        if not fixed:
+            # Drop only synthetic procedural signs when short sliver road has no clear sidewalk anywhere
+            name_attr = sig_elem.get("name", "")
+            if "sign_proc_" in name_attr:
+                sigs_elem.remove(sig_elem)
+                dropped += 1
+            else:
+                remaining += 1
+
+    if nudged == 0 and dropped == 0:
+        return xodr_xml, {"checked": len(lms), "nudged": 0, "dropped": 0, "remaining": remaining}
+
+    try:
+        ET.indent(root, space="  ")
+    except AttributeError:
+        pass
+    out_xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+    # Final verification pass against freshly parsed OpenDRIVE map
+    try:
+        cmap_v = carla.Map("sanitize_verify", out_xml)
+        remaining = sum(
+            1
+            for lm2 in cmap_v.get_all_landmarks()
+            if cmap_v.get_waypoint(lm2.transform.location, project_to_road=False, lane_type=carla.LaneType.Driving) is not None
+        )
+    except Exception:
+        pass
+    return out_xml, {"checked": len(lms), "nudged": nudged, "dropped": dropped, "remaining": remaining}

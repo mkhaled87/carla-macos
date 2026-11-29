@@ -64,6 +64,36 @@ class TurnArrowPlacement:
     road_id: int
     lane_id: int
     source_way_id: str = ""
+    slope_dz_ds: float = 0.0
+
+
+def _estimate_lane_slope_dz_ds(wp: Any, step_m: float = 1.5) -> float:
+    """
+    Computes the exact longitudinal elevation grade `dz / ds` along the waypoint's
+    travel direction (`+u`), staying strictly on the same `(road_id, lane_id)` so
+    painted arrows and stencils sit 100% flush on steep bridge ramps and grades.
+    """
+    try:
+        rid = int(wp.road_id)
+        lid = int(wp.lane_id)
+        p_mid = wp.transform.location
+        p_fwd = p_mid
+        p_bwd = p_mid
+        nxts = wp.next(step_m)
+        same_n = [w for w in nxts if int(w.road_id) == rid and int(w.lane_id) == lid]
+        if same_n:
+            p_fwd = same_n[0].transform.location
+        prevs = wp.previous(step_m)
+        same_p = [w for w in prevs if int(w.road_id) == rid and int(w.lane_id) == lid]
+        if same_p:
+            p_bwd = same_p[0].transform.location
+        dxy = math.hypot(p_fwd.x - p_bwd.x, p_fwd.y - p_bwd.y)
+        if dxy < 0.20:
+            return 0.0
+        slope = (float(p_fwd.z) - float(p_bwd.z)) / dxy
+        return max(-0.15, min(0.15, slope))
+    except Exception:
+        return 0.0
 
 
 _VALID_TURN_TOKENS = frozenset({
@@ -502,6 +532,7 @@ def extract_turn_arrow_placements(
                     road_id=int(wp.road_id),
                     lane_id=int(wp.lane_id),
                     source_way_id=wid,
+                    slope_dz_ds=_estimate_lane_slope_dz_ds(wp, step_m=1.8),
                 ))
                 placed_grid[(int(math.floor(wloc.x / 8.0)), int(math.floor(wloc.y / 8.0)))].append((wloc.x, wloc.y))
                 by_type[turn_key] += 1
@@ -624,6 +655,7 @@ def extract_turn_arrow_placements(
                         road_id=int(lwp.road_id),
                         lane_id=int(lwp.lane_id),
                         source_way_id=wid,
+                        slope_dz_ds=_estimate_lane_slope_dz_ds(lwp, step_m=1.8),
                     ))
                     placed_grid[(int(math.floor(wloc.x / 8.0)), int(math.floor(wloc.y / 8.0)))].append((wloc.x, wloc.y))
                     by_type[tk] += 1
@@ -684,7 +716,8 @@ def build_turn_arrows_geometry(
                 vs = v * v_scale
                 wx = p.x + us * fx + vs * rx
                 wy = p.y + us * fy + vs * ry
-                all_verts.append((wx, wy, z))
+                wz = z + us * p.slope_dz_ds
+                all_verts.append((wx, wy, wz))
                 all_norms.append((0.0, 0.0, 1.0))
                 all_uvs.append((wx * 0.5, wy * 0.5))
 
@@ -856,6 +889,7 @@ def _append_skyward_poly(
     ry: float,
     u_scale: float = 1.0,
     v_scale: float = 1.0,
+    slope_dz_ds: float = 0.0,
 ) -> None:
     """Appends a convex 2D polygon in local (u=forward, v=right) coords with UE CW skyward winding."""
     n = len(poly_uv_local)
@@ -863,9 +897,12 @@ def _append_skyward_poly(
         return
     base = len(all_verts)
     for u, v in poly_uv_local:
-        wx = cx + (u * u_scale) * fx + (v * v_scale) * rx
-        wy = cy + (u * u_scale) * fy + (v * v_scale) * ry
-        all_verts.append((wx, wy, z))
+        us = u * u_scale
+        vs = v * v_scale
+        wx = cx + us * fx + vs * rx
+        wy = cy + us * fy + vs * ry
+        wz = z + us * slope_dz_ds
+        all_verts.append((wx, wy, wz))
         all_norms.append((0.0, 0.0, 1.0))
         all_uvs.append((wx * 0.5, wy * 0.5))
     v0 = all_verts[base]
@@ -1107,11 +1144,13 @@ def generate_bike_lanes_meshes(
                 # Fit bicycle stencil cleanly inside lane width (max 68% of lane width)
                 scale = min(1.0, (wp.lane_width * 0.68) / 1.12)
                 z_st = loc.z + config.stencil_z_offset_m
+                st_slope = _estimate_lane_slope_dz_ds(wp, step_m=1.2)
                 for poly in bike_polys:
                     _append_skyward_poly(
                         st_v, st_t, st_n, st_uv, poly,
                         loc.x, loc.y, z_st, fx, fy, rx, ry,
                         u_scale=scale, v_scale=scale,
+                        slope_dz_ds=st_slope,
                     )
                 stencils_count += 1
 
@@ -1409,11 +1448,13 @@ def generate_bus_lanes_mesh(
                 v_scale = min(1.0, (wp.lane_width * 0.62) / (2.0 * nom_hw))
                 u_scale = min(1.0, max(0.82, v_scale))
                 z_st = loc.z + config.z_offset_m
+                bus_slope = _estimate_lane_slope_dz_ds(wp, step_m=1.8)
                 for poly in bus_polys:
                     _append_skyward_poly(
                         all_v, all_t, all_n, all_uv, poly,
                         loc.x, loc.y, z_st, fx, fy, rx, ry,
                         u_scale=u_scale, v_scale=v_scale,
+                        slope_dz_ds=bus_slope,
                     )
                 placed_stencils.append((loc.x, loc.y))
                 stencils_count += 1
@@ -1499,12 +1540,14 @@ def _append_world_quad_skyward(
     p1: tuple[float, float],
     p2: tuple[float, float],
     p3: tuple[float, float],
-    z: float,
+    z: float | Callable[[float, float], float],
 ) -> None:
-    """Appends a world-space 2D quad at height `z` with UE CW skyward (+Z) winding."""
+    """Appends a world-space 2D quad at scalar or per-vertex height `z` with UE CW skyward (+Z) winding."""
     base = len(all_v)
+    is_fn = callable(z)
     for x, y in (p0, p1, p2, p3):
-        all_v.append((x, y, z))
+        zv = float(z(x, y)) if is_fn else float(z)
+        all_v.append((x, y, zv))
         all_n.append((0.0, 0.0, 1.0))
         all_uv.append((x * 0.5, y * 0.5))
     for ia, ib, ic in ((base, base + 1, base + 2), (base, base + 2, base + 3)):
@@ -1652,7 +1695,26 @@ def generate_gore_markings_mesh(
             if wp_chk.lane_type not in (carla.LaneType.Shoulder, carla.LaneType.Median, carla.LaneType.Border):
                 continue
 
-            z = wp_chk.transform.location.z + config.z_offset_m
+            z_mid_hint = float(wp_chk.transform.location.z)
+            gore_lane_mask = (
+                carla.LaneType.Driving
+                | carla.LaneType.Biking
+                | carla.LaneType.Shoulder
+                | carla.LaneType.Median
+                | carla.LaneType.Border
+            )
+
+            def _gore_z(px: float, py: float, _z_hint: float = z_mid_hint) -> float:
+                wp_v = carla_map.get_waypoint(
+                    carla.Location(x=px, y=py, z=_z_hint),
+                    project_to_road=True,
+                    lane_type=gore_lane_mask,
+                )
+                if wp_v is not None:
+                    return float(wp_v.transform.location.z) + config.z_offset_m
+                return _z_hint + config.z_offset_m
+
+            z = _gore_z
             kind_label = "interior_island" if is_interior else "taper_gore"
             gore_zones += 1
             gore_spots.append((mx, my, wp_chk.transform.rotation.yaw, kind_label))
@@ -2191,6 +2253,10 @@ def generate_divided_medians_mesh(
 
             # Walk to B's leftmost edge (which faces A!)
             bx, by, bz, _lbx, _lby, _has_sw_b = _leftmost_road_edge(wp_b, carla_map)
+            # Do not bridge split-level bridge ramps or grade-separated decks with a flat median
+            if abs(az - bz) > 0.60:
+                _flush_run()
+                continue
             gap_w = (bx - ax) * lx + (by - ay) * ly
             if gap_w < config.min_gap_width_m or gap_w > config.max_gap_width_m:
                 _flush_run()

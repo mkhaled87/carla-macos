@@ -36,6 +36,11 @@ try:
 except ImportError:
     carla = None  # type: ignore
 
+try:
+    from Util.MapBuilder.osm_elevation import ElevationModel, fit_elevation_profile_xml
+except ImportError:
+    from osm_elevation import ElevationModel, fit_elevation_profile_xml
+
 
 VEHICULAR_SD_HIGHWAYS = frozenset({
     "motorway",
@@ -237,11 +242,89 @@ class _HdRoadSpec:
     lane_succ_links: dict[int, int] = field(default_factory=dict)
     add_left_sidewalk: bool = False
     add_right_sidewalk: bool = False
+    ref_zs: list[float] = field(default_factory=list)
+    elevation_xml: list[str] = field(default_factory=list)
 
 
 # =============================================================================
 # Geometry Utilities: Clean Polylines, Widths, & G1 paramPoly3 PlanView Fitting
 # =============================================================================
+
+def _dedupe_polyline_with_z(
+    pts: Sequence[tuple[float, float]],
+    zs: Sequence[float],
+    eps: float = 0.05,
+) -> tuple[list[tuple[float, float]], list[float]]:
+    out_p: list[tuple[float, float]] = []
+    out_z: list[float] = []
+    for p, z in zip(pts, zs):
+        if not out_p or math.hypot(p[0] - out_p[-1][0], p[1] - out_p[-1][1]) >= eps:
+            out_p.append((float(p[0]), float(p[1])))
+            out_z.append(float(z))
+    if len(out_p) == 1 and len(pts) >= 2:
+        if math.hypot(pts[-1][0] - out_p[0][0], pts[-1][1] - out_p[0][1]) > 1e-4:
+            out_p.append((float(pts[-1][0]), float(pts[-1][1])))
+            out_z.append(float(zs[-1]))
+    return out_p, out_z
+
+
+def _inject_elevation_into_sd_road_xml(
+    road_xml: str,
+    elev_model: ElevationModel,
+) -> str:
+    """Replaces flat `<elevationProfile>` in an SD fallback `<road>` XML using `elev_model`."""
+    try:
+        r_elem = ET.fromstring(road_xml)
+    except Exception:
+        return road_xml
+    total_len = float(r_elem.get("length", "0.0"))
+    if total_len < 0.2:
+        return road_xml
+    pv = r_elem.find("planView")
+    if pv is None:
+        return road_xml
+
+    s_vals: list[float] = []
+    z_vals: list[float] = []
+    geoms = pv.findall("geometry")
+    for gi, g in enumerate(geoms):
+        s0 = float(g.get("s", "0.0"))
+        x0 = float(g.get("x", "0.0"))
+        y0 = float(g.get("y", "0.0"))
+        hdg = float(g.get("hdg", "0.0"))
+        glen = float(g.get("length", "0.0"))
+        # Sample along geometry (works for line & gentle arc)
+        n_sub = max(1, int(math.ceil(glen / 12.0)))
+        for k in range(n_sub):
+            ds = glen * (k / n_sub)
+            px = x0 + ds * math.cos(hdg)
+            py = y0 + ds * math.sin(hdg)
+            s_vals.append(s0 + ds)
+            z_vals.append(elev_model.sample_ground_z(px, py))
+        if gi == len(geoms) - 1:
+            px = x0 + glen * math.cos(hdg)
+            py = y0 + glen * math.sin(hdg)
+            s_vals.append(total_len)
+            z_vals.append(elev_model.sample_ground_z(px, py))
+
+    if len(s_vals) < 2:
+        return road_xml
+
+    ep = r_elem.find("elevationProfile")
+    if ep is None:
+        ep = ET.Element("elevationProfile")
+        # Insert right after planView
+        children = list(r_elem)
+        pv_idx = children.index(pv)
+        r_elem.insert(pv_idx + 1, ep)
+    else:
+        for child in list(ep):
+            ep.remove(child)
+
+    elev_lines = fit_elevation_profile_xml(s_vals, z_vals, total_len, tol_z=0.03)
+    for line in elev_lines:
+        ep.append(ET.fromstring(line))
+    return ET.tostring(r_elem, encoding="unicode")
 
 def _dedupe_polyline(pts: Sequence[tuple[float, float]], eps: float = 0.05) -> list[tuple[float, float]]:
     out: list[tuple[float, float]] = []
@@ -1001,14 +1084,49 @@ def convert_hdlm_osm_to_xodr(
     else:
         root = ET.fromstring(osm_xml_or_path)
 
-    # 1. Collect all nodes
+    # 1. Collect all nodes (including real `ele` elevation tags when present)
     nodes_latlon: dict[str, tuple[float, float]] = {}
+    nodes_ele: dict[str, float] = {}
     for n in root.findall("node"):
         nid = n.get("id")
         lat = n.get("lat")
         lon = n.get("lon")
         if nid and lat and lon:
             nodes_latlon[nid] = (float(lat), float(lon))
+            for t in n.findall("tag"):
+                if t.get("k") == "ele":
+                    try:
+                        nodes_ele[nid] = float(t.get("v", ""))
+                    except ValueError:
+                        pass
+                    break
+
+    has_real_ele = False
+    z_ref = 0.0
+    if len(nodes_ele) >= 10:
+        sorted_eles = sorted(nodes_ele.values())
+        if (sorted_eles[-1] - sorted_eles[0]) >= 0.15:
+            has_real_ele = True
+            z_ref = round(sorted_eles[len(sorted_eles) // 2], 3)
+
+    def _node_zs(nd_refs: Sequence[str]) -> list[float]:
+        if not has_real_ele:
+            return [0.0] * len(nd_refs)
+        raw: list[float | None] = [
+            (nodes_ele[r] - z_ref) if r in nodes_ele else None for r in nd_refs
+        ]
+        # Fill any missing interior/end nodes by nearest valid neighbor
+        valid_idx = [i for i, v in enumerate(raw) if v is not None]
+        if not valid_idx:
+            return [0.0] * len(nd_refs)
+        out = [0.0] * len(nd_refs)
+        for i, v in enumerate(raw):
+            if v is not None:
+                out[i] = v
+            else:
+                nearest = min(valid_idx, key=lambda j: abs(j - i))
+                out[i] = float(raw[nearest])  # type: ignore[arg-type]
+        return out
 
     # 2. First pass over ways: collect HD lane_groups, lanes, boundaries, and vehicular SD ways
     raw_lgs: dict[str, tuple[str, list[str], dict[str, str]]] = {}
@@ -1111,18 +1229,30 @@ def convert_hdlm_osm_to_xodr(
 
         # Sort lanes strictly left-to-right by lane:index
         raw_lanes_sorted = sorted(raw_lanes, key=lambda x: int(x[2].get("lane:index", "0") or 0))
-        lg_pts_orig = _dedupe_polyline([proj_enu(*nodes_latlon[r]) for r in lg_nds], eps=0.05)
+        lg_pts_orig, lg_zs_orig = _dedupe_polyline_with_z(
+            [proj_enu(*nodes_latlon[r]) for r in lg_nds],
+            _node_zs(lg_nds),
+            eps=0.05,
+        )
         if len(lg_pts_orig) < 2 or _polyline_length(lg_pts_orig) < 0.30:
             skipped_degenerate += 1
             continue
 
-        # Project boundaries and orient them along lg_pts_orig
+        # Project boundaries and orient them along lg_pts_orig (preserving per-vertex Z)
         bnds_enu: dict[str, tuple[list[tuple[float, float]], dict[str, str]]] = {}
+        bnds_zs: dict[str, list[float]] = {}
         for bidx, (bwid, bnds, btags) in raw_bnds_by_lg.get(lgid, {}).items():
-            bpts = _dedupe_polyline([proj_enu(*nodes_latlon[r]) for r in bnds], eps=0.05)
+            bpts, bzs = _dedupe_polyline_with_z(
+                [proj_enu(*nodes_latlon[r]) for r in bnds],
+                _node_zs(bnds),
+                eps=0.05,
+            )
             if len(bpts) >= 2:
-                bpts = _ensure_same_direction(bpts, lg_pts_orig[0], lg_pts_orig[-1])
-                bnds_enu[bidx] = (bpts, btags)
+                bpts_aligned = _ensure_same_direction(bpts, lg_pts_orig[0], lg_pts_orig[-1])
+                if bpts_aligned is not bpts and bpts_aligned[0] == bpts[-1]:
+                    bzs = list(reversed(bzs))
+                bnds_enu[bidx] = (bpts_aligned, btags)
+                bnds_zs[bidx] = bzs
 
         # Build _HdLaneSpec list (in left-to-right order)
         lane_specs: list[_HdLaneSpec] = []
@@ -1184,6 +1314,7 @@ def convert_hdlm_osm_to_xodr(
         reversed_from_lg = False
         center_bnd_id = ""
         ref_pts: list[tuple[float, float]] = list(lg_pts_orig)
+        ref_zs: list[float] = list(lg_zs_orig)
 
         if bwd_indices and fwd_indices:
             # Bidirectional: divider sits between last backward lane and first forward lane
@@ -1195,8 +1326,10 @@ def convert_hdlm_osm_to_xodr(
             center_bnd_id = lane_specs[split_idx].boundary_right or lane_specs[split_idx + 1].boundary_left
             if center_bnd_id in bnds_enu and _polyline_length(bnds_enu[center_bnd_id][0]) >= 0.30:
                 ref_pts = list(bnds_enu[center_bnd_id][0])
+                ref_zs = list(bnds_zs[center_bnd_id])
             else:
                 ref_pts = list(lg_pts_orig)
+                ref_zs = list(lg_zs_orig)
 
             # Left lanes (+1, +2, ...): from divider outward to left (split_idx down to 0)
             left_lanes = list(reversed(lane_specs[: split_idx + 1]))
@@ -1208,9 +1341,11 @@ def convert_hdlm_osm_to_xodr(
             center_bnd_id = lane_specs[0].boundary_left
             if center_bnd_id in bnds_enu and _polyline_length(bnds_enu[center_bnd_id][0]) >= 0.30:
                 ref_pts = list(bnds_enu[center_bnd_id][0])
+                ref_zs = list(bnds_zs[center_bnd_id])
             else:
                 half_tot = 0.5 * sum(0.5 * (ln.width_start + ln.width_end) for ln in lane_specs)
                 ref_pts = _offset_polyline_left(lg_pts_orig, +half_tot)
+                ref_zs = list(lg_zs_orig)
             left_lanes = []
             right_lanes = list(lane_specs)
 
@@ -1220,9 +1355,11 @@ def convert_hdlm_osm_to_xodr(
             center_bnd_id = lane_specs[-1].boundary_right
             if center_bnd_id in bnds_enu and _polyline_length(bnds_enu[center_bnd_id][0]) >= 0.30:
                 ref_pts = list(reversed(bnds_enu[center_bnd_id][0]))
+                ref_zs = list(reversed(bnds_zs[center_bnd_id]))
             else:
                 half_tot = 0.5 * sum(0.5 * (ln.width_start + ln.width_end) for ln in lane_specs)
                 ref_pts = list(reversed(_offset_polyline_left(lg_pts_orig, -half_tot)))
+                ref_zs = list(reversed(lg_zs_orig))
             left_lanes = []
             # Looking in reversed direction, rightmost original lane is now innermost right lane (-1)
             right_lanes = list(reversed(lane_specs))
@@ -1287,6 +1424,7 @@ def convert_hdlm_osm_to_xodr(
             center_marking_source=c_src,
             reversed_from_lg=reversed_from_lg,
             maxspeed_kph=lg_speed,
+            ref_zs=ref_zs,
         )
         road_by_lgid[lgid] = rid
 
@@ -1980,14 +2118,119 @@ def convert_hdlm_osm_to_xodr(
         else:
             sd_stats["sd_roads_merged"] = 0
 
+    # 7b. Real 3D Elevation Continuity (Seam-Locked Endpoints + Smooth Cubic <elevationProfile>)
+    if has_real_ele and roads:
+        # Build union-find over all (rid, "start"|"end") endpoints touching topologically or within 0.60 m XY
+        ep_parent: dict[tuple[int, str], tuple[int, str]] = {}
+
+        def _ep_find(k: tuple[int, str]) -> tuple[int, str]:
+            while ep_parent[k] != k:
+                ep_parent[k] = ep_parent[ep_parent[k]]
+                k = ep_parent[k]
+            return k
+
+        def _ep_union(a: tuple[int, str], b: tuple[int, str]) -> None:
+            ra, rb = _ep_find(a), _ep_find(b)
+            if ra != rb:
+                ep_parent[rb] = ra
+
+        ep_coords: dict[tuple[int, str], tuple[float, float, float]] = {}
+        ep_grid: dict[tuple[int, int], list[tuple[int, str]]] = defaultdict(list)
+        for rid, rspec in roads.items():
+            if len(rspec.ref_zs) != len(rspec.ref_pts):
+                rspec.ref_zs = [0.0] * len(rspec.ref_pts)
+            for end_name, pt, zv in (
+                ("start", rspec.ref_pts[0], rspec.ref_zs[0]),
+                ("end", rspec.ref_pts[-1], rspec.ref_zs[-1]),
+            ):
+                key = (rid, end_name)
+                ep_parent[key] = key
+                ep_coords[key] = (pt[0], pt[1], zv)
+                gx, gy = int(math.floor(pt[0] / 2.0)), int(math.floor(pt[1] / 2.0))
+                ep_grid[(gx, gy)].append(key)
+
+        for k, nbs in end_neighbors.items():
+            if k in ep_parent:
+                for nb in nbs:
+                    if nb in ep_parent:
+                        _ep_union(k, nb)
+
+        # Also weld geometrically co-located endpoints (<= 0.60 m XY and <= 1.2 m Z so bridges don't weld to underpasses)
+        for key, (x0, y0, z0) in ep_coords.items():
+            gx, gy = int(math.floor(x0 / 2.0)), int(math.floor(y0 / 2.0))
+            for ix in (gx - 1, gx, gx + 1):
+                for iy in (gy - 1, gy, gy + 1):
+                    for okey in ep_grid.get((ix, iy), ()):
+                        if okey <= key:
+                            continue
+                        ox, oy, oz = ep_coords[okey]
+                        if math.hypot(x0 - ox, y0 - oy) <= 0.60 and abs(z0 - oz) <= 1.2:
+                            _ep_union(key, okey)
+
+        clusters: dict[tuple[int, str], list[tuple[int, str]]] = defaultdict(list)
+        for key in ep_parent:
+            clusters[_ep_find(key)].append(key)
+
+        locked_z: dict[tuple[int, str], float] = {}
+        for root_k, members in clusters.items():
+            avg_z = sum(ep_coords[m][2] for m in members) / len(members)
+            for m in members:
+                locked_z[m] = avg_z
+
+        # Propagate tiny seam corrections smoothly into interior road points & fit cubic <elevationProfile>
+        for rid, rspec in roads.items():
+            pts = rspec.ref_pts
+            zs = list(rspec.ref_zs)
+            m = len(pts)
+            if m < 2:
+                rspec.elevation_xml = ['<elevation s="0.000000" a="0.000000" b="0.000000" c="0.000000" d="0.000000" />']
+                continue
+            cum_s = [0.0]
+            for i in range(1, m):
+                cum_s.append(cum_s[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+            raw_len = max(cum_s[-1], 1e-4)
+            # Rescale cum_s cleanly to match exact rspec.length (after paramPoly3 arc length fitting)
+            scale_s = rspec.length / raw_len
+            s_vals = [sv * scale_s for sv in cum_s]
+            s_vals[-1] = rspec.length
+
+            dz0 = locked_z[(rid, "start")] - zs[0]
+            dz1 = locked_z[(rid, "end")] - zs[-1]
+            for i in range(m):
+                t = s_vals[i] / max(rspec.length, 1e-4)
+                zs[i] += (1.0 - t) * dz0 + t * dz1
+            zs[0] = locked_z[(rid, "start")]
+            zs[-1] = locked_z[(rid, "end")]
+            rspec.ref_zs = zs
+            rspec.elevation_xml = fit_elevation_profile_xml(s_vals, zs, rspec.length, tol_z=0.02)
+
+        # Also drape SD fallback roads onto the continuous 3D ground elevation model
+        if sd_road_xmls:
+            try:
+                elev_model_sd = ElevationModel.from_osm(
+                    osm_xml_or_path,
+                    project_xy_fn=proj_enu,
+                    z_ref_override=z_ref,
+                )
+                if elev_model_sd.has_elevation:
+                    sd_road_xmls = [
+                        _inject_elevation_into_sd_road_xml(rx, elev_model_sd) for rx in sd_road_xmls
+                    ]
+            except Exception:
+                pass
+
     # 8. Serialize unified OpenDRIVE 1.4 XML
     xml_parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         "<OpenDRIVE>",
         '    <header revMajor="1" revMinor="4" name="here_hdlm" version="1.0" vendor="carla_hdlm">',
         f"        <geoReference><![CDATA[{georef}]]></geoReference>",
-        "    </header>",
     ]
+    if has_real_ele:
+        xml_parts.append(
+            f'        <userData><carlaElevationDatum zRef="{z_ref:.6f}" /></userData>'
+        )
+    xml_parts.append("    </header>")
 
     for rid in sorted(roads.keys()):
         rspec = roads[rid]
@@ -2015,7 +2258,13 @@ def convert_hdlm_osm_to_xodr(
         xml_parts.append("        <planView>")
         xml_parts.extend(rspec.planview_xml)
         xml_parts.append("        </planView>")
-        xml_parts.append('        <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0" /></elevationProfile>')
+        if rspec.elevation_xml:
+            xml_parts.append("        <elevationProfile>")
+            for eline in rspec.elevation_xml:
+                xml_parts.append(f"            {eline}")
+            xml_parts.append("        </elevationProfile>")
+        else:
+            xml_parts.append('        <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0" /></elevationProfile>')
         xml_parts.append("        <lanes>")
 
         # Collect laneSection split points for any lanes carrying smooth cubic S-curve tapers.
@@ -2235,6 +2484,8 @@ def convert_hdlm_osm_to_xodr(
         "hd_connecting_roads": sum(1 for r in roads.values() if r.junction_id != -1),
         "hd_junctions": len(valid_jids),
         "hd_lanes_mapped": len(lane_way_to_odr),
+        "has_real_elevation": has_real_ele,
+        "elevation_z_ref": z_ref,
         "skipped_nondriving_groups": skipped_nondriving,
         "skipped_degenerate_groups": skipped_degenerate,
         **sd_stats,
@@ -2249,7 +2500,7 @@ def convert_hdlm_osm_to_xodr(
 def generate_hdlm_stop_line_meshes(
     osm_xml_or_path: str | Path,
     project_coord_fn: Callable[[float, float], tuple[float, float, float]],
-    default_width_m: float = 0.40,
+    default_width_m: float = 0.42,
     z_offset: float = 0.025,
     carla_map: Any = None,
 ) -> tuple[
@@ -2260,11 +2511,18 @@ def generate_hdlm_stop_line_meshes(
     int,
 ]:
     """
-    Extracts authentic HERE HDLM road_marking=stop_line ways and builds crisp white
-    stop-line strip meshes in CARLA coordinates.
-    Excludes virtual pedestrian crossing stopping locations (here:stopping_location=crosswalk,
-    which are handled as zebra crosswalks by osm_crosswalks.py) and junction-interior bars.
-    Deduplicates overlapping segments within 0.5 m.
+    Extracts authentic HERE HDLM `road_marking=stop_line` ways (excluding virtual
+    `here:stopping_location=crosswalk` markers handled by `osm_crosswalks.py`) and builds
+    crisp, 3D-draped white stop-line strips in CARLA coordinates.
+
+    Improvements over naive 2-point emission:
+      - Supports multi-lane boulevard stop bars up to 26 m wide (previously capped at 8 m).
+      - Preserves stop bars sitting right on junction entrances (previously dropped whenever
+        midpoint snapped across the junction boundary), while clipping endpoints strictly
+        inside drivable/bike road asphalt so bars never protrude onto sidewalks or off-road.
+      - Drapes every vertex along the bar to exact local 3D OpenDRIVE surface height + z_offset.
+      - Deduplicates overlapping collinear per-lane and full-carriageway stop bars cleanly.
+
     Returns (vertices, triangles, normals, uvs, count).
     """
     if isinstance(osm_xml_or_path, Path) or (
@@ -2282,18 +2540,12 @@ def generate_hdlm_stop_line_meshes(
         if nid and lat and lon:
             nodes[nid] = (float(lat), float(lon))
 
-    vertices: list[tuple[float, float, float]] = []
-    triangles: list[tuple[int, int, int]] = []
-    normals: list[tuple[float, float, float]] = []
-    uvs: list[tuple[float, float]] = []
-    seen_centers: set[tuple[int, int]] = set()
-    count = 0
-
+    # 1. Collect candidate stop-line segments (prefer wider full-carriageway bars when deduplicating)
+    raw_bars: list[tuple[float, tuple[float, float, float], tuple[float, float, float], float]] = []
     for w in root.findall("way"):
         tags = {t.get("k", ""): t.get("v", "") for t in w.findall("tag")}
         if tags.get("road_marking") != "stop_line":
             continue
-        # Only render real painted stop lines; exclude virtual crosswalk stopping locations
         stop_loc = tags.get("here:stopping_location", "").strip().lower()
         if stop_loc and stop_loc != "stop_line":
             continue
@@ -2303,59 +2555,156 @@ def generate_hdlm_stop_line_meshes(
 
         pts = [project_coord_fn(*nodes[r]) for r in nds]
         p0, p1 = pts[0], pts[-1]
-        dx = p1[0] - p0[0]
-        dy = p1[1] - p0[1]
-        seg_len = math.hypot(dx, dy)
-        if seg_len < 1.0 or seg_len > 8.0:
+        seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if seg_len < 1.0 or seg_len > 26.0:
             continue
-
-        cx = 0.5 * (p0[0] + p1[0])
-        cy = 0.5 * (p0[1] + p1[1])
-
-        # Never paint solid stop lines inside intersection interiors
-        if carla_map is not None and carla is not None:
-            wp = carla_map.get_waypoint(
-                carla.Location(x=cx, y=cy, z=0.0),
-                project_to_road=True,
-                lane_type=carla.LaneType.Driving,
-            )
-            if wp is not None and wp.is_junction:
-                continue
-
-        cell_key = (int(round(cx * 2.0)), int(round(cy * 2.0)))
-        if cell_key in seen_centers:
-            continue
-        seen_centers.add(cell_key)
 
         try:
             w_m = float(tags.get("width", str(default_width_m)))
-            w_m = max(0.25, min(0.80, w_m))
+            w_m = max(0.28, min(0.65, w_m))
         except ValueError:
             w_m = default_width_m
+        raw_bars.append((seg_len, p0, p1, w_m))
+
+    # Sort longest first so full-carriageway stop bars take precedence over overlapping per-lane bars
+    raw_bars.sort(key=lambda item: -item[0])
+
+    road_asphalt_mask = (
+        (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Restricted
+            | carla.LaneType.Stop
+        )
+        if carla is not None
+        else None
+    )
+
+    def _sample_asphalt_z(px: float, py: float, fallback_z: float) -> float | None:
+        """Returns road surface Z if (px, py) lies on drivable road asphalt (not sidewalk/off-road)."""
+        if carla_map is None or carla is None:
+            return fallback_z
+        loc = carla.Location(x=px, y=py, z=0.0)
+        wp_sw = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+        if wp_sw is not None:
+            return None
+        wp_exact = carla_map.get_waypoint(loc, project_to_road=False, lane_type=road_asphalt_mask)
+        if wp_exact is not None:
+            return float(wp_exact.transform.location.z)
+        # Allow tiny <=0.65m bridge across OpenDRIVE road-to-junction seams when clearly between lanes
+        wp_near = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+        if wp_near is not None:
+            d = math.hypot(px - wp_near.transform.location.x, py - wp_near.transform.location.y)
+            if d <= 0.5 * float(wp_near.lane_width) + 0.35:
+                return float(wp_near.transform.location.z)
+        return None
+
+    # Deduplicate overlapping collinear stop bars: list of (p0_xy, p1_xy, dir_xy, len)
+    placed_bars: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]] = []
+
+    def _overlaps_existing_bar(a: tuple[float, float], b: tuple[float, float]) -> bool:
+        abx, aby = b[0] - a[0], b[1] - a[1]
+        L_ab = math.hypot(abx, aby)
+        if L_ab < 0.2:
+            return True
+        ux, uy = abx / L_ab, aby / L_ab
+        for pa, pb, (vx, vy), L_v in placed_bars:
+            # Must be nearly parallel (|dot| >= 0.88 -> <= ~28 deg)
+            if abs(ux * vx + uy * vy) < 0.88:
+                continue
+            # Perpendicular distance from bar midpoint to existing bar line <= 0.90m
+            mx = 0.5 * (a[0] + b[0]) - pa[0]
+            my = 0.5 * (a[1] + b[1]) - pa[1]
+            perp = abs(mx * (-vy) + my * vx)
+            if perp > 0.90:
+                continue
+            # Lateral interval overlap along existing bar axis
+            t0 = (a[0] - pa[0]) * vx + (a[1] - pa[1]) * vy
+            t1 = (b[0] - pa[0]) * vx + (b[1] - pa[1]) * vy
+            lo, hi = min(t0, t1), max(t0, t1)
+            ov = min(hi, L_v) - max(lo, 0.0)
+            if ov > 0.45 * min(L_ab, L_v):
+                return True
+        return False
+
+    vertices: list[tuple[float, float, float]] = []
+    triangles: list[tuple[int, int, int]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    count = 0
+
+    for seg_len, p0, p1, w_m in raw_bars:
+        # Sample along the stop bar every ~0.45m, keeping only contiguous runs on drivable asphalt
+        n_sub = max(2, int(math.ceil(seg_len / 0.45)))
+        sampled: list[tuple[float, float, float | None]] = []
+        for k in range(n_sub + 1):
+            t = k / n_sub
+            sx = p0[0] + t * (p1[0] - p0[0])
+            sy = p0[1] + t * (p1[1] - p0[1])
+            sz_fb = p0[2] + t * (p1[2] - p0[2])
+            sampled.append((sx, sy, _sample_asphalt_z(sx, sy, sz_fb)))
+
+        # Extract contiguous on-asphalt runs >= 1.1m
+        runs: list[list[tuple[float, float, float]]] = []
+        cur: list[tuple[float, float, float]] = []
+        for sx, sy, sz in sampled:
+            if sz is not None:
+                cur.append((sx, sy, sz))
+            else:
+                if len(cur) >= 2:
+                    runs.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            runs.append(cur)
+
         hw = 0.5 * w_m
+        for run in runs:
+            r_start, r_end = run[0], run[-1]
+            r_dx = r_end[0] - r_start[0]
+            r_dy = r_end[1] - r_start[1]
+            r_len = math.hypot(r_dx, r_dy)
+            if r_len < 1.1:
+                continue
+            if _overlaps_existing_bar((r_start[0], r_start[1]), (r_end[0], r_end[1])):
+                continue
 
-        nx = -dy / seg_len
-        ny = dx / seg_len
-        z = z_offset
+            ux, uy = r_dx / r_len, r_dy / r_len
+            placed_bars.append(((r_start[0], r_start[1]), (r_end[0], r_end[1]), (ux, uy), r_len))
+            nx, ny = -uy, ux
 
-        v0 = (p0[0] + nx * hw, p0[1] + ny * hw, z)
-        v1 = (p0[0] - nx * hw, p0[1] - ny * hw, z)
-        v2 = (p1[0] - nx * hw, p1[1] - ny * hw, z)
-        v3 = (p1[0] + nx * hw, p1[1] + ny * hw, z)
+            # Emit 3D-draped multi-segment quad strip following road crown/slope smoothly
+            u_cum = 0.0
+            for k in range(len(run) - 1):
+                a = run[k]
+                b = run[k + 1]
+                d_k = math.hypot(b[0] - a[0], b[1] - a[1])
+                if d_k < 1e-4:
+                    continue
+                za = a[2] + z_offset
+                zb = b[2] + z_offset
+                v0 = (a[0] + nx * hw, a[1] + ny * hw, za)
+                v1 = (a[0] - nx * hw, a[1] - ny * hw, za)
+                v2 = (b[0] - nx * hw, b[1] - ny * hw, zb)
+                v3 = (b[0] + nx * hw, b[1] + ny * hw, zb)
 
-        vb = len(vertices)
-        vertices.extend([v0, v1, v2, v3])
-        normals.extend([(0.0, 0.0, 1.0)] * 4)
-        uvs.extend([(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)])
+                vb = len(vertices)
+                vertices.extend([v0, v1, v2, v3])
+                normals.extend([(0.0, 0.0, 1.0)] * 4)
+                u0 = u_cum / max(r_len, 1e-4)
+                u1 = (u_cum + d_k) / max(r_len, 1e-4)
+                u_cum += d_k
+                uvs.extend([(u0, 0.0), (u0, 1.0), (u1, 1.0), (u1, 0.0)])
 
-        # Skyward UE CW winding
-        cross = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0])
-        if cross > 0:
-            triangles.append((vb, vb + 2, vb + 1))
-            triangles.append((vb, vb + 3, vb + 2))
-        else:
-            triangles.append((vb, vb + 1, vb + 2))
-            triangles.append((vb, vb + 2, vb + 3))
-        count += 1
+                cross = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0])
+                if cross > 0:
+                    triangles.append((vb, vb + 2, vb + 1))
+                    triangles.append((vb, vb + 3, vb + 2))
+                else:
+                    triangles.append((vb, vb + 1, vb + 2))
+                    triangles.append((vb, vb + 2, vb + 3))
+            count += 1
 
     return vertices, triangles, normals, uvs, count

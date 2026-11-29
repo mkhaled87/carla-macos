@@ -257,6 +257,7 @@ def synthesize_procedural_street_lamps(
     min_dist_existing: float = 14.0,
     occupied_coords: Sequence[tuple[float, float]] | None = None,
     min_prop_clearance: float = 1.6,
+    elevated_railway_corridors: Sequence[Sequence[tuple[float, float]]] | None = None,
 ) -> list[StreetLamp]:
     """
     Procedurally synthesizes curbside street lamps along all unmapped avenues, boulevards,
@@ -369,9 +370,26 @@ def synthesize_procedural_street_lamps(
                         continue
                 if building_polygons and any(point_in_polygon(cx, cy, poly) for poly in building_polygons):
                     continue
+                if elevated_railway_corridors:
+                    under_rail = False
+                    for rline in elevated_railway_corridors:
+                        for rk in range(len(rline) - 1):
+                            ax, ay = rline[rk]
+                            bx, by = rline[rk + 1]
+                            abx, aby = bx - ax, by - ay
+                            ab2 = abx * abx + aby * aby
+                            tt = 0.0 if ab2 < 1e-9 else max(0.0, min(1.0, ((cx - ax) * abx + (cy - ay) * aby) / ab2))
+                            qx, qy = ax + tt * abx, ay + tt * aby
+                            if (cx - qx) * (cx - qx) + (cy - qy) * (cy - qy) <= 3.6 * 3.6:
+                                under_rail = True
+                                break
+                        if under_rail:
+                            break
+                    if under_rail:
+                        continue
                 sw_wp = carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
                 if sw_wp is not None:
-                    cz = max(sw_wp.transform.location.z, 0.15)
+                    cz = sw_wp.transform.location.z + 0.15
                 chosen = (cx, cy, cz)
                 break
 

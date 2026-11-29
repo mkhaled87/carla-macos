@@ -524,7 +524,7 @@ def synthesize_procedural_fire_hydrants(
                 continue
             near_wp = carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
             if near_wp is not None:
-                cand_z = max(near_wp.transform.location.z, 0.15)
+                cand_z = near_wp.transform.location.z + 0.15
             chosen = (cand_x, cand_y, cand_z)
             break
 

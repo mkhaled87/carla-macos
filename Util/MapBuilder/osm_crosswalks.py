@@ -61,8 +61,9 @@ class CrosswalkItem:
 def make_lat_lon_projector(
     carla_map: Any | None = None,
     xodr_xml: str | None = None,
+    elevation_fn: Callable[[float, float], float] | None = None,
 ) -> Callable[[float, float], tuple[float, float, float]]:
-    """Creates a geographic-to-simulation projection function accounting for OpenDRIVE offsets."""
+    """Creates a geographic-to-simulation projection function accounting for OpenDRIVE offsets and optional 3D elevation."""
     off_x = 0.0
     off_y = 0.0
     xml_str = xodr_xml
@@ -93,10 +94,15 @@ def make_lat_lon_projector(
                 loc = tf.location if hasattr(tf, "location") else tf
                 # CARLA 1.0 GeoProjection already swaps OpenDRIVE +Y_north into left-handed
                 # Y_carla = -Y_north; OpenDRIVE <offset> is in +Y_north, so Y_carla = loc.y - off_y.
-                return loc.x + off_x, loc.y - off_y, loc.z
+                px = loc.x + off_x
+                py = loc.y - off_y
+                pz = float(elevation_fn(px, py)) if elevation_fn is not None else loc.z
+                return px, py, pz
             except Exception:
                 pass
-        return lon * 111320.0, lat * 110540.0, 0.0
+        px, py = lon * 111320.0, lat * 110540.0
+        pz = float(elevation_fn(px, py)) if elevation_fn is not None else 0.0
+        return px, py, pz
 
     return _project
 
@@ -416,6 +422,7 @@ def generate_crosswalk_meshes(
     stripe_width: float = 0.50,
     stripe_gap: float = 0.50,
     z_offset: float = 0.02,
+    carla_map: Any = None,
 ) -> dict[str, Any]:
     """
     Generates procedural geometry layers for:
@@ -460,6 +467,22 @@ def generate_crosswalk_meshes(
         half_L = L * 0.5
         half_W = W * 0.5
         elevated_z = cz + z_offset
+        cw_lane_mask = (
+            (carla.LaneType.Driving | carla.LaneType.Biking | carla.LaneType.Shoulder | carla.LaneType.Border)
+            if (carla_map is not None and carla is not None)
+            else None
+        )
+
+        def _cw_z(px: float, py: float, extra_off: float = 0.0) -> float:
+            if carla_map is not None and cw_lane_mask is not None:
+                wp_v = carla_map.get_waypoint(
+                    carla.Location(x=px, y=py, z=cz),
+                    project_to_road=True,
+                    lane_type=cw_lane_mask,
+                )
+                if wp_v is not None and abs(float(wp_v.transform.location.z) - cz) <= 1.2:
+                    return float(wp_v.transform.location.z) + z_offset + extra_off
+            return elevated_z + extra_off
 
         # ---------------------------------------------------------------------
         # A. Zebra Stripes (White Retroreflective Longitudinal Stripes)
@@ -479,11 +502,15 @@ def generate_crosswalk_meshes(
             center_x = cx + t_offset * nx
             center_y = cy + t_offset * ny
 
-            # 4 vertices of rectangular stripe
-            p0 = (center_x - half_L * tx - half_sw * nx, center_y - half_L * ty - half_sw * ny, elevated_z)
-            p1 = (center_x + half_L * tx - half_sw * nx, center_y + half_L * ty - half_sw * ny, elevated_z)
-            p2 = (center_x + half_L * tx + half_sw * nx, center_y + half_L * ty + half_sw * ny, elevated_z)
-            p3 = (center_x - half_L * tx + half_sw * nx, center_y - half_L * ty + half_sw * ny, elevated_z)
+            # 4 vertices of rectangular stripe draped individually to exact road surface Z
+            x0, y0 = center_x - half_L * tx - half_sw * nx, center_y - half_L * ty - half_sw * ny
+            x1, y1 = center_x + half_L * tx - half_sw * nx, center_y + half_L * ty - half_sw * ny
+            x2, y2 = center_x + half_L * tx + half_sw * nx, center_y + half_L * ty + half_sw * ny
+            x3, y3 = center_x - half_L * tx + half_sw * nx, center_y - half_L * ty + half_sw * ny
+            p0 = (x0, y0, _cw_z(x0, y0))
+            p1 = (x1, y1, _cw_z(x1, y1))
+            p2 = (x2, y2, _cw_z(x2, y2))
+            p3 = (x3, y3, _cw_z(x3, y3))
 
             idx = len(z_verts)
             z_verts.extend([p0, p1, p2, p3])

@@ -518,11 +518,15 @@ def inject_signals_into_opendrive(
     """
     root = ET.fromstring(xodr_xml)
 
-    # Clean existing signals and controllers to prevent duplicate unclustered signals and dangling signalReferences
+    # Clean existing dynamic traffic-light signals while preserving static traffic signs (`dynamic="no"`)
     for road in root.findall("road"):
         sigs_elem = road.find("signals")
         if sigs_elem is not None:
-            road.remove(sigs_elem)
+            for sig_el in list(sigs_elem.findall("signal")):
+                if sig_el.get("dynamic", "yes") == "yes" or sig_el.get("name", "").startswith("signal:"):
+                    sigs_elem.remove(sig_el)
+            if len(sigs_elem) == 0:
+                road.remove(sigs_elem)
 
     for ctrl in list(root.findall("controller")):
         root.remove(ctrl)
