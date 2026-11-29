@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Unit tests for Phase 1 (multi-layer OSM buildings & skybridges) and Phase 2
+(OSM-referenced 3D GLB/glTF/OBJ landmarks with Draco, KTX2/BasisU, and manifest.json).
+"""
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MAPBUILDER_DIR = REPO_ROOT / "Util" / "MapBuilder"
+if str(MAPBUILDER_DIR) not in sys.path:
+    sys.path.insert(0, str(MAPBUILDER_DIR))
+
+import osm_buildings
+import mesh_importer
+import osm_3d_models
+import osm_terrain
+import osm_hdlm_xodr
+import osm_curbs
+
+
+SAMPLE_OSM = Path("/Users/ra94giv/Downloads/map.osm")
+SAMPLE_MODELS_DIR = Path("/Users/ra94giv/Downloads/models")
+SAMPLE_GLB_WAY = SAMPLE_MODELS_DIR / "5944109624.glb"
+SAMPLE_GLB_NODE = SAMPLE_MODELS_DIR / "5944109666.glb"
+SAMPLE_MANIFEST = SAMPLE_MODELS_DIR / "manifest.json"
+
+
+def _simple_local_projector(lat0: float = 52.517, lon0: float = 13.388):
+    """Flat-earth ENU->CARLA projector (+X East, +Y South, +Z Up) around (lat0, lon0)."""
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * math.cos(math.radians(lat0))
+
+    def _proj(lat: float, lon: float):
+        x = (lon - lon0) * m_per_deg_lon
+        y = -(lat - lat0) * m_per_deg_lat  # CARLA +Y is South
+        return (x, y, 0.0)
+
+    return _proj
+
+
+class TestPhase1MultiLayerBuildings(unittest.TestCase):
+    """Phase 1: min_height, standalone building:part, soffits, and 2D mask filtering."""
+
+    def test_parse_min_height_variants(self):
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({"min_height": "12.7"}), 12.7)
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({"min_height": "15.9 m"}), 15.9)
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({"building:min_height": "540 cm"}), 5.4)
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({"building:min_level": "3"}, level_height=3.5), 10.5)
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({"min_height": "-2"}), 0.0)
+        self.assertAlmostEqual(osm_buildings.parse_building_min_height({}), 0.0)
+
+    def test_extract_building_and_building_part_and_exclusions(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="1" lat="52.5170" lon="13.3880"/>
+  <node id="2" lat="52.5170" lon="13.3882"/>
+  <node id="3" lat="52.5171" lon="13.3882"/>
+  <node id="4" lat="52.5171" lon="13.3880"/>
+  <way id="100">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="building" v="yes"/>
+    <tag k="height" v="20"/>
+  </way>
+  <way id="101">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="building:part" v="yes"/>
+    <tag k="min_height" v="12.7"/>
+    <tag k="height" v="21.2"/>
+  </way>
+  <way id="102">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="building:part" v="no"/>
+    <tag k="height" v="10"/>
+  </way>
+  <way id="103">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="building" v="yes"/>
+    <tag k="height" v="18"/>
+  </way>
+</osm>"""
+        fps = osm_buildings.extract_osm_building_footprints(xml, exclude_osm_ids={"103"})
+        ids = {fp.osm_id for fp in fps}
+        self.assertEqual(ids, {"100", "101"})
+
+        by_id = {fp.osm_id: fp for fp in fps}
+        self.assertFalse(by_id["100"].is_part)
+        self.assertAlmostEqual(by_id["100"].min_height, 0.0)
+        self.assertTrue(by_id["101"].is_part)
+        self.assertAlmostEqual(by_id["101"].min_height, 12.7)
+        self.assertAlmostEqual(osm_buildings.parse_building_height(by_id["101"].tags), 21.2)
+
+        # Ground-level polygon filter excludes the skybridge (min_height=12.7 >= 2.5)
+        proj = _simple_local_projector()
+        ground_polys = osm_buildings.get_ground_level_building_polygons(fps, proj, clearance_m=2.5)
+        self.assertEqual(len(ground_polys), 1)
+
+    def test_skybridge_extrusion_bounds_soffit_and_uvs(self):
+        # 10m x 6m rectangular bridge suspended from z=12.7m to z=21.2m
+        poly = [(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0)]
+        slots = osm_buildings.extrude_building_mesh_multislot(
+            poly,
+            height=21.2,
+            base_z=0.0,
+            min_height=12.7,
+        )
+        # Must emit walls, roofs, AND soffits
+        self.assertIn("walls", slots)
+        self.assertIn("roofs", slots)
+        self.assertIn("soffits", slots)
+
+        w_verts, _, _, w_uvs = slots["walls"]
+        r_verts, r_tris, r_norms, _ = slots["roofs"]
+        s_verts, s_tris, s_norms, _ = slots["soffits"]
+
+        self.assertGreater(len(w_verts), 0)
+        self.assertGreater(len(r_tris), 0)
+        self.assertGreater(len(s_tris), 0)
+
+        # No vertex below min_height (12.7) or above height (21.2)
+        all_z = [v[2] for v in w_verts + r_verts + s_verts]
+        self.assertAlmostEqual(min(all_z), 12.7, places=4)
+        self.assertAlmostEqual(max(all_z), 21.2, places=4)
+
+        # Roof normals +Z; Soffit normals -Z
+        for n in r_norms:
+            self.assertEqual(n, (0.0, 0.0, 1.0))
+        for n in s_norms:
+            self.assertEqual(n, (0.0, 0.0, -1.0))
+
+        # Check UE CW winding on soffit triangles: Cross(V2 - V0, V1 - V0).z < 0 (pointing down)
+        for i0, i1, i2 in s_tris:
+            v0, v1, v2 = s_verts[i0], s_verts[i1], s_verts[i2]
+            e1 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            e2 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            cz = e1[0] * e2[1] - e1[1] * e2[0]
+            self.assertLess(cz, 0.0, "Soffit triangle winding must face downward (-Z) in UE")
+
+        # Continuous vertical UV offset
+        v_coords = [uv[1] for uv in w_uvs]
+        self.assertAlmostEqual(min(v_coords), 12.7 / 3.5, places=3)
+        self.assertAlmostEqual(max(v_coords), 21.2 / 3.5, places=3)
+
+        # Grounded building (min_height=0) must NOT emit soffit geometry
+        grounded_slots = osm_buildings.extrude_building_mesh_multislot(
+            poly, height=15.0, base_z=0.0, min_height=0.0
+        )
+        self.assertEqual(len(grounded_slots["soffits"][0]), 0)
+        self.assertEqual(len(grounded_slots["soffits"][1]), 0)
+
+    def test_build_multislot_layers_emits_soffits_slot(self):
+        fp_ground = osm_buildings.BuildingFootprint(
+            osm_id="1",
+            tags={"building": "yes", "height": "15"},
+            nodes=[(52.5170, 13.3880), (52.5170, 13.3881), (52.5171, 13.3881), (52.5171, 13.3880)],
+            min_height=0.0,
+        )
+        fp_bridge = osm_buildings.BuildingFootprint(
+            osm_id="2",
+            tags={"building:part": "yes", "height": "21.2", "min_height": "12.7"},
+            nodes=[(52.5170, 13.3882), (52.5170, 13.3883), (52.5171, 13.3883), (52.5171, 13.3882)],
+            min_height=12.7,
+            is_part=True,
+        )
+        layers = osm_buildings.build_osm_buildings_multislot_layers(
+            [fp_ground, fp_bridge],
+            project_coord_fn=_simple_local_projector(),
+        )
+        self.assertIn("soffits", layers)
+        self.assertEqual(layers["soffits"]["name"], "OSM_Buildings_Soffits")
+        self.assertGreater(len(layers["soffits"]["triangles"]), 0)
+        self.assertTrue(all(abs(v[2] - 12.7) < 1e-4 for v in layers["soffits"]["vertices"]))
+
+
+class TestPhase2GltfAndOsm3DModels(unittest.TestCase):
+    """Phase 2: Draco + KTX2 GLB parsing, node hierarchy, manifest.json placement, suppression."""
+
+    @unittest.skipUnless(SAMPLE_GLB_WAY.is_file() and SAMPLE_GLB_NODE.is_file(), "Sample HERE GLB files not present")
+    def test_parse_here_draco_ktx2_glb_files(self):
+        # Single-mesh GLB (5944109624.glb)
+        parts_way = mesh_importer.parse_gltf_file(SAMPLE_GLB_WAY, convert_yup_to_carla_zup=True)
+        self.assertEqual(len(parts_way), 1)
+        p0 = parts_way[0]
+        self.assertEqual(len(p0.vertices), 1085)
+        self.assertEqual(len(p0.triangles), 597)
+        self.assertEqual(len(p0.normals), len(p0.vertices))
+        self.assertEqual(len(p0.uvs), len(p0.vertices))
+        self.assertIn("albedo", p0.extracted_textures)
+        self.assertTrue(p0.extracted_textures["albedo"][1].startswith(b"\x89PNG"))
+
+        # Check Z range matches height_above_ground (~16.5m half-height -> ~33m tall)
+        zs = [v[2] for v in p0.vertices]
+        self.assertAlmostEqual(min(zs), -16.5, delta=0.5)
+        self.assertAlmostEqual(max(zs), 16.5, delta=0.5)
+
+        # Verify outward normal agreement (>95% of triangles match UE CW winding)
+        agree = 0
+        total = 0
+        for i0, i1, i2 in p0.triangles:
+            v0, v1, v2 = p0.vertices[i0], p0.vertices[i1], p0.vertices[i2]
+            e1 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            e2 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            cx = e1[1] * e2[2] - e1[2] * e2[1]
+            cy = e1[2] * e2[0] - e1[0] * e2[2]
+            cz = e1[0] * e2[1] - e1[1] * e2[0]
+            clen = math.sqrt(cx * cx + cy * cy + cz * cz)
+            if clen < 1e-9:
+                continue
+            n0 = p0.normals[i0]
+            dot = (cx * n0[0] + cy * n0[1] + cz * n0[2]) / clen
+            if dot > 0.0:
+                agree += 1
+            total += 1
+        self.assertGreater(agree / max(total, 1), 0.95)
+
+        # Multi-mesh GLB (5944109666.glb, 2 sub-meshes under root node transform)
+        parts_node = mesh_importer.parse_gltf_file(SAMPLE_GLB_NODE, convert_yup_to_carla_zup=True)
+        self.assertEqual(len(parts_node), 2)
+        for p in parts_node:
+            self.assertGreater(len(p.vertices), 500)
+            self.assertGreater(len(p.triangles), 400)
+            self.assertIn("albedo", p.extracted_textures)
+            self.assertTrue(p.extracted_textures["albedo"][1].startswith(b"\x89PNG"))
+
+    @unittest.skipUnless(
+        SAMPLE_OSM.is_file() and SAMPLE_MANIFEST.is_file() and SAMPLE_GLB_WAY.is_file() and SAMPLE_GLB_NODE.is_file(),
+        "Sample HERE map.osm and models not present",
+    )
+    def test_extract_and_pack_here_osm_3d_models(self):
+        refs, found_manifest = osm_3d_models.extract_osm_3d_models(
+            SAMPLE_OSM,
+            models_dir=SAMPLE_MODELS_DIR,
+        )
+        self.assertEqual(found_manifest, SAMPLE_MANIFEST.resolve())
+        self.assertEqual(len(refs), 22)
+
+        resolved = [r for r in refs if r.resolved_path is not None]
+        self.assertEqual(len(resolved), 2)
+        self.assertEqual({r.resolved_path.stem for r in resolved}, {"5944109624", "5944109666"})
+
+        proj = _simple_local_projector()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            res = osm_3d_models.import_and_pack_osm_3d_models(
+                refs,
+                project_coord_fn=proj,
+                meshes_dir=tmp_path / "Meshes",
+                textures_dir=tmp_path / "Textures",
+            )
+            self.assertEqual(len(res["records"]), 2)
+            self.assertEqual(len(res["missing"]), 20)
+            self.assertEqual(len(res["errors"]), 0)
+            # 1 layer for 5944109624 + 2 layers for 5944109666
+            self.assertEqual(len(res["layers"]), 3)
+            # Way 104769 (5944109624) must be suppressed from procedural building extrusion
+            self.assertEqual(res["loaded_way_ids"], {"104769"})
+
+            # Verify all 3 layers have valid .cmesh, relative PNG albedo textures, and grounded transforms
+            for layer in res["layers"]:
+                self.assertTrue((tmp_path / layer["mesh_file"]).is_file())
+                self.assertEqual(layer["material_preset"], "custom_pbr")
+                tex_rel = layer["material_params"]["albedo_texture_path"]
+                self.assertTrue(tex_rel.startswith("Textures/"))
+                self.assertTrue((tmp_path / tex_rel).is_file())
+                self.assertGreater(layer["transform"]["location"][2], 10.0)
+
+            # Verify obstacle surfaces are grounded near z=0
+            for verts, tris in res["obstacle_surfaces"]:
+                self.assertGreater(len(tris), 0)
+                min_z = min(v[2] for v in verts)
+                max_z = max(v[2] for v in verts)
+                self.assertGreaterEqual(min_z, -1.0)
+                self.assertGreater(max_z, 25.0)
+
+            # Verify manifest JSON persistence
+            m_path = tmp_path / "Placements" / "osm_3d_models.json"
+            osm_3d_models.save_osm_3d_models_manifest(res, m_path, source_manifest=found_manifest)
+            saved = json.loads(m_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["counts"]["loaded_models"], 2)
+            self.assertEqual(saved["counts"]["missing_models"], 20)
+            self.assertEqual(saved["counts"]["suppressed_building_ways"], 1)
+
+            # Verify spatial 2D triangle-coverage suppression catches node-referenced
+            # landmarks (Rotes Rathaus 104410 + Nikolaikirche 111519) without suppressing
+            # adjacent neighbors or courtyard buildings (110673).
+            all_fps = osm_buildings.extract_osm_building_footprints(SAMPLE_OSM)
+            spatial_ids = osm_3d_models.find_overlapping_building_way_ids(
+                all_fps,
+                res["obstacle_surfaces"],
+                project_coord_fn=proj,
+            )
+            self.assertIn("104769", spatial_ids)  # Botschaft Russischen Föderation
+            self.assertIn("104410", spatial_ids)  # Rotes Rathaus
+            self.assertIn("111519", spatial_ids)  # Nikolaikirche
+            self.assertNotIn("110673", spatial_ids)  # Courtyard building inside embassy block
+            self.assertNotIn("107917", spatial_ids)  # Neighboring building next to Rotes Rathaus
+
+
+class TestPedestrianWalkwayRibbons(unittest.TestCase):
+    """Linear OSM footway / pedestrian walkway ribbon extraction & mesh extrusion."""
+
+    def test_extract_and_extrude_walkways(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="1" lat="52.5180" lon="13.4050"/>
+  <node id="2" lat="52.5180" lon="13.4055"/>
+  <node id="3" lat="52.5183" lon="13.4055"/>
+  <node id="4" lat="52.5183" lon="13.4050"/>
+  <way id="200">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/>
+    <tag k="highway" v="footway"/>
+  </way>
+  <way id="201">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="footway"/>
+    <tag k="surface" v="unpaved"/>
+  </way>
+  <way id="202">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="pedestrian"/>
+  </way>
+  <way id="203">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="highway" v="footway"/>
+  </way>
+  <way id="204">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="footway"/>
+    <tag k="footway" v="sidewalk"/>
+  </way>
+  <way id="205">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="highway" v="pedestrian"/>
+    <tag k="area" v="yes"/>
+  </way>
+</osm>"""
+        walkways = osm_terrain.extract_osm_pedestrian_walkways(xml)
+        by_id = {w.osm_id: w for w in walkways}
+        self.assertEqual(set(by_id.keys()), {"200", "201", "202", "203"})
+        self.assertEqual(by_id["200"].category, "walkways")
+        self.assertAlmostEqual(by_id["200"].width_m, 2.6)
+        self.assertEqual(by_id["201"].category, "unpaved_walkways")
+        self.assertAlmostEqual(by_id["202"].width_m, 4.5)
+        self.assertTrue(by_id["203"].is_closed)
+
+        layers = osm_terrain.build_osm_terrain_layers(
+            [],
+            project_coord_fn=_simple_local_projector(52.518, 13.405),
+            include_subbase=False,
+            walkways=walkways,
+        )
+        self.assertIn("walkways", layers)
+        self.assertIn("unpaved_walkways", layers)
+        self.assertEqual(layers["walkways"]["name"], "OSM_Terrain_Walkways")
+        self.assertEqual(layers["walkways"]["semantic_label"], "Sidewalks")
+        self.assertGreater(len(layers["walkways"]["triangles"]), 10)
+        self.assertGreater(len(layers["unpaved_walkways"]["triangles"]), 2)
+
+        # Verify all skyward top triangles in walkways use UE CW upward winding
+        verts = layers["walkways"]["vertices"]
+        norms = layers["walkways"]["normals"]
+        for i0, i1, i2 in layers["walkways"]["triangles"]:
+            if norms[i0] == (0.0, 0.0, 1.0):
+                v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+                cross_z = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0])
+                self.assertLess(cross_z, 0.0, "Walkway top triangle must face skyward (+Z) in UE CW winding")
+
+
+SAMPLE_V3_OSM = Path("/Users/ra94giv/Downloads/carla1.0_map_v3/map.osm")
+
+
+class TestPhase3HdlmOpenDrive(unittest.TestCase):
+    """Phase 3: HERE HDLM highway=lane / lane_group -> OpenDRIVE + clipped SD fallback."""
+
+    def test_synthetic_bidirectional_and_oneway_hdlm_to_xodr(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="1" lat="52.51800" lon="13.39000"/>
+  <node id="2" lat="52.51800" lon="13.39100"/>
+  <node id="3" lat="52.51803" lon="13.39000"/>
+  <node id="4" lat="52.51803" lon="13.39100"/>
+  <node id="5" lat="52.51797" lon="13.39000"/>
+  <node id="6" lat="52.51797" lon="13.39100"/>
+  <way id="10">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="highway" v="lane_group"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="maxspeed" v="50"/>
+  </way>
+  <way id="11">
+    <nd ref="4"/><nd ref="3"/>
+    <tag k="highway" v="lane"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="lane:index" v="1"/>
+    <tag k="lane:type" v="driving"/>
+    <tag k="here:direction" v="backward"/>
+    <tag k="boundary:left" v="1"/>
+    <tag k="boundary:right" v="2"/>
+    <tag k="maxspeed" v="50"/>
+  </way>
+  <way id="12">
+    <nd ref="5"/><nd ref="6"/>
+    <tag k="highway" v="lane"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="lane:index" v="2"/>
+    <tag k="lane:type" v="driving"/>
+    <tag k="here:direction" v="forward"/>
+    <tag k="boundary:left" v="2"/>
+    <tag k="boundary:right" v="3"/>
+    <tag k="maxspeed" v="50"/>
+  </way>
+  <way id="21">
+    <nd ref="3"/><nd ref="4"/>
+    <tag k="barrier" v="lane_divider"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="boundary:index" v="1"/>
+    <tag k="road_marking" v="solid_line"/>
+    <tag k="marking:colour" v="white"/>
+  </way>
+  <way id="22">
+    <nd ref="1"/><nd ref="2"/>
+    <tag k="barrier" v="lane_divider"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="boundary:index" v="2"/>
+    <tag k="road_marking" v="dashed_line"/>
+    <tag k="marking:colour" v="white"/>
+  </way>
+  <way id="23">
+    <nd ref="5"/><nd ref="6"/>
+    <tag k="barrier" v="lane_divider"/>
+    <tag k="lane_group_id" v="LG1"/>
+    <tag k="boundary:index" v="3"/>
+    <tag k="road_marking" v="solid_line"/>
+    <tag k="marking:colour" v="white"/>
+  </way>
+</osm>"""
+        self.assertTrue(osm_hdlm_xodr.has_hdlm_lanes(xml))
+        xodr_xml, stats = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(xml, include_sd_fallback=False)
+        self.assertEqual(stats["hd_roads"], 1)
+        self.assertEqual(stats["hd_lanes_mapped"], 2)
+        self.assertIn('type="broken"', xodr_xml)
+        self.assertIn('max="50"', xodr_xml)
+        self.assertIn('id="1" type="driving"', xodr_xml)
+        self.assertIn('id="-1" type="driving"', xodr_xml)
+        # Verify 0.38m gutter shoulder buffer separates driving lane border mark from sidewalk
+        self.assertIn('id="2" type="shoulder"', xodr_xml)
+        self.assertIn('id="3" type="sidewalk"', xodr_xml)
+        self.assertIn('id="-2" type="shoulder"', xodr_xml)
+        self.assertIn('id="-3" type="sidewalk"', xodr_xml)
+
+    @unittest.skipUnless(SAMPLE_V3_OSM.is_file(), "Sample v3 HERE map.osm not present")
+    def test_v3_berlin_hdlm_full_compile_and_carla_validate(self):
+        import carla
+        xodr_xml, stats = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(SAMPLE_V3_OSM, include_sd_fallback=True)
+        self.assertGreater(stats["hd_roads"], 1800)
+        self.assertGreater(stats["hd_junctions"], 200)
+        self.assertGreater(stats["sd_dropped_covered"], 300)
+        self.assertGreater(stats["sd_roads_merged"], 20)
+
+        cmap = carla.Map("HereBerlinHDTest", xodr_xml)
+        wps = cmap.generate_waypoints(2.0)
+        self.assertGreater(len(wps), 65000)
+        # Verify multi-lane roads exist (4+ driving lanes)
+        lanes_per_road = {}
+        for wp in wps:
+            lanes_per_road.setdefault(wp.road_id, set()).add(wp.lane_id)
+        multi_4plus = sum(1 for s in lanes_per_road.values() if len(s) >= 4)
+        self.assertGreater(multi_4plus, 80)
+
+        # Verify junction connecting roads suppress lane markings (type="none")
+        import xml.etree.ElementTree as ET
+        xodr_root = ET.fromstring(xodr_xml)
+        for r in xodr_root.findall("road"):
+            if r.get("junction", "-1") != "-1":
+                for rm in r.findall(".//roadMark"):
+                    self.assertEqual(rm.get("type"), "none")
+
+        # Verify stop lines exclude here:stopping_location=crosswalk and junction-interior bars
+        from osm_crosswalks import extract_osm_crosswalks, make_lat_lon_projector
+        proj = make_lat_lon_projector(carla_map=cmap, xodr_xml=xodr_xml)
+        _, _, _, _, sl_cnt = osm_hdlm_xodr.generate_hdlm_stop_line_meshes(
+            SAMPLE_V3_OSM, project_coord_fn=proj, carla_map=cmap
+        )
+        self.assertGreater(sl_cnt, 150)
+        self.assertLess(sl_cnt, 400)
+
+        # Verify HDLM corridor crosswalks are extracted cleanly as zebra crosswalks
+        cws = extract_osm_crosswalks(SAMPLE_V3_OSM, project_coord_fn=proj, carla_map=cmap)
+        self.assertGreater(len(cws), 100)
+
+        # Verify direction-aware traffic sign snapping: 0 signs placed on driving asphalt/junctions
+        import osm_traffic_signs
+        osm_signs = osm_traffic_signs.extract_osm_traffic_signs(
+            SAMPLE_V3_OSM, project_coord_fn=proj, carla_map=cmap
+        )
+        self.assertGreater(len(osm_signs), 80)
+        for s in osm_signs:
+            wp_chk = cmap.get_waypoint(
+                carla.Location(s.location[0], s.location[1], 0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if wp_chk is not None:
+                d_drv = math.hypot(
+                    s.location[0] - wp_chk.transform.location.x,
+                    s.location[1] - wp_chk.transform.location.y,
+                )
+                self.assertGreaterEqual(
+                    d_drv,
+                    wp_chk.lane_width * 0.5 + 0.25,
+                    f"Sign {s.sign_id} (osm={s.osm_id}) encroached on driving lane (d={d_drv:.2f}m)",
+                )
+
+        # Verify ZERO OpenDRIVE corridor-to-junction-end topology violations and
+        # ZERO unreferenced junction connecting roads (LibCarla skips unreferenced junction roads)
+        roads_xml = {}
+        for r in xodr_root.findall("road"):
+            rid = int(r.attrib["id"])
+            pred = r.find("./link/predecessor")
+            succ = r.find("./link/successor")
+            roads_xml[rid] = (
+                int(r.get("junction", "-1")),
+                (pred.get("elementType"), int(pred.get("elementId")), pred.get("contactPoint")) if pred is not None else None,
+                (succ.get("elementType"), int(succ.get("elementId")), succ.get("contactPoint")) if succ is not None else None,
+            )
+        for rid, (jid, pred, succ) in roads_xml.items():
+            if rid >= 2500 or jid != -1:
+                continue
+            for link in (pred, succ):
+                if link and link[0] == "road" and link[1] in roads_xml:
+                    _, tpred, tsucc = roads_xml[link[1]]
+                    tlink = tpred if link[2] == "start" else tsucc
+                    self.assertFalse(
+                        tlink is not None and tlink[0] == "junction",
+                        f"Corridor road {rid} links to road {link[1]}.{link[2]} which already links to {tlink}",
+                    )
+        ref_conn_roads = {
+            int(c.attrib["connectingRoad"])
+            for j in xodr_root.findall("junction")
+            for c in j.findall("connection")
+        }
+        unref_junc = [rid for rid, (jid, _, _) in roads_xml.items() if jid != -1 and rid not in ref_conn_roads]
+        self.assertEqual(unref_junc, [], f"Unreferenced junction roads skipped by LibCarla: {unref_junc}")
+
+        # Verify ZERO SD fallback roads encroach mid-road or cross onto HD driving asphalt
+        # (collinear butt-joints at open HD coverage boundaries are allowed within <= 4.0 m of an SD endpoint)
+        from collections import defaultdict
+        hd_wps = [w for w in wps if w.road_id < 2500]
+        sd_wps = [w for w in wps if w.road_id >= 2500]
+        sd_road_s_bounds = {}
+        for sw in sd_wps:
+            lo, hi = sd_road_s_bounds.get(sw.road_id, (sw.s, sw.s))
+            sd_road_s_bounds[sw.road_id] = (min(lo, sw.s), max(hi, sw.s))
+        hd_grid = defaultdict(list)
+        for w in hd_wps:
+            hd_grid[(int(w.transform.location.x // 25), int(w.transform.location.y // 25))].append(w)
+        sd_interior_hits = 0
+        for sw in sd_wps:
+            lo_s, hi_s = sd_road_s_bounds[sw.road_id]
+            # Ignore the terminal butt-joint sample where a collinear SD road abuts an HD boundary
+            if (sw.s - lo_s) <= 4.5 or (hi_s - sw.s) <= 4.5:
+                continue
+            lx, ly = sw.transform.location.x, sw.transform.location.y
+            cx, cy = int(lx // 25), int(ly // 25)
+            hit = False
+            for gx in (cx - 1, cx, cx + 1):
+                for gy in (cy - 1, cy, cy + 1):
+                    for hw in hd_grid.get((gx, gy), ()):
+                        if math.hypot(lx - hw.transform.location.x, ly - hw.transform.location.y) < hw.lane_width * 0.5 + 1.0:
+                            sd_interior_hits += 1
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    break
+        self.assertEqual(sd_interior_hits, 0, f"SD fallback roads encroached on HD road asphalt ({sd_interior_hits} interior waypoints)")
+
+
+class TestSidewalkCurbWinding(unittest.TestCase):
+    """Global curb mesh winding verification: 0 back-face-culled faces on left & right sidewalks."""
+
+    def test_left_and_right_sidewalk_curbs_zero_inverted_faces(self):
+        # Road running along +Y: left sidewalk has inner_u = (+1, 0), right sidewalk has inner_u = (-1, 0)
+        left_run = [
+            osm_curbs.CurbRunPoint(s=float(i), x=-5.0, y=float(i), z=0.0, lane_width=2.0, inner_ux=1.0, inner_uy=0.0)
+            for i in range(6)
+        ]
+        right_run = [
+            osm_curbs.CurbRunPoint(s=float(i), x=5.0, y=float(i), z=0.0, lane_width=2.0, inner_ux=-1.0, inner_uy=0.0)
+            for i in range(6)
+        ]
+        mesh = osm_curbs.build_sidewalk_curbs_geometry([left_run, right_run])
+        verts, tris, norms = mesh["vertices"], mesh["triangles"], mesh["normals"]
+        self.assertGreater(len(tris), 100)
+
+        culled = 0
+        for i0, i1, i2 in tris:
+            v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+            e1 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            e2 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            fx = e1[1] * e2[2] - e1[2] * e2[1]
+            fy = e1[2] * e2[0] - e1[0] * e2[2]
+            fz = e1[0] * e2[1] - e1[1] * e2[0]
+            n = norms[i0]
+            if fx * n[0] + fy * n[1] + fz * n[2] < 0.0:
+                culled += 1
+        self.assertEqual(culled, 0, "All curb triangles must be front-facing in UE left-handed CW winding")
+
+    def test_oneway_road_left_sidewalk_id_plus_1_points_toward_asphalt(self):
+        import carla
+
+        # One-way Eastbound road: left sidewalk id=+1, driving lane id=-1, right sidewalk id=-2
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="oneway_curb_test" version="1.0"/>
+  <road name="OneWay" length="20.0" id="1" junction="-1" rule="RHT">
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="20.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0">
+        <left><lane id="1" type="sidewalk"><width sOffset="0" a="2.0" b="0" c="0" d="0"/></lane></left>
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane>
+          <lane id="-2" type="sidewalk"><width sOffset="0" a="2.0" b="0" c="0" d="0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("oneway_curb_test", xodr)
+        runs = osm_curbs.extract_sidewalk_curb_runs(cmap, xodr, step=1.0)
+        self.assertEqual(len(runs), 2)
+        wp_drv = cmap.get_waypoint_xodr(1, -1, 10.0)
+        for run in runs:
+            mid = run[len(run) // 2]
+            # Vector from sidewalk center to driving lane center must agree (+dot) with (inner_ux, inner_uy)
+            dx = wp_drv.transform.location.x - mid.x
+            dy = wp_drv.transform.location.y - mid.y
+            dot = dx * mid.inner_ux + dy * mid.inner_uy
+            self.assertGreater(dot, 0.0, f"Sidewalk inner_u must point toward driving lane (got dot={dot})")
+
+
+if __name__ == "__main__":
+    unittest.main()

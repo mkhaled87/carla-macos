@@ -42,6 +42,17 @@ set (
   ${CARLA_VERSION_MAJOR}.${CARLA_VERSION_MINOR}
 )
 
+# On macOS, default the minimum deployment target to 14.0 (Sonoma) before
+# project() so C/C++ libraries and PythonAPI wheels remain compatible across
+# macOS 14+ instead of locking to the host SDK version.
+if (CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  if (DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} AND NOT "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+    set (CMAKE_OSX_DEPLOYMENT_TARGET "$ENV{MACOSX_DEPLOYMENT_TARGET}" CACHE STRING "Minimum macOS deployment target" FORCE)
+  else ()
+    set (CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+  endif ()
+endif ()
+
 project (
   CARLA
   VERSION

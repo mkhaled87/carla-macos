@@ -253,6 +253,18 @@ set (
 	CACHE STRING ""
 )
 
+# Default minimum macOS deployment target to 14.0 (Sonoma) so built libraries
+# and PythonAPI wheels run across macOS 14+ instead of locking to the host OS
+# version (e.g. macOS 27). Respects explicit -DCMAKE_OSX_DEPLOYMENT_TARGET or
+# MACOSX_DEPLOYMENT_TARGET overrides.
+if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+	if (DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} AND NOT "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+		set (CMAKE_OSX_DEPLOYMENT_TARGET "$ENV{MACOSX_DEPLOYMENT_TARGET}" CACHE STRING "Minimum macOS deployment target" FORCE)
+	else ()
+		set (CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+	endif ()
+endif ()
+
 set (UE_ROOT $ENV{CARLA_UNREAL_ENGINE_PATH})
 
 if (NOT UE_ROOT)

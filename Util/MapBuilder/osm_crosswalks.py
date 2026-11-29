@@ -123,9 +123,15 @@ def extract_osm_crosswalks(
     root = tree.getroot()
 
     raw_crossings: list[tuple[str, float, float, dict[str, str]]] = []
+    nodes_latlon: dict[str, tuple[float, float]] = {}
 
     # 1. Parse crossing nodes
     for node in root.findall("node"):
+        nid = node.get("id")
+        lat_s = node.get("lat")
+        lon_s = node.get("lon")
+        if nid and lat_s and lon_s:
+            nodes_latlon[nid] = (float(lat_s), float(lon_s))
         tags = {t.get("k"): t.get("v") for t in node.findall("tag")}
         # Filter out pure tram / railway crossings
         if tags.get("railway") in ("tram_crossing", "tram_level_crossing", "railway_crossing") and tags.get("highway") != "crossing":
@@ -138,10 +144,23 @@ def extract_osm_crosswalks(
             or ("crossing" in tags and tags.get("highway") != "traffic_signals")
             or (tags.get("highway") == "traffic_signals" and "crossing" in tags)
         )
-        if is_crossing:
-            lat = float(node.get("lat"))
-            lon = float(node.get("lon"))
-            raw_crossings.append((node.get("id"), lat, lon, tags))
+        if is_crossing and lat_s and lon_s:
+            raw_crossings.append((nid or "", float(lat_s), float(lon_s), tags))
+
+    # 1b. Parse HERE HDLM pedestrian crossing stopping locations (here:stopping_location=crosswalk)
+    for way in root.findall("way"):
+        tags = {t.get("k"): t.get("v") for t in way.findall("tag")}
+        if tags.get("here:stopping_location", "").strip().lower() != "crosswalk":
+            continue
+        nd_refs = [nd.get("ref", "") for nd in way.findall("nd") if nd.get("ref", "") in nodes_latlon]
+        if len(nd_refs) < 2:
+            continue
+        lat0, lon0 = nodes_latlon[nd_refs[0]]
+        lat1, lon1 = nodes_latlon[nd_refs[-1]]
+        cw_tags = dict(tags)
+        cw_tags["_hdlm_crosswalk"] = "yes"
+        cw_tags.setdefault("crossing", "zebra")
+        raw_crossings.append((f"hdlm_{way.get('id', '')}", 0.5 * (lat0 + lat1), 0.5 * (lon0 + lon1), cw_tags))
 
     if not raw_crossings:
         return []
@@ -188,12 +207,18 @@ def extract_osm_crosswalks(
         if wp is None:
             continue
 
+        is_hdlm_cw = tags.get("_hdlm_crosswalk") == "yes"
         dist = c_loc.distance(wp.transform.location)
-        if dist > max_road_dist:
+        if dist > (3.5 if is_hdlm_cw else max_road_dist):
             continue
 
-        # If wp is inside an internal junction connecting road, snap to nearest non-junction approach road
+        # If wp is inside an internal junction connecting road:
+        # - For HDLM crosswalk stopping locations, skip junction-interior bars completely
+        #   (corridor approach crosswalks already sit directly on non-junction corridor roads).
+        # - For standard OSM crossing nodes, snap to nearest non-junction approach road.
         if wp.is_junction:
+            if is_hdlm_cw:
+                continue
             best_wp = None
             best_dist = 999.0
             for r in range(2, int(max_road_dist) + 1, 2):
@@ -213,47 +238,147 @@ def extract_osm_crosswalks(
                 continue
             wp = best_wp
 
-        # Query all driving lanes in this carriageway cross-section (same travel direction)
-        lanes = [wp]
-        curr = wp.get_left_lane()
-        while curr is not None and curr.lane_type == carla.LaneType.Driving and curr.lane_id * wp.lane_id > 0:
-            lanes.insert(0, curr)
-            curr = curr.get_left_lane()
-        curr = wp.get_right_lane()
-        while curr is not None and curr.lane_type == carla.LaneType.Driving and curr.lane_id * wp.lane_id > 0:
-            lanes.append(curr)
-            curr = curr.get_right_lane()
+        # Helper: collect all carriageway lanes (driving + wide non-driving/tram/parking/biking
+        # shoulders, excluding only <=0.60 m curb-gutter buffers) across a single OpenDRIVE road
+        # at (road_id, s), returning (t_min, t_max, has_sw_neg, has_sw_pos, lane_ids, has_driving).
+        def _collect_road_span(
+            rid_q: int,
+            s_q: float,
+            ref_x: float,
+            ref_y: float,
+            nx_q: float,
+            ny_q: float,
+            anchor_t: float | None = None,
+        ) -> tuple[float, float, bool, bool, list[int], bool] | None:
+            cw_lanes: list[tuple[float, float, int, bool]] = []  # (tc, hw, lid, is_drv)
+            sw_ts: list[float] = []
+            for cand_lid in range(-12, 13):
+                if cand_lid == 0:
+                    continue
+                w_side = carla_map.get_waypoint_xodr(rid_q, cand_lid, s_q)
+                if w_side is None or w_side.lane_width <= 0.05:
+                    continue
+                lt_name = str(w_side.lane_type).split(".")[-1].lower()
+                tc = (
+                    (w_side.transform.location.x - ref_x) * nx_q
+                    + (w_side.transform.location.y - ref_y) * ny_q
+                )
+                if lt_name == "sidewalk":
+                    sw_ts.append(tc)
+                elif lt_name in ("driving", "biking", "parking", "restricted", "bidirectional", "median", "stop"):
+                    cw_lanes.append((tc, 0.5 * w_side.lane_width, int(w_side.lane_id), lt_name == "driving"))
+                elif lt_name == "shoulder" and w_side.lane_width > 0.60:
+                    # Include real wide shoulders / HERE non_driving tram & median lanes;
+                    # skip narrow <=0.60 m curb-gutter buffers hugging sidewalks.
+                    cw_lanes.append((tc, 0.5 * w_side.lane_width, int(w_side.lane_id), False))
 
-        # Deduplicate crossings that map to nearly the same spot along the road
-        direction_sign = 1 if wp.lane_id > 0 else -1
+            if not cw_lanes:
+                return None
+
+            # If an interior raised sidewalk divides this road into two halves, keep only the
+            # half containing anchor_t so zebra stripes never paint across a raised island.
+            if anchor_t is not None and sw_ts:
+                low_bound = max((st for st in sw_ts if st < anchor_t - 0.25), default=-1e9)
+                high_bound = min((st for st in sw_ts if st > anchor_t + 0.25), default=1e9)
+                filtered = [item for item in cw_lanes if low_bound < item[0] < high_bound]
+                if filtered:
+                    cw_lanes = filtered
+
+            t_min_r = min(tc - hw for tc, hw, _, _ in cw_lanes)
+            t_max_r = max(tc + hw for tc, hw, _, _ in cw_lanes)
+            has_sw_neg_r = any(st < t_min_r + 0.25 for st in sw_ts)
+            has_sw_pos_r = any(st > t_max_r - 0.25 for st in sw_ts)
+            lids_r = [lid for _, _, lid, _ in cw_lanes]
+            has_drv_r = any(is_d for _, _, _, is_d in cw_lanes)
+            return (t_min_r, t_max_r, has_sw_neg_r, has_sw_pos_r, lids_r, has_drv_r)
+
+        cw_heading = wp.transform.rotation.yaw
+        yaw_rad = math.radians(cw_heading)
+        nx_c = -math.sin(yaw_rad)
+        ny_c = math.cos(yaw_rad)
+        ref_x = wp.transform.location.x
+        ref_y = wp.transform.location.y
+        ref_z = wp.transform.location.z
+
+        span_self = _collect_road_span(wp.road_id, wp.s, ref_x, ref_y, nx_c, ny_c, anchor_t=0.0)
+        if span_self is None:
+            t_min, t_max = -0.5 * wp.lane_width, 0.5 * wp.lane_width
+            has_sw_neg, has_sw_pos = True, True
+            lane_ids = [int(wp.lane_id)]
+        else:
+            t_min, t_max, has_sw_neg, has_sw_pos, lane_ids, _ = span_self
+
+        # If either outer edge of wp.road_id has NO sidewalk (e.g. a divided boulevard split
+        # into two abutting opposing 1-way carriageways with no median sidewalk between them),
+        # probe laterally for the adjacent parallel/antiparallel carriageway and span curb-to-curb.
+        paired_roads: list[tuple[int, float]] = [(int(wp.road_id), float(wp.s))]
+        for side_sign, edge_t, has_sw_side in ((-1.0, t_min, has_sw_neg), (+1.0, t_max, has_sw_pos)):
+            if has_sw_side:
+                continue
+            for step_m in (1.0, 2.2, 3.5, 5.0):
+                probe_t = edge_t + side_sign * step_m
+                probe_loc = carla.Location(x=ref_x + probe_t * nx_c, y=ref_y + probe_t * ny_c, z=ref_z)
+                w_other = carla_map.get_waypoint(probe_loc, project_to_road=False, lane_type=carla.LaneType.Any)
+                if w_other is None or int(w_other.road_id) == int(wp.road_id):
+                    continue
+                lt_other = str(w_other.lane_type).split(".")[-1].lower()
+                if lt_other == "sidewalk" or w_other.is_junction:
+                    break
+                # Require parallel or antiparallel carriageway axis (within 25 deg)
+                ang_diff = abs((w_other.transform.rotation.yaw - cw_heading + 90.0) % 180.0 - 90.0)
+                if ang_diff > 25.0:
+                    break
+                span_other = _collect_road_span(
+                    int(w_other.road_id),
+                    float(w_other.s),
+                    ref_x,
+                    ref_y,
+                    nx_c,
+                    ny_c,
+                    anchor_t=probe_t,
+                )
+                if span_other is None:
+                    break
+                o_tmin, o_tmax, o_sw_neg, o_sw_pos, o_lids, o_has_drv = span_other
+                if not o_has_drv:
+                    break
+                # Facing edge of the adjacent carriageway must also have no sidewalk
+                facing_has_sw = o_sw_pos if side_sign < 0 else o_sw_neg
+                gap_m = (edge_t - o_tmax) if side_sign < 0 else (o_tmin - edge_t)
+                if facing_has_sw or gap_m > 5.0:
+                    break
+                t_min = min(t_min, o_tmin)
+                t_max = max(t_max, o_tmax)
+                paired_roads.append((int(w_other.road_id), float(w_other.s)))
+                break
+
+        # True geometric center and curb-to-curb width from outermost carriageway lane edges
+        total_width = max(3.5, t_max - t_min)
+        t_mid = 0.5 * (t_min + t_max)
+        cw_cx = ref_x + t_mid * nx_c
+        cw_cy = ref_y + t_mid * ny_c
+        cw_cz = ref_z
+
+        # Deduplicate crossings that map to nearly the same spot on any spanned road
         is_dup = False
         for p_item in processed_locations:
             if len(p_item) == 5:
-                p_road, p_dir, p_s, p_cx, p_cy = p_item
-                if p_road == wp.road_id and p_dir == direction_sign and abs(wp.s - p_s) < 15.0:
+                p_road, _, p_s, p_cx, p_cy = p_item
+                if any(prid == p_road and abs(ps - p_s) < 15.0 for prid, ps in paired_roads):
                     is_dup = True
                     break
-                if math.hypot(cx - p_cx, cy - p_cy) < dedup_threshold:
+                if math.hypot(cw_cx - p_cx, cw_cy - p_cy) < dedup_threshold:
                     is_dup = True
                     break
             elif len(p_item) == 3:
                 p_road, p_cx, p_cy = p_item
-                if p_road == wp.road_id and math.hypot(cx - p_cx, cy - p_cy) < dedup_threshold:
+                if any(prid == p_road for prid, _ in paired_roads) and math.hypot(cw_cx - p_cx, cw_cy - p_cy) < dedup_threshold:
                     is_dup = True
                     break
         if is_dup:
             continue
-        processed_locations.append((wp.road_id, direction_sign, wp.s, cx, cy))
-
-        total_width = max(3.5, sum(l.lane_width for l in lanes))
-        lane_ids = [l.lane_id for l in lanes]
-        mid_idx = len(lanes) // 2
-        cw_heading = lanes[mid_idx].transform.rotation.yaw
-
-        # Calculate true center of the entire carriageway cross-section across all driving lanes
-        cw_cx = sum(l.transform.location.x for l in lanes) / len(lanes)
-        cw_cy = sum(l.transform.location.y for l in lanes) / len(lanes)
-        cw_cz = sum(l.transform.location.z for l in lanes) / len(lanes)
+        for prid, ps in paired_roads:
+            processed_locations.append((prid, 0, ps, cw_cx, cw_cy))
 
         c_type = tags.get("crossing") or (
             "traffic_signals" if tags.get("highway") == "traffic_signals" or tags.get("crossing_ref") == "pelican" else "zebra"
@@ -261,8 +386,10 @@ def extract_osm_crosswalks(
         has_island = tags.get("crossing:island") == "yes"
         has_tactile = tags.get("tactile_paving") == "yes"
 
-        # Calculate standard zebra stripes count: 0.5m stripe + 0.5m gap = 1.0m period
-        num_stripes = max(3, int(round(total_width / 1.0)))
+        # Calculate standard zebra stripes count (0.5m stripe + 0.5m gap = 1.0m period),
+        # leaving a 0.35m curb setback on each side so stripes reach curb-to-curb without spilling onto curbs.
+        usable_w = max(2.0, total_width - 0.70)
+        num_stripes = max(3, int(math.floor((usable_w + 0.50) / 1.0)))
 
         crosswalks.append(
             CrosswalkItem(
@@ -273,7 +400,7 @@ def extract_osm_crosswalks(
                 lane_ids=lane_ids,
                 heading_deg=cw_heading,
                 carriageway_width=total_width,
-                corridor_length=3.5,
+                corridor_length=2.6 if is_hdlm_cw else 3.5,
                 has_island=has_island,
                 has_tactile=has_tactile,
                 num_stripes=num_stripes,

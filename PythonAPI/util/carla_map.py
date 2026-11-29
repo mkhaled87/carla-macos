@@ -78,9 +78,22 @@ try:
         build_osm_buildings_multislot_layers,
         extract_osm_building_footprints,
         generate_3d_building_placements,
+        get_ground_level_building_polygons,
+    )
+    from Util.MapBuilder.osm_3d_models import (
+        extract_osm_3d_models,
+        find_overlapping_building_way_ids,
+        import_and_pack_osm_3d_models,
+        save_osm_3d_models_manifest,
+    )
+    from Util.MapBuilder.osm_hdlm_xodr import (
+        convert_hdlm_osm_to_xodr,
+        generate_hdlm_stop_line_meshes,
+        has_hdlm_lanes,
     )
     from Util.MapBuilder.osm_terrain import (
         build_osm_terrain_layers,
+        extract_osm_pedestrian_walkways,
         extract_osm_terrain_polygons,
     )
     from Util.MapBuilder.osm_clutter import (
@@ -199,9 +212,22 @@ except ImportError:
         build_osm_buildings_multislot_layers,
         extract_osm_building_footprints,
         generate_3d_building_placements,
+        get_ground_level_building_polygons,
+    )
+    from osm_3d_models import (
+        extract_osm_3d_models,
+        find_overlapping_building_way_ids,
+        import_and_pack_osm_3d_models,
+        save_osm_3d_models_manifest,
+    )
+    from osm_hdlm_xodr import (
+        convert_hdlm_osm_to_xodr,
+        generate_hdlm_stop_line_meshes,
+        has_hdlm_lanes,
     )
     from osm_terrain import (
         build_osm_terrain_layers,
+        extract_osm_pedestrian_walkways,
         extract_osm_terrain_polygons,
     )
     from osm_clutter import (
@@ -713,30 +739,57 @@ def cmd_build(args: argparse.Namespace) -> int:
     # -------------------------------------------------------------------------
     final_xodr_path = bundle_dir / "OpenDrive" / f"{map_name}.xodr"
     xodr_xml_content = ""
+    used_hdlm_roads = False
 
     if osm_path and osm_path.is_file():
-        print(f"[carla-map] Converting OpenStreetMap: {osm_path.name} -> {map_name}.xodr...")
-        osm_xml = osm_path.read_text(encoding="utf-8")
-        settings = carla.Osm2OdrSettings()
-        settings.center_map = True
-        settings.generate_traffic_lights = not getattr(args, "no_traffic_lights", False)
-        settings.all_junctions_with_traffic_lights = not getattr(args, "no_all_junctions_tl", False)
-        settings.default_lane_width = 3.5
-        settings.default_sidewalk_width = 2.8
+        road_source = (
+            getattr(args, "road_source", None)
+            or recipe_dict.get("osm_settings", {}).get("road_source")
+            or "auto"
+        )
+        if road_source in ("auto", "hd") and has_hdlm_lanes(osm_path):
+            include_sd = road_source == "auto"
+            mode_label = "HD-first + clipped SD fallback" if include_sd else "HD-only"
+            print(f"[carla-map] Detected HERE HDLM lane network in {osm_path.name}; compiling OpenDRIVE ({mode_label})...")
+            xodr_xml_content, hdlm_stats = convert_hdlm_osm_to_xodr(
+                osm_path,
+                include_sd_fallback=include_sd,
+                add_corridor_sidewalks=True,
+                default_sidewalk_width=2.0,
+            )
+            used_hdlm_roads = True
+            print(
+                f"[carla-map] Compiled HDLM OpenDRIVE: {hdlm_stats['hd_roads']} HD roads "
+                f"({hdlm_stats['hd_corridor_roads']} corridor, {hdlm_stats['hd_connecting_roads']} connecting across "
+                f"{hdlm_stats['hd_junctions']} junctions; {hdlm_stats['hd_lanes_mapped']} lanes) + "
+                f"{hdlm_stats['sd_roads_merged']} SD fallback roads "
+                f"(dropped {hdlm_stats['sd_dropped_covered']}/{hdlm_stats['sd_total']} HD-covered SD ways, "
+                f"clipped {hdlm_stats['sd_partial_clipped']})."
+            )
+            final_xodr_path.write_text(xodr_xml_content, encoding="utf-8")
+        else:
+            print(f"[carla-map] Converting OpenStreetMap: {osm_path.name} -> {map_name}.xodr...")
+            osm_xml = osm_path.read_text(encoding="utf-8")
+            settings = carla.Osm2OdrSettings()
+            settings.center_map = True
+            settings.generate_traffic_lights = not getattr(args, "no_traffic_lights", False)
+            settings.all_junctions_with_traffic_lights = not getattr(args, "no_all_junctions_tl", False)
+            settings.default_lane_width = 3.5
+            settings.default_sidewalk_width = 2.8
 
-        layer_elev = 0.0
-        if getattr(args, "layer_elevation", None) is not None:
-            layer_elev = float(args.layer_elevation)
-        elif recipe_dict.get("osm_settings", {}).get("elevation_layer_height") is not None:
-            layer_elev = float(recipe_dict["osm_settings"]["elevation_layer_height"])
+            layer_elev = 0.0
+            if getattr(args, "layer_elevation", None) is not None:
+                layer_elev = float(args.layer_elevation)
+            elif recipe_dict.get("osm_settings", {}).get("elevation_layer_height") is not None:
+                layer_elev = float(recipe_dict["osm_settings"]["elevation_layer_height"])
 
-        if layer_elev > 0.0:
-            settings.elevation_layer_height = layer_elev
-            print(f"[carla-map] Setting OSM layer elevation separation: {layer_elev:.1f}m")
+            if layer_elev > 0.0:
+                settings.elevation_layer_height = layer_elev
+                print(f"[carla-map] Setting OSM layer elevation separation: {layer_elev:.1f}m")
 
-        xodr_xml_content = carla.Osm2Odr.convert(osm_xml, settings)
-        xodr_xml_content = clean_junction_sidewalks(xodr_xml_content)
-        final_xodr_path.write_text(xodr_xml_content, encoding="utf-8")
+            xodr_xml_content = carla.Osm2Odr.convert(osm_xml, settings)
+            xodr_xml_content = clean_junction_sidewalks(xodr_xml_content)
+            final_xodr_path.write_text(xodr_xml_content, encoding="utf-8")
     elif xodr_path and xodr_path.is_file():
         print(f"[carla-map] Copying OpenDRIVE file: {xodr_path.name} -> {map_name}.xodr...")
         xodr_xml_content = xodr_path.read_text(encoding="utf-8")
@@ -794,21 +847,109 @@ def cmd_build(args: argparse.Namespace) -> int:
                     obstacle_surfaces.append((geom["vertices"], geom["triangles"]))
 
     # -------------------------------------------------------------------------
-    # 4. Procedural 3D Building Extrusion & Geographic Projection (from OSM)
+    # 3b. OSM-Referenced 3D Models (3d:model / model .glb/.gltf/.obj + manifest)
+    # 4.  Procedural 3D Building Extrusion & Geographic Projection (from OSM)
     # -------------------------------------------------------------------------
     b_verts: list[tuple[float, float, float]] = []
     building_placements: list[dict[str, Any]] = []
+    footprints: list[Any] = []
+    ground_building_polys: list[list[tuple[float, float]]] = []
+    models_3d_file_rel: str | None = None
+    loaded_model_way_ids: set[str] = set()
+    loaded_model_ground_polys: list[list[tuple[float, float]]] = []
+    m3d_res: dict[str, Any] | None = None
+    m3d_found_manifest: Path | None = None
+
     if osm_path:
         project_lat_lon = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml_content)
 
+        # 3b. Ingest OSM-referenced 3D landmark models (node/way `3d:model` / `model` tags)
+        osm_3d_cfg = recipe_dict.get("osm_3d_models", {"enabled": True})
+        no_osm_3d = getattr(args, "no_osm_3d_models", False) or not osm_3d_cfg.get("enabled", True)
+        models_dir_arg = getattr(args, "models_dir", None) or osm_3d_cfg.get("models_dir")
+        models_manifest_arg = getattr(args, "models_manifest", None) or osm_3d_cfg.get("manifest_path")
+
+        if not no_osm_3d:
+            try:
+                model_refs, m3d_found_manifest = extract_osm_3d_models(
+                    osm_path,
+                    models_dir=models_dir_arg,
+                    manifest_path=models_manifest_arg,
+                    project_dir=project_dir,
+                )
+                if model_refs:
+                    if m3d_found_manifest:
+                        print(f"[carla-map] Found {len(model_refs)} OSM 3D model references (manifest: {m3d_found_manifest.name}).")
+                    else:
+                        print(f"[carla-map] Found {len(model_refs)} OSM 3D model references.")
+                    m3d_res = import_and_pack_osm_3d_models(
+                        model_refs,
+                        project_coord_fn=project_lat_lon,
+                        meshes_dir=bundle_dir / "Meshes",
+                        textures_dir=bundle_dir / "Textures",
+                        scale=float(osm_3d_cfg.get("scale", 1.0)),
+                    )
+                    layers.extend(m3d_res["layers"])
+                    obstacle_surfaces.extend(m3d_res["obstacle_surfaces"])
+                    loaded_model_way_ids = m3d_res["loaded_way_ids"]
+                    loaded_model_ground_polys = m3d_res["loaded_ground_polygons"]
+                    ground_building_polys.extend(loaded_model_ground_polys)
+
+                    m3d_manifest_path = bundle_dir / "Placements" / "osm_3d_models.json"
+                    save_osm_3d_models_manifest(m3d_res, m3d_manifest_path, source_manifest=m3d_found_manifest)
+                    models_3d_file_rel = "Placements/osm_3d_models.json"
+
+                    n_loaded = len(m3d_res["records"])
+                    n_missing = len(m3d_res["missing"])
+                    n_err = len(m3d_res["errors"])
+                    print(
+                        f"[carla-map] Packed {n_loaded} OSM 3D models into {len(m3d_res['layers'])} layers "
+                        f"({n_missing} missing, {n_err} errors)."
+                    )
+                    if n_err:
+                        for m_ref, err_msg in m3d_res["errors"][:5]:
+                            print(f"[carla-map] Warning: 3D model '{m_ref}' failed: {err_msg}")
+            except Exception as exc:
+                print(f"[carla-map] Warning: OSM 3D models processing notice: {exc}")
+
         osm_bldgs_cfg = recipe_dict.get("osm_buildings", {"enabled": True})
         if osm_bldgs_cfg.get("enabled", True):
+            def_height = float(osm_bldgs_cfg.get("default_height", 8.0))
+            lvl_height = float(osm_bldgs_cfg.get("level_height", 3.5))
             print(f"[carla-map] Extracting 3D OSM buildings from {osm_path.name}...")
-            footprints = extract_osm_building_footprints(osm_path)
+            footprints = extract_osm_building_footprints(
+                osm_path,
+                exclude_osm_ids=loaded_model_way_ids or None,
+                level_height=lvl_height,
+            )
+
+            if footprints and m3d_res and m3d_res.get("obstacle_surfaces"):
+                spatial_suppressed = find_overlapping_building_way_ids(
+                    footprints,
+                    m3d_res["obstacle_surfaces"],
+                    project_coord_fn=project_lat_lon,
+                )
+                if spatial_suppressed:
+                    footprints = [fp for fp in footprints if fp.osm_id not in spatial_suppressed]
+                    loaded_model_way_ids.update(spatial_suppressed)
+                    m3d_res["loaded_way_ids"] = loaded_model_way_ids
+                    save_osm_3d_models_manifest(
+                        m3d_res,
+                        bundle_dir / "Placements" / "osm_3d_models.json",
+                        source_manifest=m3d_found_manifest,
+                    )
+                    print(
+                        f"[carla-map] Suppressed {len(spatial_suppressed)} additional OSM building extrusions "
+                        f"overlapping loaded 3D landmark meshes (total replaced: {len(loaded_model_way_ids)})."
+                    )
 
             if footprints:
-                def_height = float(osm_bldgs_cfg.get("default_height", 8.0))
-                lvl_height = float(osm_bldgs_cfg.get("level_height", 3.5))
+                elevated_cnt = sum(1 for fp in footprints if getattr(fp, "min_height", 0.0) > 0.05)
+                if elevated_cnt:
+                    print(f"[carla-map] Detected {elevated_cnt} elevated multi-layer building parts / skybridges (min_height > 0).")
+                ground_building_polys.extend(
+                    get_ground_level_building_polygons(footprints, project_lat_lon, clearance_m=2.5)
+                )
 
                 use_3d_models = osm_bldgs_cfg.get("use_3d_models", False)
                 if use_3d_models:
@@ -857,6 +998,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                             project_coord_fn=project_lat_lon,
                             default_height=def_height,
                             level_height=lvl_height,
+                            carla_map=carla_map,
+                            textures_dir=bundle_dir / "Textures",
+                            region_theme=osm_bldgs_cfg.get("region_theme"),
+                            use_pbr_facades=osm_bldgs_cfg.get("use_pbr_facades", True),
                         )
                         total_b_verts = 0
                         total_b_tris = 0
@@ -875,19 +1020,22 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 uvs=l_data["uvs"],
                             )
                             mat_preset = l_data["material_preset"]
-                            if slot_id in ("walls", "modern_walls"):
+                            if slot_id in ("walls", "modern_walls") and "material_params" not in l_data:
                                 mat_preset = osm_bldgs_cfg.get(
                                     "material_preset",
                                     "/Game/Carla/Static/GenericMaterials/Facade/MI_Facade01.MI_Facade01",
                                 )
 
-                            layers.append({
+                            layer_entry: dict[str, Any] = {
                                 "name": l_data["name"],
                                 "mesh_file": cmesh_filename,
                                 "semantic_label": l_data["semantic_label"],
                                 "material_preset": mat_preset,
                                 "enable_collision": l_data["enable_collision"],
-                            })
+                            }
+                            if "material_params" in l_data:
+                                layer_entry["material_params"] = l_data["material_params"]
+                            layers.append(layer_entry)
                             obstacle_surfaces.append((lv, lt))
                             b_verts.extend(lv)
                             total_b_verts += len(lv)
@@ -930,8 +1078,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         subbase_margin = float(getattr(args, "subbase_margin", 50.0))
 
         if not no_terrain:
-            print(f"[carla-map] Extracting urban terrain and landuse polygons from {osm_path.name}...")
+            print(f"[carla-map] Extracting urban terrain, landuse polygons, and pedestrian walkways from {osm_path.name}...")
             terrain_polys = extract_osm_terrain_polygons(osm_path)
+            terrain_walkways = extract_osm_pedestrian_walkways(osm_path)
 
             all_x: list[float] = [wp.transform.location.x for wp in waypoints]
             all_y: list[float] = [wp.transform.location.y for wp in waypoints]
@@ -947,6 +1096,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                 map_bounds=map_bounds,
                 include_subbase=not no_subbase,
                 subbase_margin=subbase_margin,
+                walkways=terrain_walkways,
+                carla_map=carla_map,
             )
 
             for cat_name, t_layer in terrain_layers.items():
@@ -973,8 +1124,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "enable_collision": t_layer["enable_collision"],
                 })
 
-                if cat_name in ("plaza", "grass", "subbase"):
-                    mat_tag = "sidewalk" if cat_name == "plaza" else "grass"
+                if cat_name in ("plaza", "walkways", "unpaved_walkways", "grass", "subbase"):
+                    mat_tag = "sidewalk" if cat_name in ("plaza", "walkways", "unpaved_walkways") else "grass"
                     walkable_surfaces.append((t_verts, t_tris, mat_tag))
 
                 print(f"[carla-map] Generated terrain layer '{t_layer['name']}': {len(t_verts)} vertices, {len(t_tris)} triangles (preset: {t_layer['material_preset']}).")
@@ -1079,12 +1230,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     if osm_path and not no_vegetation:
         print(f"[carla-map] Extracting and synthesizing native CARLA 3D vegetation from {osm_path.name}...")
-        b_polys_for_veg = []
-        if footprints:
-            for fp in footprints:
-                poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                if len(poly) >= 3:
-                    b_polys_for_veg.append(poly)
+        b_polys_for_veg = list(ground_building_polys)
 
         veg_placements, veg_obstacles, veg_trees, veg_bushes = generate_osm_vegetation_placements(
             osm_path,
@@ -1145,13 +1291,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             sat_classification = compute_spectral_classification(sat_img)
             sat_proj = SatelliteProjector(sat_meta, project_lat_lon)
 
-            # Building polygons for exclusion
-            b_polys_for_sat = []
-            if footprints:
-                for fp in footprints:
-                    poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                    if len(poly) >= 3:
-                        b_polys_for_sat.append(poly)
+            # Ground-level building polygons for exclusion (skips elevated skybridges)
+            b_polys_for_sat = list(ground_building_polys)
 
             # Map bounds in simulation space
             all_x_sat = [wp.transform.location.x for wp in waypoints]
@@ -1493,7 +1634,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "mesh_file": "Meshes/osm_sidewalk_curbs.cmesh",
                     "semantic_label": "Sidewalks",
                     "material_preset": curb_mat,
-                    "enable_collision": True,
+                    "enable_collision": False,
                 })
                 walkable_surfaces.append((curb_geom["vertices"], curb_geom["triangles"]))
 
@@ -1523,12 +1664,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     if osm_path and not no_utilities:
         try:
             print(f"[carla-map] Ingesting municipal utilities & fire hydrants from {osm_path.name}...")
-            building_polys_for_util = []
-            if footprints:
-                for fp in footprints:
-                    poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                    if len(poly) >= 3:
-                        building_polys_for_util.append(poly)
+            building_polys_for_util = list(ground_building_polys)
 
             osm_utils = extract_osm_utilities(
                 osm_path,
@@ -1619,12 +1755,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             atlas_path = tex_dir / "traffic_signs_atlas.png"
             generate_traffic_signs_texture_atlas(atlas_path)
 
-            building_polys_for_signs = []
-            if footprints:
-                for fp in footprints:
-                    poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                    if len(poly) >= 3:
-                        building_polys_for_signs.append(poly)
+            building_polys_for_signs = list(ground_building_polys)
 
             osm_signs = extract_osm_traffic_signs(
                 osm_path,
@@ -1642,15 +1773,17 @@ def cmd_build(args: argparse.Namespace) -> int:
                     spacing=sign_spacing,
                     building_polygons=building_polys_for_signs,
                     cycleways=cycleways if "cycleways" in locals() and cycleways else None,
+                    xodr_xml=xodr_xml_content,
                 )
 
             all_traffic_signs = osm_signs + synth_signs
 
             if all_traffic_signs:
-                # 2. 3D Metal Geometry (tubular steel post, ground collar, aluminum bracket, StVO plate)
+                # 2. 3D Metal Geometry (skip signs CARLA spawns natively via OpenDRIVE <signal>)
                 sign_mesh = generate_traffic_signs_mesh(
                     all_traffic_signs,
                     atlas_relative_path="Textures/traffic_signs_atlas.png",
+                    skip_native_xodr_signs=True,
                 )
                 if sign_mesh["vertices"]:
                     cmesh_filename = "Meshes/osm_traffic_signs.cmesh"
@@ -1829,12 +1962,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     parked_cars: list[ClutterItem] = []
 
     if osm_path and not no_clutter:
-        building_polys_for_clutter = []
-        if footprints:
-            for fp in footprints:
-                poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                if len(poly) >= 3:
-                    building_polys_for_clutter.append(poly)
+        building_polys_for_clutter = list(ground_building_polys)
 
         osm_items = extract_osm_clutter(
             osm_path,
@@ -1877,12 +2005,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     street_lamps: list[StreetLamp] = []
     if osm_path and not no_lighting:
-        building_polys_for_lighting = []
-        if footprints:
-            for fp in footprints:
-                poly = [(project_lat_lon(lat, lon)[0], project_lat_lon(lat, lon)[1]) for lat, lon in fp.nodes]
-                if len(poly) >= 3:
-                    building_polys_for_lighting.append(poly)
+        building_polys_for_lighting = list(ground_building_polys)
 
         osm_lamps = extract_osm_street_lamps(
             osm_path,
@@ -1941,25 +2064,278 @@ def cmd_build(args: argparse.Namespace) -> int:
             save_traffic_lights_manifest(traffic_signals, tl_json_path)
             trafficlights_file_rel = "Placements/traffic_lights.json"
 
-            # Physical painted stop line decals before traffic lights
-            stop_line_layer = generate_stop_line_meshes(traffic_signals, carla_map=carla_map, z_offset=0.035)
-            if stop_line_layer and stop_line_layer["vertices"]:
-                sl_cmesh_path = bundle_dir / "Meshes" / "osm_stop_lines.cmesh"
-                write_cmesh_file(
-                    sl_cmesh_path,
-                    vertices=stop_line_layer["vertices"],
-                    triangles=stop_line_layer["triangles"],
-                    normals=stop_line_layer["normals"],
-                    uvs=stop_line_layer["uvs"],
-                )
+            # Physical painted stop line decals: prefer authentic HDLM stop lines when present
+            hd_sl_emitted = False
+            if used_hdlm_roads and osm_path:
+                try:
+                    sl_v, sl_t, sl_n, sl_uv, sl_cnt = generate_hdlm_stop_line_meshes(
+                        osm_path,
+                        project_coord_fn=project_lat_lon,
+                        z_offset=0.028,
+                        carla_map=carla_map,
+                    )
+                    if sl_v and sl_t:
+                        sl_cmesh_path = bundle_dir / "Meshes" / "osm_stop_lines.cmesh"
+                        write_cmesh_file(
+                            sl_cmesh_path,
+                            vertices=sl_v,
+                            triangles=sl_t,
+                            normals=sl_n,
+                            uvs=sl_uv,
+                        )
+                        layers.append({
+                            "name": "OSM_Stop_Lines",
+                            "mesh_file": "Meshes/osm_stop_lines.cmesh",
+                            "semantic_label": "RoadLines",
+                            "material_preset": "crosswalk",
+                            "enable_collision": False,
+                        })
+                        hd_sl_emitted = True
+                        print(f"[carla-map] Generated {sl_cnt} HDLM authentic stop lines ({len(sl_v)} verts, {len(sl_t)} tris).")
+                except Exception as exc:
+                    print(f"[carla-map] Warning: HDLM stop line generation notice: {exc}")
+
+            if not hd_sl_emitted:
+                stop_line_layer = generate_stop_line_meshes(traffic_signals, carla_map=carla_map, z_offset=0.035)
+                if stop_line_layer and stop_line_layer["vertices"]:
+                    sl_cmesh_path = bundle_dir / "Meshes" / "osm_stop_lines.cmesh"
+                    write_cmesh_file(
+                        sl_cmesh_path,
+                        vertices=stop_line_layer["vertices"],
+                        triangles=stop_line_layer["triangles"],
+                        normals=stop_line_layer["normals"],
+                        uvs=stop_line_layer["uvs"],
+                    )
+                    layers.append({
+                        "name": stop_line_layer["name"],
+                        "mesh_file": "Meshes/osm_stop_lines.cmesh",
+                        "semantic_label": stop_line_layer["semantic_label"],
+                        "material_preset": stop_line_layer["material_preset"],
+                        "enable_collision": stop_line_layer["enable_collision"],
+                    })
+                    print(f"[carla-map] Generated {len(stop_line_layer['vertices']) // 4} physical stop lines ({len(stop_line_layer['vertices'])} verts, {len(stop_line_layer['triangles'])} tris).")
+
+    # -------------------------------------------------------------------------
+    # 8.5 Painted Lane Turn Arrows (from HERE HDLM turn:direction / OSM turn:lanes)
+    # -------------------------------------------------------------------------
+    osm_turn_arrows_cfg = recipe_dict.get("osm_turn_arrows", {"enabled": True})
+    if osm_path_resolved and osm_turn_arrows_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import TurnArrowConfig, generate_turn_arrows_mesh
+            except ImportError:
+                from osm_road_markings import TurnArrowConfig, generate_turn_arrows_mesh  # type: ignore
+
+            ta_cfg = TurnArrowConfig(
+                z_offset_m=float(osm_turn_arrows_cfg.get("z_offset_m", 0.018)),
+                arrow_length_m=float(osm_turn_arrows_cfg.get("arrow_length_m", 4.4)),
+                material_preset=str(osm_turn_arrows_cfg.get("material_preset", "marking_white")),
+            )
+            ta_cmesh_path = bundle_dir / "Meshes" / "osm_turn_arrows.cmesh"
+            ta_geom = generate_turn_arrows_mesh(
+                osm_path=osm_path_resolved,
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                output_cmesh_path=ta_cmesh_path,
+                config=ta_cfg,
+            )
+            turn_arrow_coords = [(p.x, p.y) for p in ta_geom.get("placements", [])]
+            if ta_geom and ta_geom["vertices"]:
                 layers.append({
-                    "name": stop_line_layer["name"],
-                    "mesh_file": "Meshes/osm_stop_lines.cmesh",
-                    "semantic_label": stop_line_layer["semantic_label"],
-                    "material_preset": stop_line_layer["material_preset"],
-                    "enable_collision": stop_line_layer["enable_collision"],
+                    "name": "OSM_Turn_Arrows",
+                    "mesh_file": "Meshes/osm_turn_arrows.cmesh",
+                    "semantic_label": "RoadLines",
+                    "material_preset": ta_cfg.material_preset,
+                    "enable_collision": False,
                 })
-                print(f"[carla-map] Generated {len(stop_line_layer['vertices']) // 4} physical stop lines ({len(stop_line_layer['vertices'])} verts, {len(stop_line_layer['triangles'])} tris).")
+                ta_m = ta_geom["metrics"]
+                print(
+                    f"[carla-map] Generated {ta_m.get('total_arrows', 0)} painted lane turn arrows "
+                    f"({len(ta_geom['vertices'])} verts, {len(ta_geom['triangles'])} tris)."
+                )
+        except Exception as exc:
+            turn_arrow_coords = []
+            print(f"[carla-map] Warning: Lane turn arrow generation notice: {exc}")
+    else:
+        turn_arrow_coords = []
+
+    # -------------------------------------------------------------------------
+    # 8.6 Dedicated Bike Lanes (Tinted Oxide-Red Asphalt + Bicycle Stencils)
+    # -------------------------------------------------------------------------
+    osm_bike_cfg = recipe_dict.get("osm_bike_lanes", {"enabled": True})
+    if osm_bike_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import (
+                    BikeLaneConfig,
+                    generate_bike_lane_asphalt_texture,
+                    generate_bike_lanes_meshes,
+                )
+            except ImportError:
+                from osm_road_markings import (  # type: ignore
+                    BikeLaneConfig,
+                    generate_bike_lane_asphalt_texture,
+                    generate_bike_lanes_meshes,
+                )
+
+            bl_cfg = BikeLaneConfig()
+            bl_tex_path = bundle_dir / "Textures" / "bike_lane_red_asphalt.png"
+            bl_surf_path = bundle_dir / "Meshes" / "osm_bike_lanes.cmesh"
+            bl_st_path = bundle_dir / "Meshes" / "osm_bike_stencils.cmesh"
+            bl_res = generate_bike_lanes_meshes(
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                osm_path=osm_path_resolved,
+                output_surface_cmesh_path=bl_surf_path,
+                output_stencils_cmesh_path=bl_st_path,
+                config=bl_cfg,
+            )
+            if bl_res["surface"]["vertices"]:
+                generate_bike_lane_asphalt_texture(bl_tex_path)
+                layers.append({
+                    "name": "OSM_Bike_Lanes",
+                    "mesh_file": "Meshes/osm_bike_lanes.cmesh",
+                    "semantic_label": "Roads",
+                    "material_preset": "custom_pbr",
+                    "material_params": {
+                        "albedo_texture_path": "Textures/bike_lane_red_asphalt.png",
+                        "roughness": 0.88,
+                        "metallic": 0.0,
+                    },
+                    "enable_collision": False,
+                })
+            if bl_res["stencils"]["vertices"]:
+                layers.append({
+                    "name": "OSM_Bike_Stencils",
+                    "mesh_file": "Meshes/osm_bike_stencils.cmesh",
+                    "semantic_label": "RoadLines",
+                    "material_preset": bl_cfg.stencil_material_preset,
+                    "enable_collision": False,
+                })
+            bl_m = bl_res["metrics"]
+            if bl_m.get("corridor_lanes", 0) > 0:
+                print(
+                    f"[carla-map] Generated {bl_m['corridor_lanes']} bike lane corridors "
+                    f"({bl_m['total_length_m']}m, {bl_m['stencils_count']} bicycle stencils)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Bike lane generation notice: {exc}")
+
+    # -------------------------------------------------------------------------
+    # 8.7 Dedicated Bus Lanes ("BUS" Stencils + Breitstrich Divider)
+    # -------------------------------------------------------------------------
+    osm_bus_cfg = recipe_dict.get("osm_bus_lanes", {"enabled": True})
+    if osm_path_resolved and osm_bus_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import BusLaneConfig, generate_bus_lanes_mesh
+            except ImportError:
+                from osm_road_markings import BusLaneConfig, generate_bus_lanes_mesh  # type: ignore
+
+            bus_cfg = BusLaneConfig()
+            bus_cmesh_path = bundle_dir / "Meshes" / "osm_bus_lane_markings.cmesh"
+            bus_res = generate_bus_lanes_mesh(
+                osm_path=osm_path_resolved,
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                output_cmesh_path=bus_cmesh_path,
+                avoid_coords=turn_arrow_coords,
+                config=bus_cfg,
+            )
+            if bus_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Bus_Lane_Markings",
+                    "mesh_file": "Meshes/osm_bus_lane_markings.cmesh",
+                    "semantic_label": "RoadLines",
+                    "material_preset": bus_cfg.material_preset,
+                    "enable_collision": False,
+                })
+                bus_m = bus_res["metrics"]
+                print(
+                    f"[carla-map] Generated {bus_m['bus_lanes']} bus lane corridors "
+                    f"({bus_m['total_length_m']}m, {bus_m['stencils_count']} BUS stencils)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Bus lane generation notice: {exc}")
+
+    # -------------------------------------------------------------------------
+    # 8.8 Non-Driving Gore & Hatched Island Markings (StVO Zeichen 298)
+    # -------------------------------------------------------------------------
+    osm_gore_cfg = recipe_dict.get("osm_gore_markings", {"enabled": True})
+    if osm_path_resolved and osm_gore_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import GoreMarkingConfig, generate_gore_markings_mesh
+            except ImportError:
+                from osm_road_markings import GoreMarkingConfig, generate_gore_markings_mesh  # type: ignore
+
+            gore_cfg = GoreMarkingConfig()
+            gore_cmesh_path = bundle_dir / "Meshes" / "osm_gore_markings.cmesh"
+            gore_res = generate_gore_markings_mesh(
+                osm_path=osm_path_resolved,
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                output_cmesh_path=gore_cmesh_path,
+                config=gore_cfg,
+            )
+            if gore_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Gore_Markings",
+                    "mesh_file": "Meshes/osm_gore_markings.cmesh",
+                    "semantic_label": "RoadLines",
+                    "material_preset": gore_cfg.material_preset,
+                    "enable_collision": False,
+                })
+                gm = gore_res["metrics"]
+                print(
+                    f"[carla-map] Generated {gm['gore_zones']} hatched gore/island zones "
+                    f"({gm['hatch_bars']} diagonal hatch bars)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Gore marking generation notice: {exc}")
+
+    # -------------------------------------------------------------------------
+    # 8.9 Dual-Carriageway Curbed Central Medians (Mittelstreifen)
+    # -------------------------------------------------------------------------
+    osm_medians_cfg = recipe_dict.get("osm_divided_medians", {"enabled": True})
+    if osm_medians_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import (
+                    DividedMedianConfig,
+                    generate_divided_medians_mesh,
+                )
+            except ImportError:
+                from osm_road_markings import (  # type: ignore
+                    DividedMedianConfig,
+                    generate_divided_medians_mesh,
+                )
+
+            med_cfg = DividedMedianConfig()
+            med_cmesh_path = bundle_dir / "Meshes" / "osm_divided_medians.cmesh"
+            med_res = generate_divided_medians_mesh(
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                osm_path=osm_path_resolved,
+                output_cmesh_path=med_cmesh_path,
+                config=med_cfg,
+            )
+            if med_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Divided_Medians",
+                    "mesh_file": "Meshes/osm_divided_medians.cmesh",
+                    "semantic_label": "Sidewalks",
+                    "material_preset": med_cfg.material_preset,
+                    "enable_collision": True,
+                })
+                walkable_surfaces.append((med_res["vertices"], med_res["triangles"]))
+                mm = med_res["metrics"]
+                print(
+                    f"[carla-map] Generated {mm['medians']} curbed dual-carriageway central medians "
+                    f"({mm['total_length_m']}m, {mm['vertices']} verts, {mm['triangles']} tris)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Divided median generation notice: {exc}")
 
     # -------------------------------------------------------------------------
     # 9. Spawn Points & Asset Placements
@@ -2031,6 +2407,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         manifest["utilities_file"] = utilities_file_rel
     if traffic_signs_file_rel:
         manifest["traffic_signs_file"] = traffic_signs_file_rel
+    if models_3d_file_rel:
+        manifest["models_3d_file"] = models_3d_file_rel
 
     manifest_path = bundle_dir / "carla-map.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -2312,6 +2690,25 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 print(f"  Total Signs      : {tot_s:,} metal signboards ({by_type.get('speed_limit', 0)} speed limit, {by_type.get('stop', 0)} stop, {by_type.get('yield', 0)} yield, {by_type.get('priority_road', 0)} priority)")
                 print(f"  Speed Breakdown  : 30 km/h: {by_subtype.get('30', 0)}, 50 km/h: {by_subtype.get('50', 0)}, 60 km/h: {by_subtype.get('60', 0)}")
                 print(f"  Spatial Clearance: Min curb setback {sp_clear.get('min_curb_setback_m', 0.60):.2f}m, zero driving-lane encroachment: {sp_clear.get('zero_driving_lane_encroachment', True)}")
+            except Exception:
+                pass
+
+        # OSM-Referenced 3D Landmark Models
+        models_3d_rel = manifest.get("models_3d_file")
+        if models_3d_rel and (bundle_dir / models_3d_rel).is_file():
+            try:
+                m3d_data = json.loads((bundle_dir / models_3d_rel).read_text(encoding="utf-8"))
+                counts = m3d_data.get("counts", {})
+                print(f"\nOSM-Referenced 3D Landmark Models:")
+                print(
+                    f"  Loaded Models    : {counts.get('loaded_models', 0)} "
+                    f"({counts.get('total_layers', 0)} layers, {counts.get('total_vertices', 0):,} verts, "
+                    f"{counts.get('total_triangles', 0):,} tris)"
+                )
+                print(
+                    f"  Status           : {counts.get('suppressed_building_ways', 0)} building extrusions replaced, "
+                    f"{counts.get('missing_models', 0)} missing, {counts.get('failed_models', 0)} failed"
+                )
             except Exception:
                 pass
 
@@ -2607,6 +3004,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     except Exception as exc:
                         errors.append(f"Traffic signs file '{traffic_signs_rel}' has invalid JSON syntax: {exc}")
 
+            # 16. Check OSM 3D Landmark Models Manifest
+            models_3d_rel = manifest.get("models_3d_file")
+            if models_3d_rel:
+                m3d_path = bundle_dir / models_3d_rel
+                if not m3d_path.is_file():
+                    errors.append(f"OSM 3D models manifest file missing: '{models_3d_rel}'")
+                else:
+                    try:
+                        m3d_data = json.loads(m3d_path.read_text(encoding="utf-8"))
+                        if "models" in m3d_data and "counts" in m3d_data:
+                            checks_passed += 1
+                        else:
+                            errors.append(f"OSM 3D models file '{models_3d_rel}' missing 'models' or 'counts' key.")
+                    except Exception as exc:
+                        errors.append(f"OSM 3D models file '{models_3d_rel}' has invalid JSON syntax: {exc}")
+
         print("=" * 72)
         if errors:
             print(f"[carla-map] VERIFICATION FAILED ({len(errors)} errors found):")
@@ -2704,12 +3117,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                     modified_json = False
                     for layer in jdata.get("layers", []):
                         mp = layer.get("material_params", {})
-                        atp = mp.get("albedo_texture_path")
-                        if atp:
-                            abs_atp = (dest_bundle_dir / atp).resolve() if not Path(atp).is_absolute() else Path(atp)
-                            if abs_atp.is_file():
-                                mp["albedo_texture_path"] = str(abs_atp)
-                                modified_json = True
+                        for tex_key in ("albedo_texture_path", "normal_texture_path", "roughness_texture_path"):
+                            tex_val = mp.get(tex_key)
+                            if tex_val:
+                                abs_tex = (dest_bundle_dir / tex_val).resolve() if not Path(tex_val).is_absolute() else Path(tex_val)
+                                if abs_tex.is_file():
+                                    mp[tex_key] = str(abs_tex)
+                                    modified_json = True
                     if modified_json:
                         with open(json_file, "w", encoding="utf-8") as jf:
                             json.dump(jdata, jf, indent=2)
@@ -2791,6 +3205,10 @@ def main() -> int:
     p_build.add_argument("--osm", help="Direct path to input OpenStreetMap (.osm) file")
     p_build.add_argument("--xodr", help="Direct path to input OpenDRIVE (.xodr) file")
     p_build.add_argument("--meshes", "-m", help="Path to custom 3D mesh file (.obj, .gltf, .glb) or folder")
+    p_build.add_argument("--models-dir", help="Directory containing OSM-referenced 3D models (e.g. models/*.glb)")
+    p_build.add_argument("--models-manifest", help="Optional manifest.json describing OSM-referenced 3D model placements")
+    p_build.add_argument("--no-osm-3d-models", action="store_true", help="Disable ingestion of OSM 3d:model / model references")
+    p_build.add_argument("--road-source", choices=["auto", "hd", "sd"], default="auto", help="Road OpenDRIVE source: auto (HD-first + clipped SD fallback), hd (HD-only), or sd (legacy Osm2Odr)")
     p_build.add_argument("--layer-elevation", type=float, default=None, help="Height separating OSM layers in meters (default: 0.0 or from recipe)")
     p_build.add_argument("--no-terrain", action="store_true", help="Disable procedural OSM terrain and landuse polygon generation")
     p_build.add_argument("--no-subbase", action="store_true", help="Disable continuous sub-base ground plane generation")

@@ -158,30 +158,95 @@ class TrafficSignItem:
 # Atlas Layout & Texture Generation
 # -----------------------------------------------------------------------------
 
-# Atlas grid mapping (4x4 grid in a 1024x1024 texture)
-# Each cell is 256x256 pixels.
+# Atlas grid mapping (5x5 grid in a 1280x1280 texture, 256x256 px per cell)
+ATLAS_GRID_SIZE: int = 5
 ATLAS_CELLS: dict[str, tuple[int, int]] = {
-    # Speed limits row 0
-    "274-30": (0, 0),
-    "274-50": (1, 0),
-    "274-60": (2, 0),
-    "274-80": (3, 0),
-    # Row 1
-    "274-100": (0, 1),
-    "206": (1, 1),       # STOP
-    "205": (2, 1),       # Yield / Give Way
-    "306": (3, 1),       # Priority Road
-    # Row 2
-    "101": (0, 2),       # Danger
-    "133": (1, 2),       # Pedestrian Warning
-    "138": (2, 2),       # Cyclist Warning
-    "278": (3, 2),       # End speed limit
-    # Row 3: Materials
-    "metal_post": (0, 3),    # Galvanized steel post
-    "plate_back": (1, 3),    # RAL 7043 Verkehrsgrau B
-    "bracket": (2, 3),       # Aluminum mounting clamp
-    "zone30": (3, 3),        # StVO 274.1 Zone 30
+    # Row 0: Urban & low speed limits (StVO 274)
+    "274-5": (0, 0),
+    "274-10": (1, 0),
+    "274-20": (2, 0),
+    "274-30": (3, 0),
+    "274-50": (4, 0),
+    # Row 1: Higher speed limits + STOP / Yield
+    "274-60": (0, 1),
+    "274-80": (1, 1),
+    "274-100": (2, 1),
+    "206": (3, 1),       # STOP (octagon)
+    "205": (4, 1),       # Yield / Give Way (inverted triangle)
+    # Row 2: Priority & Regulatory
+    "306": (0, 2),       # Priority Road (yellow diamond)
+    "350": (1, 2),       # Pedestrian Crossing (blue square)
+    "208": (2, 2),       # Yield to Oncoming Traffic (red-ring circle)
+    "278": (3, 2),       # End of Speed Limit (grey-ring diagonal bars)
+    "zone30": (4, 2),    # StVO 274.1 Zone 30 (square)
+    # Row 3: Warning Triangles (upright red-border triangle)
+    "101": (0, 3),       # General Danger ('!')
+    "133": (1, 3),       # Pedestrian Warning
+    "136": (2, 3),       # Children / School Zone
+    "138": (3, 3),       # Cyclist Warning
+    "120": (4, 3),       # Road Narrows
+    # Row 4: More Warnings + Metal/Backing Materials
+    "151": (0, 4),       # Unprotected Railway Crossing
+    "103": (1, 4),       # Sharp Curve / Winding Road Right
+    "metal_post": (2, 4),  # Galvanized steel post
+    "plate_back": (3, 4),  # RAL 7043 Verkehrsgrau B
+    "bracket": (4, 4),     # Aluminum mounting clamp
 }
+
+_SUPPORTED_SPEED_PLATES: tuple[int, ...] = (5, 10, 20, 30, 50, 60, 80, 100)
+
+
+def nearest_speed_plate_value(speed_kmh: float) -> int:
+    """Snaps a numeric speed limit (km/h) to the closest supported StVO 274 plate."""
+    if speed_kmh <= 7.5:
+        return 5
+    if speed_kmh <= 15.0:
+        return 10
+    if speed_kmh <= 25.0:
+        return 20
+    if speed_kmh <= 40.0:
+        return 30
+    if speed_kmh <= 55.0:
+        return 50
+    if speed_kmh <= 70.0:
+        return 60
+    if speed_kmh <= 90.0:
+        return 80
+    return 100
+
+
+def parse_road_speed_limits_from_xodr(xodr_xml: str | None) -> dict[int, float]:
+    """Extracts per-road speed limits (km/h) from OpenDRIVE `<road><type><speed>` tags."""
+    if not xodr_xml:
+        return {}
+    result: dict[int, float] = {}
+    try:
+        root = ET.fromstring(xodr_xml)
+    except Exception:
+        return {}
+    for road in root.findall("road"):
+        rid_s = road.get("id", "")
+        if not rid_s.lstrip("-").isdigit():
+            continue
+        rid = int(rid_s)
+        for t_el in road.findall("type"):
+            sp_el = t_el.find("speed")
+            if sp_el is None:
+                continue
+            max_s = sp_el.get("max", "")
+            unit = (sp_el.get("unit", "km/h") or "km/h").strip().lower()
+            try:
+                val = float(max_s)
+            except ValueError:
+                continue
+            if unit == "m/s":
+                val *= 3.6
+            elif unit == "mph":
+                val *= 1.60934
+            if val > 0.0:
+                result[rid] = val
+                break
+    return result
 
 
 def _get_truetype_font(size: int, bold: bool = True) -> Any:
@@ -204,170 +269,225 @@ def _get_truetype_font(size: int, bold: bool = True) -> Any:
 
 def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
     """
-    Renders a crisp 1024x1024 texture atlas containing authentic German StVO
-    vector graphics, DIN 1451 typography, and realistic metal material backing.
+    Renders a crisp 1280x1280 (5x5 grid, 256x256/cell) texture atlas containing
+    authentic German StVO vector graphics with exact 1:1 UV-calibrated geometry
+    and RAL metal backing materials.
     """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    img = Image.new("RGBA", (1024, 1024), (255, 255, 255, 0))
+    cell_size = 256
+    atlas_px = cell_size * ATLAS_GRID_SIZE
+    img = Image.new("RGBA", (atlas_px, atlas_px), (220, 220, 220, 255))
     draw = ImageDraw.Draw(img)
 
-    cell_size = 256
-    font_large = _get_truetype_font(105, bold=True)
-    font_medium = _get_truetype_font(80, bold=True)
-    font_small = _get_truetype_font(60, bold=True)
+    RED = (212, 24, 24, 255)
+    WHITE = (248, 248, 248, 255)
+    BLACK = (18, 18, 18, 255)
+    BLUE = (18, 86, 168, 255)
+    YELLOW = (245, 205, 25, 255)
 
-    # Helper: draw speed limit circle
-    def draw_speed_circle(col: int, row: int, number_str: str, font: Any) -> None:
-        cx = col * cell_size + cell_size // 2
-        cy = row * cell_size + cell_size // 2
-        r_outer = 118
-        r_inner = 90
-        # Red outer border
-        draw.ellipse([cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer], fill=(225, 25, 25, 255))
-        # White center
-        draw.ellipse([cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner], fill=(250, 250, 250, 255))
-        # Black DIN numeral
-        draw.text((cx, cy), number_str, fill=(15, 15, 15, 255), anchor="mm", font=font)
+    font_1digit = _get_truetype_font(124, bold=True)
+    font_2digit = _get_truetype_font(104, bold=True)
+    font_3digit = _get_truetype_font(76, bold=True)
+    font_stop = _get_truetype_font(66, bold=True)
+    font_bang = _get_truetype_font(108, bold=True)
 
-    # 1. Row 0: Speed limits 30, 50, 60, 80
-    draw_speed_circle(0, 0, "30", font_large)
-    draw_speed_circle(1, 0, "50", font_large)
-    draw_speed_circle(2, 0, "60", font_large)
-    draw_speed_circle(3, 0, "80", font_large)
+    def _cell_origin(col: int, row: int) -> tuple[int, int]:
+        return col * cell_size, row * cell_size
 
-    # 2. Row 1: Speed limit 100
-    draw_speed_circle(0, 1, "100", font_small)
+    def _draw_speed_circle(col: int, row: int, number_str: str) -> None:
+        x0, y0 = _cell_origin(col, row)
+        cx, cy = x0 + 128, y0 + 128
+        # Fill cell background red so mipmap sampling at circle rim never bleeds white
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+        r_outer = 116
+        r_inner = 86
+        draw.ellipse([cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer], fill=RED)
+        draw.ellipse([cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner], fill=WHITE)
+        fnt = font_1digit if len(number_str) == 1 else (font_2digit if len(number_str) == 2 else font_3digit)
+        draw.text((cx, cy), number_str, fill=BLACK, anchor="mm", font=fnt)
 
-    # Cell (1, 1): StVO 206 STOP
-    cx = 1 * cell_size + cell_size // 2
-    cy = 1 * cell_size + cell_size // 2
-    r_stop = 120
-    pts_stop: list[tuple[float, float]] = []
-    for i in range(8):
-        ang = math.pi / 8.0 + i * math.pi / 4.0
-        pts_stop.append((cx + r_stop * math.cos(ang), cy + r_stop * math.sin(ang)))
-    draw.polygon(pts_stop, fill=(215, 20, 20, 255))
-    # Inner white border
-    pts_stop_in: list[tuple[float, float]] = []
-    for i in range(8):
-        ang = math.pi / 8.0 + i * math.pi / 4.0
-        pts_stop_in.append((cx + (r_stop - 8) * math.cos(ang), cy + (r_stop - 8) * math.sin(ang)))
-    draw.polygon(pts_stop_in, outline=(250, 250, 250, 255), width=5)
-    draw.text((cx, cy), "STOP", fill=(255, 255, 255, 255), anchor="mm", font=font_medium)
+    def _draw_warn_tri_base(col: int, row: int) -> tuple[int, int]:
+        """Draws an upright StVO warning triangle with exact UV corners (128,32)-(236,224)-(20,224)."""
+        x0, y0 = _cell_origin(col, row)
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+        outer = [(x0 + 128, y0 + 32), (x0 + 236, y0 + 224), (x0 + 20, y0 + 224)]
+        inner = [(x0 + 128, y0 + 78), (x0 + 204, y0 + 204), (x0 + 52, y0 + 204)]
+        draw.polygon(outer, fill=RED)
+        draw.polygon(inner, fill=WHITE)
+        return x0 + 128, y0 + 158  # Visual centroid of inner white triangle
 
-    # Cell (2, 1): StVO 205 Yield (Inverted triangle)
-    cx = 2 * cell_size + cell_size // 2
-    cy = 1 * cell_size + cell_size // 2
-    h_tri = 195.0
-    w_tri = 220.0
-    pts_yield = [
-        (cx - w_tri / 2.0, cy - h_tri / 3.0),
-        (cx + w_tri / 2.0, cy - h_tri / 3.0),
-        (cx, cy + 2.0 * h_tri / 3.0),
+    # Row 0: Speed limits 5, 10, 20, 30, 50
+    _draw_speed_circle(0, 0, "5")
+    _draw_speed_circle(1, 0, "10")
+    _draw_speed_circle(2, 0, "20")
+    _draw_speed_circle(3, 0, "30")
+    _draw_speed_circle(4, 0, "50")
+
+    # Row 1: Speed limits 60, 80, 100
+    _draw_speed_circle(0, 1, "60")
+    _draw_speed_circle(1, 1, "80")
+    _draw_speed_circle(2, 1, "100")
+
+    # Cell (3, 1): StVO 206 STOP (octagon)
+    x0, y0 = _cell_origin(3, 1)
+    cx, cy = x0 + 128, y0 + 128
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+    r_stop = 118
+    pts_stop = [
+        (cx + r_stop * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
+         cy + r_stop * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
+        for i in range(8)
     ]
-    draw.polygon(pts_yield, fill=(225, 25, 25, 255))
-    pts_yield_in = [
-        (cx - (w_tri - 55) / 2.0, cy - (h_tri - 48) / 3.0),
-        (cx + (w_tri - 55) / 2.0, cy - (h_tri - 48) / 3.0),
-        (cx, cy + 2.0 * (h_tri - 48) / 3.0),
+    pts_stop_in = [
+        (cx + (r_stop - 10) * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
+         cy + (r_stop - 10) * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
+        for i in range(8)
     ]
-    draw.polygon(pts_yield_in, fill=(250, 250, 250, 255))
+    draw.polygon(pts_stop, fill=RED)
+    draw.polygon(pts_stop_in, outline=WHITE, width=6)
+    draw.text((cx, cy), "STOP", fill=WHITE, anchor="mm", font=font_stop)
 
-    # Cell (3, 1): StVO 306 Priority Road (Yellow diamond)
-    cx = 3 * cell_size + cell_size // 2
-    cy = 1 * cell_size + cell_size // 2
-    d_size = 110.0
-    pts_dia = [
-        (cx, cy - d_size),
-        (cx + d_size, cy),
-        (cx, cy + d_size),
-        (cx - d_size, cy),
-    ]
-    draw.polygon(pts_dia, fill=(250, 250, 250, 255))
-    d_inner = 78.0
-    pts_dia_in = [
-        (cx, cy - d_inner),
-        (cx + d_inner, cy),
-        (cx, cy + d_inner),
-        (cx - d_inner, cy),
-    ]
-    draw.polygon(pts_dia_in, fill=(245, 205, 25, 255))  # Authentic StVO RAL 1023 Traffic Yellow
+    # Cell (4, 1): StVO 205 Yield / Give Way (exact UV corners (20,32)-(236,32)-(128,224))
+    x0, y0 = _cell_origin(4, 1)
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+    pts_yield = [(x0 + 20, y0 + 32), (x0 + 236, y0 + 32), (x0 + 128, y0 + 224)]
+    pts_yield_in = [(x0 + 56, y0 + 56), (x0 + 200, y0 + 56), (x0 + 128, y0 + 180)]
+    draw.polygon(pts_yield, fill=RED)
+    draw.polygon(pts_yield_in, fill=WHITE)
 
-    # Cell (0, 2): StVO 101 Danger / Warning (Upright triangle with '!')
-    cx = 0 * cell_size + cell_size // 2
-    cy = 2 * cell_size + cell_size // 2
-    pts_warn = [
-        (cx, cy - 2.0 * h_tri / 3.0),
-        (cx + w_tri / 2.0, cy + h_tri / 3.0),
-        (cx - w_tri / 2.0, cy + h_tri / 3.0),
-    ]
-    draw.polygon(pts_warn, fill=(225, 25, 25, 255))
-    pts_warn_in = [
-        (cx, cy - 2.0 * (h_tri - 48) / 3.0),
-        (cx + (w_tri - 55) / 2.0, cy + (h_tri - 48) / 3.0),
-        (cx - (w_tri - 55) / 2.0, cy + (h_tri - 48) / 3.0),
-    ]
-    draw.polygon(pts_warn_in, fill=(250, 250, 250, 255))
-    draw.text((cx, cy + 10), "!", fill=(15, 15, 15, 255), anchor="mm", font=font_large)
+    # Cell (0, 2): StVO 306 Priority Road (yellow diamond, corners at 16/240)
+    x0, y0 = _cell_origin(0, 2)
+    cx, cy = x0 + 128, y0 + 128
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+    draw.polygon([(cx, y0 + 16), (x0 + 240, cy), (cx, y0 + 240), (x0 + 16, cy)], fill=WHITE, outline=BLACK, width=4)
+    draw.polygon([(cx, y0 + 52), (x0 + 204, cy), (cx, y0 + 204), (x0 + 52, cy)], fill=YELLOW, outline=BLACK, width=3)
 
-    # Cell (1, 2): StVO 133 Pedestrian Warning (Upright triangle with walker icon)
-    cx = 1 * cell_size + cell_size // 2
-    cy = 2 * cell_size + cell_size // 2
-    draw.polygon([(x + cell_size, y) for x, y in pts_warn], fill=(225, 25, 25, 255))
-    draw.polygon([(x + cell_size, y) for x, y in pts_warn_in], fill=(250, 250, 250, 255))
-    # Pedestrian pictogram
-    draw.ellipse([cx - 10, cy - 35, cx + 10, cy - 15], fill=(15, 15, 15, 255))  # Head
-    draw.line([(cx, cy - 15), (cx, cy + 20)], fill=(15, 15, 15, 255), width=8)   # Torso
-    draw.line([(cx, cy - 5), (cx - 20, cy + 10)], fill=(15, 15, 15, 255), width=6)  # Left arm
-    draw.line([(cx, cy - 5), (cx + 20, cy - 15)], fill=(15, 15, 15, 255), width=6)  # Right arm
-    draw.line([(cx, cy + 20), (cx - 18, cy + 50)], fill=(15, 15, 15, 255), width=8) # Left leg
-    draw.line([(cx, cy + 20), (cx + 18, cy + 45)], fill=(15, 15, 15, 255), width=8) # Right leg
+    # Cell (1, 2): StVO 350 Pedestrian Crossing (blue square + white triangle + walker & zebra)
+    x0, y0 = _cell_origin(1, 2)
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=BLUE)
+    draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=BLUE, outline=WHITE, width=6)
+    draw.polygon([(x0 + 128, y0 + 42), (x0 + 216, y0 + 208), (x0 + 40, y0 + 208)], fill=WHITE)
+    # Zebra bars at bottom of white triangle
+    for bx in (x0 + 68, x0 + 96, x0 + 124, x0 + 152, x0 + 180):
+        draw.rectangle([bx - 7, y0 + 182, bx + 7, y0 + 200], fill=BLACK)
+    # Walking pedestrian silhouette
+    px_c, py_c = x0 + 128, y0 + 132
+    draw.ellipse([px_c - 10, py_c - 44, px_c + 10, py_c - 24], fill=BLACK)
+    draw.line([(px_c, py_c - 24), (px_c, py_c + 14)], fill=BLACK, width=10)
+    draw.line([(px_c, py_c - 16), (px_c - 20, py_c + 4)], fill=BLACK, width=7)
+    draw.line([(px_c, py_c - 16), (px_c + 20, py_c - 2)], fill=BLACK, width=7)
+    draw.line([(px_c, py_c + 14), (px_c - 18, py_c + 44)], fill=BLACK, width=9)
+    draw.line([(px_c, py_c + 14), (px_c + 18, py_c + 44)], fill=BLACK, width=9)
 
-    # Cell (2, 2): StVO 138 Cyclist Warning
-    cx = 2 * cell_size + cell_size // 2
-    cy = 2 * cell_size + cell_size // 2
-    draw.polygon([(x + 2 * cell_size, y) for x, y in pts_warn], fill=(225, 25, 25, 255))
-    draw.polygon([(x + 2 * cell_size, y) for x, y in pts_warn_in], fill=(250, 250, 250, 255))
-    # Bicycle pictogram
-    draw.ellipse([cx - 45, cy + 15, cx - 15, cy + 45], outline=(15, 15, 15, 255), width=5) # Rear wheel
-    draw.ellipse([cx + 15, cy + 15, cx + 45, cy + 45], outline=(15, 15, 15, 255), width=5) # Front wheel
-    draw.line([(cx - 30, cy + 30), (cx - 5, cy + 30)], fill=(15, 15, 15, 255), width=5)
-    draw.line([(cx - 5, cy + 30), (cx + 25, cy + 5)], fill=(15, 15, 15, 255), width=5)
-    draw.line([(cx - 30, cy + 30), (cx - 10, cy + 5)], fill=(15, 15, 15, 255), width=5)
-    draw.line([(cx - 10, cy + 5), (cx + 15, cy + 5)], fill=(15, 15, 15, 255), width=5)
-    draw.line([(cx + 30, cy + 30), (cx + 20, cy - 5)], fill=(15, 15, 15, 255), width=5)
-    draw.ellipse([cx - 5, cy - 20, cx + 10, cy - 5], fill=(15, 15, 15, 255)) # Rider head
+    # Cell (2, 2): StVO 208 Yield to Oncoming Traffic (red circle, black up arrow on right, red down arrow on left)
+    x0, y0 = _cell_origin(2, 2)
+    cx, cy = x0 + 128, y0 + 128
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+    draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=RED)
+    draw.ellipse([cx - 86, cy - 86, cx + 86, cy + 86], fill=WHITE)
+    # Left arrow (red, pointing up = our direction must yield)
+    draw.rectangle([cx - 38, cy - 18, cx - 22, cy + 48], fill=RED)
+    draw.polygon([(cx - 30, cy - 52), (cx - 52, cy - 16), (cx - 8, cy - 16)], fill=RED)
+    # Right arrow (black, pointing down = oncoming has priority)
+    draw.rectangle([cx + 22, cy - 48, cx + 38, cy + 18], fill=BLACK)
+    draw.polygon([(cx + 30, cy + 52), (cx + 8, cy + 16), (cx + 52, cy + 16)], fill=BLACK)
 
-    # Cell (3, 2): StVO 278 End of speed limit
-    cx = 3 * cell_size + cell_size // 2
-    cy = 2 * cell_size + cell_size // 2
-    r_end = 118
-    draw.ellipse([cx - r_end, cy - r_end, cx + r_end, cy + r_end], fill=(180, 180, 180, 255))
-    draw.ellipse([cx - (r_end - 10), cy - (r_end - 10), cx + (r_end - 10), cy + (r_end - 10)], fill=(250, 250, 250, 255))
-    # 5 Diagonal black bars
-    for off in [-25, -12, 0, 12, 25]:
-        draw.line([(cx - 85 + off, cy + 85 + off), (cx + 85 + off, cy - 85 + off)], fill=(25, 25, 25, 255), width=6)
+    # Cell (3, 2): StVO 278 End of speed limit (cleanly clipped inside circle)
+    x0, y0 = _cell_origin(3, 2)
+    cx, cy = x0 + 128, y0 + 128
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+    draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=(165, 165, 165, 255))
+    draw.ellipse([cx - 104, cy - 104, cx + 104, cy + 104], fill=WHITE)
+    for off in (-22, -11, 0, 11, 22):
+        draw.line([(cx - 64 + off, cy + 64 + off), (cx + 64 + off, cy - 64 + off)], fill=BLACK, width=5)
 
-    # 4. Row 3: Material Textures
-    # Cell (0, 3): Galvanized tubular steel (clean light metallic grey)
-    x0, y0 = 0 * cell_size, 3 * cell_size
+    # Cell (4, 2): StVO 274.1 Zone 30 (square, cleanly contained)
+    x0, y0 = _cell_origin(4, 2)
+    cx = x0 + 128
+    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+    draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=WHITE, outline=BLACK, width=5)
+    draw.text((cx, y0 + 52), "ZONE", fill=BLACK, anchor="mm", font=_get_truetype_font(40, bold=True))
+    draw.ellipse([cx - 62, y0 + 86, cx + 62, y0 + 210], fill=RED)
+    draw.ellipse([cx - 46, y0 + 102, cx + 46, y0 + 194], fill=WHITE)
+    draw.text((cx, y0 + 148), "30", fill=BLACK, anchor="mm", font=_get_truetype_font(56, bold=True))
+
+    # Row 3: Warning Triangles
+    # Cell (0, 3): StVO 101 Danger ('!')
+    cx, cy = _draw_warn_tri_base(0, 3)
+    draw.text((cx, cy - 2), "!", fill=BLACK, anchor="mm", font=font_bang)
+
+    # Cell (1, 3): StVO 133 Pedestrian Warning
+    cx, cy = _draw_warn_tri_base(1, 3)
+    draw.ellipse([cx - 9, cy - 42, cx + 9, cy - 24], fill=BLACK)
+    draw.line([(cx, cy - 24), (cx, cy + 12)], fill=BLACK, width=9)
+    draw.line([(cx, cy - 16), (cx - 18, cy + 2)], fill=BLACK, width=6)
+    draw.line([(cx, cy - 16), (cx + 18, cy - 6)], fill=BLACK, width=6)
+    draw.line([(cx, cy + 12), (cx - 16, cy + 40)], fill=BLACK, width=8)
+    draw.line([(cx, cy + 12), (cx + 16, cy + 38)], fill=BLACK, width=8)
+
+    # Cell (2, 3): StVO 136 Children / School Zone (two running kids)
+    cx, cy = _draw_warn_tri_base(2, 3)
+    # Taller child (left)
+    draw.ellipse([cx - 26, cy - 36, cx - 10, cy - 20], fill=BLACK)
+    draw.line([(cx - 18, cy - 20), (cx - 18, cy + 12)], fill=BLACK, width=8)
+    draw.line([(cx - 18, cy - 12), (cx - 32, cy + 2)], fill=BLACK, width=5)
+    draw.line([(cx - 18, cy - 12), (cx - 2, cy - 2)], fill=BLACK, width=5)
+    draw.line([(cx - 18, cy + 12), (cx - 30, cy + 38)], fill=BLACK, width=7)
+    draw.line([(cx - 18, cy + 12), (cx - 6, cy + 36)], fill=BLACK, width=7)
+    # Smaller child (right)
+    draw.ellipse([cx + 10, cy - 24, cx + 24, cy - 10], fill=BLACK)
+    draw.line([(cx + 17, cy - 10), (cx + 17, cy + 16)], fill=BLACK, width=7)
+    draw.line([(cx + 17, cy - 4), (cx + 2, cy + 2)], fill=BLACK, width=5)
+    draw.line([(cx + 17, cy - 4), (cx + 30, cy + 6)], fill=BLACK, width=5)
+    draw.line([(cx + 17, cy + 16), (cx + 7, cy + 38)], fill=BLACK, width=6)
+    draw.line([(cx + 17, cy + 16), (cx + 27, cy + 36)], fill=BLACK, width=6)
+
+    # Cell (3, 3): StVO 138 Cyclist Warning
+    cx, cy = _draw_warn_tri_base(3, 3)
+    draw.ellipse([cx - 42, cy + 10, cx - 14, cy + 38], outline=BLACK, width=5)
+    draw.ellipse([cx + 14, cy + 10, cx + 42, cy + 38], outline=BLACK, width=5)
+    draw.line([(cx - 28, cy + 24), (cx - 4, cy + 24)], fill=BLACK, width=5)
+    draw.line([(cx - 4, cy + 24), (cx + 22, cy + 2)], fill=BLACK, width=5)
+    draw.line([(cx - 28, cy + 24), (cx - 8, cy + 2)], fill=BLACK, width=5)
+    draw.line([(cx - 8, cy + 2), (cx + 14, cy + 2)], fill=BLACK, width=5)
+    draw.line([(cx + 28, cy + 24), (cx + 18, cy - 8)], fill=BLACK, width=5)
+    draw.ellipse([cx - 4, cy - 24, cx + 10, cy - 10], fill=BLACK)
+
+    # Cell (4, 3): StVO 120 Road Narrows (both sides converging)
+    cx, cy = _draw_warn_tri_base(4, 3)
+    draw.line([(cx - 24, cy + 36), (cx - 24, cy + 6), (cx - 12, cy - 10), (cx - 12, cy - 36)], fill=BLACK, width=9)
+    draw.line([(cx + 24, cy + 36), (cx + 24, cy + 6), (cx + 12, cy - 10), (cx + 12, cy - 36)], fill=BLACK, width=9)
+
+    # Row 4: Railway Crossing, Curve Right, + Metal Materials
+    # Cell (0, 4): StVO 151 Unprotected Railway Crossing (locomotive / rail silhouette)
+    cx, cy = _draw_warn_tri_base(0, 4)
+    # Train body + cabin + smokestack + wheels
+    draw.rectangle([cx - 34, cy - 4, cx + 26, cy + 22], fill=BLACK)
+    draw.rectangle([cx + 4, cy - 24, cx + 26, cy - 4], fill=BLACK)
+    draw.rectangle([cx - 28, cy - 22, cx - 16, cy - 4], fill=BLACK)
+    draw.ellipse([cx - 28, cy + 20, cx - 12, cy + 36], fill=BLACK)
+    draw.ellipse([cx - 6, cy + 20, cx + 10, cy + 36], fill=BLACK)
+    draw.ellipse([cx + 12, cy + 20, cx + 28, cy + 36], fill=BLACK)
+    # Smoke puffs
+    draw.ellipse([cx - 24, cy - 36, cx - 10, cy - 24], fill=BLACK)
+    draw.ellipse([cx - 10, cy - 40, cx + 2, cy - 30], fill=BLACK)
+
+    # Cell (1, 4): StVO 103 Curve / Winding Road Right
+    cx, cy = _draw_warn_tri_base(1, 4)
+    draw.line([(cx - 12, cy + 38), (cx - 12, cy + 4), (cx + 14, cy - 14), (cx + 14, cy - 34)], fill=BLACK, width=11)
+    draw.polygon([(cx + 14, cy - 46), (cx - 2, cy - 24), (cx + 30, cy - 24)], fill=BLACK)
+
+    # Cell (2, 4): Galvanized tubular steel post
+    x0, y0 = _cell_origin(2, 4)
     draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=(188, 192, 196, 255))
-    # Cell (1, 3): RAL 7043 Verkehrsgrau B backing plate
-    x0, y0 = 1 * cell_size, 3 * cell_size
+    # Cell (3, 4): RAL 7043 Verkehrsgrau B backing plate
+    x0, y0 = _cell_origin(3, 4)
     draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=(78, 84, 82, 255))
-    # Cell (2, 3): Aluminum clamp / bracket
-    x0, y0 = 2 * cell_size, 3 * cell_size
+    # Cell (4, 4): Aluminum clamp / bracket
+    x0, y0 = _cell_origin(4, 4)
     draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=(140, 146, 152, 255))
-    # Cell (3, 3): StVO 274.1 Zone 30 plate
-    x0, y0 = 3 * cell_size, 3 * cell_size
-    draw.rectangle([x0 + 10, y0 + 10, x0 + cell_size - 10, y0 + cell_size - 10], fill=(245, 245, 245, 255), outline=(20, 20, 20, 255), width=4)
-    cx_z, cy_z = x0 + cell_size // 2, y0 + cell_size // 2 - 20
-    draw.text((cx_z, y0 + 40), "ZONE", fill=(20, 20, 20, 255), anchor="mm", font=_get_truetype_font(42, bold=True))
-    draw.ellipse([cx_z - 65, cy_z + 20, cx_z + 65, cy_z + 150], fill=(225, 25, 25, 255))
-    draw.ellipse([cx_z - 48, cy_z + 37, cx_z + 48, cy_z + 133], fill=(250, 250, 250, 255))
-    draw.text((cx_z, cy_z + 85), "30", fill=(15, 15, 15, 255), anchor="mm", font=_get_truetype_font(60, bold=True))
 
     img.save(output_path, "PNG")
     return output_path
@@ -375,11 +495,12 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
 
 def get_atlas_uv_bounds(stvo_code: str) -> tuple[float, float, float, float]:
     """Returns (u_min, v_min, u_max, v_max) in [0, 1] texture coordinates for a given StVO code."""
-    col, row = ATLAS_CELLS.get(stvo_code, (1, 0))  # Default to 274-50
-    u_min = col * 0.25
-    u_max = (col + 1) * 0.25
-    v_min = row * 0.25
-    v_max = (row + 1) * 0.25
+    col, row = ATLAS_CELLS.get(stvo_code, (4, 0))  # Default to 274-50
+    step = 1.0 / float(ATLAS_GRID_SIZE)
+    u_min = col * step
+    u_max = (col + 1) * step
+    v_min = row * step
+    v_max = (row + 1) * step
     return (u_min, v_min, u_max, v_max)
 
 
@@ -481,6 +602,7 @@ def extract_osm_traffic_signs(
 
     nodes_by_id: dict[str, tuple[float, float]] = {}
     sign_nodes: list[dict[str, Any]] = []
+    crosswalk_centers: list[tuple[float, float]] = []
 
     for node in root.findall("node"):
         nid = node.get("id", "")
@@ -489,9 +611,14 @@ def extract_osm_traffic_signs(
         nodes_by_id[nid] = (lat, lon)
 
         tags = {tag.get("k", ""): tag.get("v", "") for tag in node.findall("tag")}
-        traffic_sign = tags.get("traffic_sign", "")
-        maxspeed = tags.get("maxspeed", "")
-        highway = tags.get("highway", "")
+        if tags.get("highway", "").strip().lower() == "crossing":
+            cw_p = project_coord_fn(lat, lon)
+            crosswalk_centers.append((cw_p[0], cw_p[1]))
+        traffic_sign = tags.get("traffic_sign", "").strip()
+        ts_lower = traffic_sign.lower()
+        hazard = tags.get("hazard", "").strip().lower()
+        maxspeed = tags.get("maxspeed", "").strip()
+        highway = tags.get("highway", "").strip().lower()
 
         is_sign = False
         sign_type = "speed_limit"
@@ -500,49 +627,91 @@ def extract_osm_traffic_signs(
         code = "274-50"
         shape = "circle"
 
-        if "274" in traffic_sign or maxspeed:
+        if "274" in ts_lower or maxspeed:
             is_sign = True
             sign_type = "speed_limit"
-            val = parse_maxspeed_value(maxspeed or traffic_sign)
+            val = float(nearest_speed_plate_value(parse_maxspeed_value(maxspeed or traffic_sign)))
             subtype = str(int(val))
             code = f"274-{subtype}"
             shape = "circle"
-        elif "206" in traffic_sign or highway == "stop":
+        elif "206" in ts_lower or ts_lower == "stop" or highway == "stop":
             is_sign = True
             sign_type = "stop"
             subtype = "stop"
             val = 0.0
             code = "206"
             shape = "octagon"
-        elif "205" in traffic_sign or highway == "give_way":
+        elif "205" in ts_lower or ts_lower == "give_way" or highway == "give_way":
             is_sign = True
             sign_type = "yield"
             subtype = "yield"
             val = 0.0
             code = "205"
             shape = "triangle_down"
-        elif "306" in traffic_sign:
+        elif "350" in ts_lower or "pedestrian_crossing" in ts_lower:
+            is_sign = True
+            sign_type = "pedestrian_crossing"
+            subtype = "pedestrian_crossing"
+            val = 0.0
+            code = "350"
+            shape = "square"
+        elif "136" in ts_lower or "school_zone" in ts_lower or "children" in ts_lower:
+            is_sign = True
+            sign_type = "warning"
+            subtype = "school_zone"
+            val = 0.0
+            code = "136"
+            shape = "triangle_up"
+        elif "151" in ts_lower or "201" in ts_lower or "railway_crossing" in ts_lower or hazard == "railway_crossing":
+            is_sign = True
+            sign_type = "warning"
+            subtype = "railway_crossing"
+            val = 0.0
+            code = "151"
+            shape = "triangle_up"
+        elif "120" in ts_lower or "road_narrows" in ts_lower:
+            is_sign = True
+            sign_type = "warning"
+            subtype = "road_narrows"
+            val = 0.0
+            code = "120"
+            shape = "triangle_up"
+        elif "103" in ts_lower or "curve" in ts_lower or "winding_road" in ts_lower:
+            is_sign = True
+            sign_type = "warning"
+            subtype = "curve"
+            val = 0.0
+            code = "103"
+            shape = "triangle_up"
+        elif "208" in ts_lower or "yield_to_oncoming" in ts_lower:
+            is_sign = True
+            sign_type = "yield"
+            subtype = "yield_to_oncoming"
+            val = 0.0
+            code = "208"
+            shape = "circle"
+        elif "306" in ts_lower or "priority_road" in ts_lower:
             is_sign = True
             sign_type = "priority_road"
             subtype = "priority"
             val = 0.0
             code = "306"
             shape = "diamond"
-        elif "101" in traffic_sign:
+        elif "101" in ts_lower or "merge" in ts_lower or "danger" in ts_lower:
             is_sign = True
             sign_type = "warning"
             subtype = "danger"
             val = 0.0
             code = "101"
             shape = "triangle_up"
-        elif "133" in traffic_sign or "134" in traffic_sign:
+        elif "133" in ts_lower or "134" in ts_lower:
             is_sign = True
             sign_type = "warning"
             subtype = "pedestrian"
             val = 0.0
             code = "133"
             shape = "triangle_up"
-        elif "138" in traffic_sign:
+        elif "138" in ts_lower or "cyclist" in ts_lower:
             is_sign = True
             sign_type = "warning"
             subtype = "cyclist"
@@ -565,12 +734,19 @@ def extract_osm_traffic_signs(
             })
 
     # Also parse maxspeed on ways to place speed limit signs at way transitions
+    # and collect HERE HDLM crosswalk locations for upstream crosswalk-sign alignment.
     for way in root.findall("way"):
         tags = {tag.get("k", ""): tag.get("v", "") for tag in way.findall("tag")}
+        if tags.get("here:stopping_location", "").strip().lower() == "crosswalk":
+            nd_refs = [nd.get("ref", "") for nd in way.findall("nd") if nd.get("ref", "") in nodes_by_id]
+            if len(nd_refs) >= 2:
+                p0 = project_coord_fn(*nodes_by_id[nd_refs[0]])
+                p1 = project_coord_fn(*nodes_by_id[nd_refs[-1]])
+                crosswalk_centers.append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])))
         maxspeed = tags.get("maxspeed", "")
         highway = tags.get("highway", "")
         if maxspeed and highway in ("primary", "secondary", "tertiary", "residential", "trunk", "unclassified"):
-            val = parse_maxspeed_value(maxspeed)
+            val = float(nearest_speed_plate_value(parse_maxspeed_value(maxspeed)))
             nd_refs = [nd.get("ref", "") for nd in way.findall("nd")]
             if nd_refs and nd_refs[0] in nodes_by_id:
                 lat, lon = nodes_by_id[nd_refs[0]]
@@ -591,6 +767,159 @@ def extract_osm_traffic_signs(
     items: list[TrafficSignItem] = []
     sign_idx = 1000
 
+    # Cluster nearby crosswalk stopping bars (e.g. opposing-direction HDLM crosswalk bars
+    # ~4-6m apart) into single crosswalk centroids so upstream sign offsets measure from
+    # the true center of the zebra stripes rather than a far-side bar.
+    clustered_crosswalks: list[tuple[float, float]] = []
+    if crosswalk_centers:
+        cw_used = [False] * len(crosswalk_centers)
+        for i, (cx, cy) in enumerate(crosswalk_centers):
+            if cw_used[i]:
+                continue
+            cw_used[i] = True
+            sx_c, sy_c, cnt_c = cx, cy, 1
+            for j in range(i + 1, len(crosswalk_centers)):
+                if not cw_used[j] and math.hypot(crosswalk_centers[j][0] - cx, crosswalk_centers[j][1] - cy) < 8.0:
+                    cw_used[j] = True
+                    sx_c += crosswalk_centers[j][0]
+                    sy_c += crosswalk_centers[j][1]
+                    cnt_c += 1
+            clustered_crosswalks.append((sx_c / cnt_c, sy_c / cnt_c))
+
+    # Pre-index non-junction corridor driving waypoints for direction-aware sign snapping
+    corridor_grid: dict[tuple[int, int], list[Any]] = {}
+    if carla_map is not None:
+        try:
+            for c_wp in carla_map.generate_waypoints(2.0):
+                if c_wp.is_junction or c_wp.lane_type != carla.LaneType.Driving:
+                    continue
+                gx = int(math.floor(c_wp.transform.location.x / 30.0))
+                gy = int(math.floor(c_wp.transform.location.y / 30.0))
+                corridor_grid.setdefault((gx, gy), []).append(c_wp)
+        except Exception:
+            corridor_grid = {}
+
+    def _ang_diff_deg(a_deg: float, b_deg: float) -> float:
+        return abs((a_deg - b_deg + 180.0) % 360.0 - 180.0)
+
+    def _snap_to_corridor_approach(px: float, py: float, dir_deg: float | None, s_type: str) -> Any:
+        if carla_map is None:
+            return None
+        # 1. Try direction-aware match against non-junction corridor driving waypoints
+        if corridor_grid:
+            gx0 = int(math.floor(px / 30.0))
+            gy0 = int(math.floor(py / 30.0))
+            best_in: tuple[float, Any] | None = None
+            best_any: tuple[float, Any] | None = None
+            for gx in (gx0 - 1, gx0, gx0 + 1):
+                for gy in (gy0 - 1, gy0, gy0 + 1):
+                    for c_wp in corridor_grid.get((gx, gy), ()):
+                        cloc = c_wp.transform.location
+                        d = math.hypot(cloc.x - px, cloc.y - py)
+                        if d > 35.0:
+                            continue
+                        if dir_deg is not None:
+                            compass = (c_wp.transform.rotation.yaw + 90.0) % 360.0
+                            ad = _ang_diff_deg(compass, dir_deg)
+                            if ad > 40.0:
+                                continue
+                            score = d + 0.15 * ad
+                        else:
+                            score = d
+                        fwd = c_wp.transform.get_forward_vector()
+                        proj_along = (px - cloc.x) * fwd.x + (py - cloc.y) * fwd.y
+                        if proj_along >= -3.0:
+                            if best_in is None or score < best_in[0]:
+                                best_in = (score, c_wp)
+                        if best_any is None or score < best_any[0]:
+                            best_any = (score, c_wp)
+
+            chosen = best_in[1] if best_in is not None else (best_any[1] if best_any is not None else None)
+            if chosen is not None:
+                # For yield/stop signs, step ~2.5m upstream if sitting right on the junction mouth
+                if s_type in ("yield", "stop"):
+                    try:
+                        nxt = chosen.next(3.0)
+                        at_junc_mouth = (not nxt) or any(w.is_junction for w in nxt)
+                        if at_junc_mouth:
+                            prevs = chosen.previous(2.5)
+                            for pw in prevs:
+                                if not pw.is_junction and pw.road_id == chosen.road_id:
+                                    chosen = pw
+                                    break
+                    except Exception:
+                        pass
+                return chosen
+
+        # 2. Fallback to nearest Driving waypoint only if non-junction
+        wp_raw = carla_map.get_waypoint(carla.Location(x=px, y=py, z=0.0), project_to_road=True, lane_type=carla.LaneType.Driving)
+        if wp_raw is not None and not wp_raw.is_junction:
+            return wp_raw
+        return None
+
+    def _compute_clear_sidewalk_pos(curr_wp: Any, base_setback: float = 0.55) -> tuple[float, float, float, float, float, float] | None:
+        """
+        Steps from the outermost right driving lane across any right-adjacent bike/shoulder
+        lanes onto the sidewalk and verifies zero driving-asphalt encroachment.
+        Returns (sx, sy, sz, nx, ny, effective_setback) or None if blocked by asphalt.
+        """
+        extra_lat = 0.0
+        probe = curr_wp
+        for _ in range(6):
+            rl = probe.get_right_lane()
+            if rl is None or rl.road_id != curr_wp.road_id or rl.lane_id * curr_wp.lane_id <= 0:
+                break
+            if rl.lane_type in (
+                carla.LaneType.Shoulder,
+                carla.LaneType.Biking,
+                carla.LaneType.Border,
+                carla.LaneType.Parking,
+                carla.LaneType.Restricted,
+                carla.LaneType.Stop,
+                carla.LaneType.Median,
+            ):
+                extra_lat += rl.lane_width
+                probe = rl
+            else:
+                break
+
+        yaw_rad = math.radians(curr_wp.transform.rotation.yaw)
+        nx, ny = -math.sin(yaw_rad), math.cos(yaw_rad)
+        half_lane = curr_wp.lane_width * 0.5
+        loc = curr_wp.transform.location
+
+        roadway_mask = (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Restricted
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Stop
+        )
+        for extra_nudge in (0.0, 0.45, 0.90, 1.50):
+            eff_setback = base_setback + extra_lat + extra_nudge
+            sx = loc.x + (half_lane + eff_setback) * nx
+            sy = loc.y + (half_lane + eff_setback) * ny
+            sz = loc.z
+            if carla_map.get_waypoint(
+                carla.Location(x=sx, y=sy, z=0.0),
+                project_to_road=False,
+                lane_type=roadway_mask,
+            ) is not None:
+                continue
+            wp_chk = carla_map.get_waypoint(
+                carla.Location(x=sx, y=sy, z=0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if wp_chk is not None:
+                d_drv = math.hypot(sx - wp_chk.transform.location.x, sy - wp_chk.transform.location.y)
+                if d_drv < (wp_chk.lane_width * 0.5 + 0.30):
+                    continue
+            return (sx, sy, sz, nx, ny, eff_setback)
+        return None
+
     for sn in sign_nodes:
         x, y = sn["pos_2d"]
         road_id = -1
@@ -601,43 +930,104 @@ def extract_osm_traffic_signs(
         curb_setback = 0.60
         lane_clearance = 0.60
         z = 0.0
+        nx, ny = 0.0, 1.0
 
         if carla_map is not None:
-            sample_loc = carla.Location(x=x, y=y, z=0.0)
-            wp = carla_map.get_waypoint(sample_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
-            if wp is not None:
-                # Find outermost driving lane on right side (standard RHT)
-                curr_wp = wp
-                while curr_wp.get_right_lane() is not None and curr_wp.get_right_lane().lane_type == carla.LaneType.Driving:
-                    curr_wp = curr_wp.get_right_lane()
+            dir_deg: float | None = None
+            raw_dir = sn["tags"].get("direction", "").strip()
+            if raw_dir:
+                try:
+                    dir_deg = float(raw_dir)
+                except ValueError:
+                    dir_deg = None
 
-                road_id = curr_wp.road_id
-                lane_id = curr_wp.lane_id
-                s_coord = curr_wp.s
+            wp = _snap_to_corridor_approach(x, y, dir_deg, sn["sign_type"])
+            if wp is None:
+                continue
 
-                # Calculate cumulative carriageway width to outer curb
-                t_coord = _compute_outer_curb_t(curr_wp, curb_setback)
+            # Crosswalk signs (StVO 350) MUST always stand BEFORE the crosswalk in
+            # the direction of travel, facing incoming traffic. In HERE Map Attributes
+            # v8, both directions of a link share `here:position=source_node`, so one
+            # direction's raw node falls after the crosswalk. Re-anchor directly
+            # upstream (2.5-6.0m before) of the matched crosswalk along this lane's
+            # travel direction.
+            if sn["sign_type"] == "pedestrian_crossing" and clustered_crosswalks:
+                wloc = wp.transform.location
+                wyaw = wp.transform.rotation.yaw
+                wrad = math.radians(wyaw)
+                fx, fy = math.cos(wrad), math.sin(wrad)
+                rx, ry = -math.sin(wrad), math.cos(wrad)
+                best_cw: tuple[float, float, float] | None = None
+                for cwx, cwy in clustered_crosswalks:
+                    dx_c, dy_c = cwx - wloc.x, cwy - wloc.y
+                    d_c = math.hypot(dx_c, dy_c)
+                    if d_c > 28.0:
+                        continue
+                    lat_c = abs(dx_c * rx + dy_c * ry)
+                    if lat_c > 12.0:
+                        continue
+                    if best_cw is None or d_c < best_cw[0]:
+                        best_cw = (d_c, cwx, cwy)
+                if best_cw is not None:
+                    _, cwx, cwy = best_cw
+                    aligned_wp = None
+                    for upstream_m in (3.5, 5.0, 6.5, 2.5, 8.5, 1.5):
+                        tx_u = cwx - upstream_m * fx
+                        ty_u = cwy - upstream_m * fy
+                        gx0 = int(math.floor(tx_u / 30.0))
+                        gy0 = int(math.floor(ty_u / 30.0))
+                        best_u: tuple[float, Any] | None = None
+                        for gx in (gx0 - 1, gx0, gx0 + 1):
+                            for gy in (gy0 - 1, gy0, gy0 + 1):
+                                for c_wp in corridor_grid.get((gx, gy), ()):
+                                    if _ang_diff_deg(c_wp.transform.rotation.yaw, wyaw) > 40.0:
+                                        continue
+                                    cloc = c_wp.transform.location
+                                    du = math.hypot(cloc.x - tx_u, cloc.y - ty_u)
+                                    if du > 12.0:
+                                        continue
+                                    # Must be strictly BEFORE the crosswalk center along travel direction
+                                    cfwd = c_wp.transform.get_forward_vector()
+                                    along_u = (cwx - cloc.x) * cfwd.x + (cwy - cloc.y) * cfwd.y
+                                    min_along = 1.0 if upstream_m <= 2.0 else 2.2
+                                    if along_u < min_along:
+                                        continue
+                                    if best_u is None or du < best_u[0]:
+                                        best_u = (du, c_wp)
+                        if best_u is not None:
+                            aligned_wp = best_u[1]
+                            break
+                    if aligned_wp is not None:
+                        wp = aligned_wp
+                    else:
+                        # Never leave a crosswalk sign sitting AFTER its matched crosswalk
+                        raw_along = (cwx - wloc.x) * fx + (cwy - wloc.y) * fy
+                        if raw_along < 0.0:
+                            continue
 
-                # World position: shift by normal vector past outer curb
-                yaw_rad = math.radians(curr_wp.transform.rotation.yaw)
-                # Right normal in left-handed CARLA coordinates: (-sin(yaw), cos(yaw))
-                nx, ny = -math.sin(yaw_rad), math.cos(yaw_rad)
-                half_lane = curr_wp.lane_width * 0.5
-                setback_dist = half_lane + curb_setback
+            # Find outermost driving lane on right side (standard RHT)
+            curr_wp = wp
+            while curr_wp.get_right_lane() is not None and curr_wp.get_right_lane().lane_type == carla.LaneType.Driving:
+                curr_wp = curr_wp.get_right_lane()
 
-                loc = curr_wp.transform.location
-                x = loc.x + setback_dist * nx
-                y = loc.y + setback_dist * ny
-                z = loc.z
+            placed = _compute_clear_sidewalk_pos(curr_wp, base_setback=0.55)
+            if placed is None:
+                continue
+            x, y, z, nx, ny, curb_setback = placed
 
-                # Sign face orientation: opposite to lane heading (+180 deg) so approaching drivers face the sign
-                yaw = curr_wp.transform.rotation.yaw + 180.0
-                if yaw > 180.0:
-                    yaw -= 360.0
-                elif yaw < -180.0:
-                    yaw += 360.0
+            road_id = curr_wp.road_id
+            lane_id = curr_wp.lane_id
+            s_coord = curr_wp.s
+            t_coord = _compute_outer_curb_t(curr_wp, curb_setback)
 
-                lane_clearance = curb_setback
+            # Sign face orientation: opposite to lane heading (+180 deg) so approaching drivers face the sign
+            yaw = curr_wp.transform.rotation.yaw + 180.0
+            if yaw > 180.0:
+                yaw -= 360.0
+            elif yaw < -180.0:
+                yaw += 360.0
+
+            lane_clearance = curb_setback
 
         # Clearance verification
         if building_polygons:
@@ -658,8 +1048,19 @@ def extract_osm_traffic_signs(
             else:
                 continue
 
-        # Spatial deduplication against already accepted items (min 5.0m distance)
-        if any(math.hypot(x - it.location[0], y - it.location[1]) < 5.0 for it in items):
+        # Spatial deduplication: block duplicates of same type/heading within 5.0m,
+        # or any sign post within 2.2m (so distinct signs like pedestrian_crossing
+        # near give_way on opposite headings don't drop each other).
+        dup_found = False
+        for it in items:
+            d_it = math.hypot(x - it.location[0], y - it.location[1])
+            if d_it < 2.2:
+                dup_found = True
+                break
+            if d_it < 5.0 and it.sign_type == sn["sign_type"] and _ang_diff_deg(yaw, it.rotation[1]) < 45.0:
+                dup_found = True
+                break
+        if dup_found:
             continue
 
         sign_idx += 1
@@ -704,16 +1105,43 @@ def synthesize_procedural_traffic_signs(
     min_dist_existing: float = 40.0,
     building_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
     cycleways: Sequence[Any] | None = None,
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    min_prop_clearance: float = 1.6,
+    xodr_xml: str | None = None,
 ) -> list[TrafficSignItem]:
     """
-    Synthesizes authentic German StVO speed limit (StVO 274: 50 km/h urban default)
-    and priority/yield signs along road corridors lacking signs.
-    Places signs with 0.60m sidewalk curb setback, strictly facing oncoming traffic.
+    Synthesizes authentic German StVO speed limit signs (StVO 274: 5/10/20/30/50/60/80/100 km/h)
+    matching each road's real OpenDRIVE posted speed limit along corridors lacking signs.
+    Places signs with 0.55m+ sidewalk curb setback, strictly facing oncoming traffic.
     """
     if carla_map is None:
         return []
 
+    if xodr_xml is None:
+        try:
+            xodr_xml = carla_map.to_opendrive()
+        except Exception:
+            xodr_xml = None
+    road_speed_map = parse_road_speed_limits_from_xodr(xodr_xml)
+
     existing_coords = [(s.location[0], s.location[1]) for s in existing_signs]
+    occ_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            occ_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
+
+    def _hits_occupied(px: float, py: float) -> bool:
+        if not occ_grid:
+            return False
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        r2 = min_prop_clearance * min_prop_clearance
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ox, oy in occ_grid.get((gx + dx, gy + dy), ()):
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < r2:
+                        return True
+        return False
+
     synth_items: list[TrafficSignItem] = []
     sign_idx = 2000
 
@@ -723,13 +1151,26 @@ def synthesize_procedural_traffic_signs(
         return []
 
     for wp in wps:
-        if wp.lane_type != carla.LaneType.Driving:
+        if wp.lane_type != carla.LaneType.Driving or wp.is_junction:
             continue
 
         # Traverse to outermost driving lane on the right
         curr_wp = wp
         while curr_wp.get_right_lane() is not None and curr_wp.get_right_lane().lane_type == carla.LaneType.Driving:
             curr_wp = curr_wp.get_right_lane()
+
+        # Step past any right-adjacent bike/shoulder gutter lanes onto sidewalk
+        extra_lat = 0.0
+        probe = curr_wp
+        for _ in range(4):
+            rl = probe.get_right_lane()
+            if rl is None:
+                break
+            if rl.lane_type in (carla.LaneType.Shoulder, carla.LaneType.Biking, carla.LaneType.Border, carla.LaneType.Parking):
+                extra_lat += rl.lane_width
+                probe = rl
+            else:
+                break
 
         road_id = curr_wp.road_id
         lane_id = curr_wp.lane_id
@@ -739,15 +1180,40 @@ def synthesize_procedural_traffic_signs(
         yaw_deg = curr_wp.transform.rotation.yaw
         yaw_rad = math.radians(yaw_deg)
 
-        curb_setback = 0.60
+        curb_setback = 0.55 + extra_lat
         half_lane = curr_wp.lane_width * 0.5
         setback_dist = half_lane + curb_setback
 
         # Right normal vector in CARLA left-handed coordinates
         nx, ny = -math.sin(yaw_rad), math.cos(yaw_rad)
-        sx = loc.x + setback_dist * nx
-        sy = loc.y + setback_dist * ny
-        sz = loc.z
+        fx, fy = math.cos(yaw_rad), math.sin(yaw_rad)
+
+        # Reject if placed inside ANY roadway lane or colliding with another prop layer
+        roadway_mask = (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Restricted
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Stop
+        )
+        chosen_sign_pos = None
+        for along in (0.0, 2.5, -2.5, 5.0):
+            cand_x = loc.x + setback_dist * nx + along * fx
+            cand_y = loc.y + setback_dist * ny + along * fy
+            if _hits_occupied(cand_x, cand_y):
+                continue
+            if carla_map.get_waypoint(carla.Location(x=cand_x, y=cand_y, z=0.0), project_to_road=False, lane_type=roadway_mask) is not None:
+                continue
+            wp_chk = carla_map.get_waypoint(carla.Location(x=cand_x, y=cand_y, z=0.0), project_to_road=True, lane_type=carla.LaneType.Driving)
+            if wp_chk is not None and math.hypot(cand_x - wp_chk.transform.location.x, cand_y - wp_chk.transform.location.y) < (wp_chk.lane_width * 0.5 + 0.30):
+                continue
+            chosen_sign_pos = (cand_x, cand_y, loc.z)
+            break
+        if chosen_sign_pos is None:
+            continue
+        sx, sy, sz = chosen_sign_pos
 
         # Elevation snap
         sample_loc = carla.Location(x=sx, y=sy, z=sz)
@@ -784,21 +1250,14 @@ def synthesize_procedural_traffic_signs(
         elif facing_yaw < -180.0:
             facing_yaw += 360.0
 
-        # Pick appropriate StVO sign:
-        # Default urban corridor: StVO 274-50 (or 274-30 near residential)
-        stvo_code = "274-50"
+        # Pick authentic StVO 274 speed limit matching this road's real OpenDRIVE speed limit
+        raw_speed = road_speed_map.get(int(road_id), 50.0)
+        plate_speed = nearest_speed_plate_value(raw_speed)
+        stvo_code = f"274-{plate_speed}"
         sign_type = "speed_limit"
-        subtype = "50"
-        val = 50.0
+        subtype = str(plate_speed)
+        val = float(plate_speed)
         plate_shape = "circle"
-
-        # If near junction entrance, occasionally place Priority Road (StVO 306)
-        if curr_wp.is_junction and (sign_idx % 4 == 0):
-            stvo_code = "306"
-            sign_type = "priority_road"
-            subtype = "priority"
-            val = 0.0
-            plate_shape = "diamond"
 
         sign_idx += 1
         new_sign = TrafficSignItem(
@@ -834,16 +1293,43 @@ def synthesize_procedural_traffic_signs(
 # 3D Metal Geometry & CMESH Generator
 # -----------------------------------------------------------------------------
 
+# Speed limit subtypes that CARLA's ATrafficLightManager spawns natively as BP_SpeedLimit* actors
+_CARLA_NATIVE_SPEED_SUBTYPES: frozenset[str] = frozenset({
+    "30", "40", "50", "60", "70", "80", "90", "100", "110", "120",
+})
+
+
+def is_natively_spawned_by_carla(sign: TrafficSignItem) -> bool:
+    """
+    Returns True if CARLA's ATrafficLightManager automatically spawns a visible
+    UE5 Blueprint actor (BP_Stop01, BP_Yield01, BP_SpeedLimit30..120) when this
+    sign is present as an OpenDRIVE `<signal>`.
+    """
+    if sign.road_id < 0:
+        return False
+    if sign.sign_type == "stop":
+        return True
+    if sign.sign_type == "yield" and sign.stvo_code == "205":
+        return True
+    if sign.sign_type == "speed_limit" and str(sign.subtype) in _CARLA_NATIVE_SPEED_SUBTYPES:
+        return True
+    return False
+
+
 def generate_traffic_signs_mesh(
     traffic_signs: Sequence[TrafficSignItem],
     atlas_relative_path: str = "Textures/traffic_signs_atlas.png",
+    skip_native_xodr_signs: bool = False,
 ) -> dict[str, Any]:
     """
-    Constructs high-fidelity 3D meshes for all traffic signs:
+    Constructs high-fidelity 3D meshes for traffic signs:
       - DIN 76mm tubular steel posts (r=0.038m, clearance height 2.25m)
       - Ground socket / base collar
       - Aluminum mounting clamps and RAL 7043 Verkehrsgrau B backing
       - Front retroreflective sign face with crisp StVO vector graphics
+    When `skip_native_xodr_signs=True`, omits Stop/Yield/SpeedLimit(30..120)
+    signs that CARLA's ATrafficLightManager spawns natively from OpenDRIVE
+    `<signal>` entries so there are zero duplicate poles.
     Returns mesh dict ready for write_cmesh_file.
     """
     vertices: list[tuple[float, float, float]] = []
@@ -855,7 +1341,12 @@ def generate_traffic_signs_mesh(
     uv_back_min, uv_back_vmin, uv_back_max, uv_back_vmax = get_atlas_uv_bounds("plate_back")
     uv_clamp_min, uv_clamp_vmin, uv_clamp_max, uv_clamp_vmax = get_atlas_uv_bounds("bracket")
 
-    for sign in traffic_signs:
+    mesh_signs = [
+        s for s in traffic_signs
+        if not (skip_native_xodr_signs and is_natively_spawned_by_carla(s))
+    ]
+
+    for sign in mesh_signs:
         cx, cy, cz = sign.location
         yaw_deg = sign.rotation[1]
         yaw_rad = math.radians(yaw_deg)
@@ -1019,9 +1510,9 @@ def generate_traffic_signs_mesh(
                 lz = plate_z_center + rad * math.cos(ang)
                 vertices.append(transform_point(front_x, ly, lz))
                 normals.append(transform_normal(1.0, 0.0, 0.0))
-                # UV mapping inscribed in atlas cell (un-mirrored: +Y is observer left -> u_min)
-                u_coord = u_min + (0.5 - 0.48 * math.sin(ang)) * (u_max - u_min)
-                v_coord = v_min + (0.5 - 0.48 * math.cos(ang)) * (v_max - v_min)
+                # UV mapping calibrated to r_outer=116/256=0.453 (un-mirrored: +Y is viewer left -> u_min)
+                u_coord = u_min + (0.5 - 0.450 * math.sin(ang)) * (u_max - u_min)
+                v_coord = v_min + (0.5 - 0.450 * math.cos(ang)) * (v_max - v_min)
                 uvs.append((u_coord, v_coord))
 
             for i in range(p_segs):
@@ -1075,8 +1566,8 @@ def generate_traffic_signs_mesh(
                 lz = plate_z_center + rad * math.cos(ang)
                 vertices.append(transform_point(front_x, ly, lz))
                 normals.append(transform_normal(1.0, 0.0, 0.0))
-                u_coord = u_min + (0.5 - 0.48 * math.sin(ang)) * (u_max - u_min)
-                v_coord = v_min + (0.5 - 0.48 * math.cos(ang)) * (v_max - v_min)
+                u_coord = u_min + (0.5 - 0.458 * math.sin(ang)) * (u_max - u_min)
+                v_coord = v_min + (0.5 - 0.458 * math.cos(ang)) * (v_max - v_min)
                 uvs.append((u_coord, v_coord))
 
             for i in range(p_segs):
@@ -1117,6 +1608,15 @@ def generate_traffic_signs_mesh(
             h = side * (math.sqrt(3.0) / 2.0)
             is_down = (sign.plate_shape == "triangle_down")
 
+            # Calibrated 1:1 to atlas triangle pixel corners: x in [20, 236], y in [32, 224]
+            du = u_max - u_min
+            dv = v_max - v_min
+            u_left = u_min + (20.0 / 256.0) * du
+            u_right = u_min + (236.0 / 256.0) * du
+            u_mid = u_min + 0.5 * du
+            v_top = v_min + (32.0 / 256.0) * dv
+            v_bot = v_min + (224.0 / 256.0) * dv
+
             if is_down:
                 pts_local_2d = [
                     (-side * 0.5, plate_z_center + h / 3.0),
@@ -1124,9 +1624,9 @@ def generate_traffic_signs_mesh(
                     (0.0, plate_z_center - 2.0 * h / 3.0),
                 ]
                 uv_pts = [
-                    (u_max - 0.05 * (u_max - u_min), v_min + 0.15 * (v_max - v_min)),
-                    (u_min + 0.05 * (u_max - u_min), v_min + 0.15 * (v_max - v_min)),
-                    ((u_min + u_max) * 0.5, v_max - 0.05 * (v_max - v_min)),
+                    (u_right, v_top),
+                    (u_left, v_top),
+                    (u_mid, v_bot),
                 ]
             else:
                 pts_local_2d = [
@@ -1135,9 +1635,9 @@ def generate_traffic_signs_mesh(
                     (-side * 0.5, plate_z_center - h / 3.0),
                 ]
                 uv_pts = [
-                    ((u_min + u_max) * 0.5, v_min + 0.05 * (v_max - v_min)),
-                    (u_min + 0.05 * (u_max - u_min), v_max - 0.15 * (v_max - v_min)),
-                    (u_max - 0.05 * (u_max - u_min), v_max - 0.15 * (v_max - v_min)),
+                    (u_mid, v_top),
+                    (u_left, v_bot),
+                    (u_right, v_bot),
                 ]
 
             f_start = len(vertices)
@@ -1165,9 +1665,62 @@ def generate_traffic_signs_mesh(
                 triangles.append((f0, b0, f1))
                 triangles.append((f1, b0, b1))
 
+        elif sign.plate_shape == "square":
+            # Square plate (StVO 350 Pedestrian Crossing, StVO 274.1 Zone 30)
+            hw = sign.plate_width * 0.5
+            hh = sign.plate_height * 0.5
+            du = u_max - u_min
+            dv = v_max - v_min
+            u_lo = u_min + (16.0 / 256.0) * du
+            u_hi = u_min + (240.0 / 256.0) * du
+            v_lo = v_min + (16.0 / 256.0) * dv
+            v_hi = v_min + (240.0 / 256.0) * dv
+            # CCW in (Y, Z) from +X viewer -> UE CW front face points along +X (oncoming driver)
+            square_pts = [
+                (hw, plate_z_center + hh),   # viewer top-left
+                (hw, plate_z_center - hh),   # viewer bottom-left
+                (-hw, plate_z_center - hh),  # viewer bottom-right
+                (-hw, plate_z_center + hh),  # viewer top-right
+            ]
+            uv_pts = [
+                (u_lo, v_lo),
+                (u_lo, v_hi),
+                (u_hi, v_hi),
+                (u_hi, v_lo),
+            ]
+
+            f_start = len(vertices)
+            for i, (ly, lz) in enumerate(square_pts):
+                vertices.append(transform_point(front_x, ly, lz))
+                normals.append(transform_normal(1.0, 0.0, 0.0))
+                uvs.append(uv_pts[i])
+
+            triangles.append((f_start, f_start + 1, f_start + 2))
+            triangles.append((f_start, f_start + 2, f_start + 3))
+
+            b_start = len(vertices)
+            for ly, lz in square_pts:
+                vertices.append(transform_point(back_x, ly, lz))
+                normals.append(transform_normal(-1.0, 0.0, 0.0))
+                uvs.append((uv_back_min + 0.05, uv_back_vmin + 0.05))
+
+            triangles.append((b_start, b_start + 2, b_start + 1))
+            triangles.append((b_start, b_start + 3, b_start + 2))
+
+            for i in range(4):
+                next_i = (i + 1) % 4
+                f0 = f_start + i
+                f1 = f_start + next_i
+                b0 = b_start + i
+                b1 = b_start + next_i
+                triangles.append((f0, b0, f1))
+                triangles.append((f1, b0, b1))
+
         elif sign.plate_shape == "diamond":
-            # Diamond plate (StVO 306 Priority Road)
+            # Diamond plate (StVO 306 Priority Road, corners at 16/240)
             d = sign.plate_width * 0.5
+            du = u_max - u_min
+            dv = v_max - v_min
             diamond_pts = [
                 (0.0, plate_z_center + d),
                 (d, plate_z_center),
@@ -1175,10 +1728,10 @@ def generate_traffic_signs_mesh(
                 (-d, plate_z_center),
             ]
             uv_pts = [
-                ((u_min + u_max) * 0.5, v_min + 0.05 * (v_max - v_min)),
-                (u_min + 0.05 * (u_max - u_min), (v_min + v_max) * 0.5),
-                ((u_min + u_max) * 0.5, v_max - 0.05 * (v_max - v_min)),
-                (u_max - 0.05 * (u_max - u_min), (v_min + v_max) * 0.5),
+                (u_min + 0.5 * du, v_min + (16.0 / 256.0) * dv),
+                (u_min + (16.0 / 256.0) * du, v_min + 0.5 * dv),
+                (u_min + 0.5 * du, v_min + (240.0 / 256.0) * dv),
+                (u_min + (240.0 / 256.0) * du, v_min + 0.5 * dv),
             ]
 
             f_start = len(vertices)
@@ -1236,24 +1789,52 @@ def inject_traffic_signs_into_opendrive(
     traffic_signs: Sequence[TrafficSignItem],
 ) -> str:
     """
-    Injects compliant OpenDRIVE <signal> elements with exact curb offsets t
-    matching the physical signboards.
-    Eliminates CARLA's "overlaps a driving lane" warning and registers landmarks.
+    Injects compliant OpenDRIVE <signal> elements with exact curb offsets t,
+    directional orientation (+ for lane_id < 0, - for lane_id > 0), matching
+    hOffset for native UE5 blueprint facing, and full same-direction multi-lane
+    <validity> ranges so CARLA's `wp.get_landmarks()`, `get_all_landmarks()`,
+    Traffic Manager, and native Stop/Yield/SpeedLimit sign actors work seamlessly.
     """
     root = ET.fromstring(xodr_xml)
     roads_by_id: dict[str, ET.Element] = {r.get("id", ""): r for r in root.findall("road")}
 
-    # Clean previous unaligned speed limit signals (e.g. Osm2Odr t=-2.35 signals)
+    # Precompute same-direction driving lane ranges per road for full multi-lane validity
+    road_lane_ranges: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None]] = {}
+    for rid_str, road_el in roads_by_id.items():
+        neg_lanes: list[int] = []
+        pos_lanes: list[int] = []
+        for l_el in road_el.findall("./lanes/laneSection//lane"):
+            if l_el.get("type") not in ("driving", "restricted", "bidirectional"):
+                continue
+            lid_s = l_el.get("id", "0")
+            if lid_s.lstrip("-").isdigit():
+                lid = int(lid_s)
+                if lid < 0:
+                    neg_lanes.append(lid)
+                elif lid > 0:
+                    pos_lanes.append(lid)
+        neg_rng = (min(neg_lanes), max(neg_lanes)) if neg_lanes else None
+        pos_rng = (min(pos_lanes), max(pos_lanes)) if pos_lanes else None
+        road_lane_ranges[rid_str] = (neg_rng, pos_rng)
+
+    # Idempotently clean previously injected traffic sign signals (preserving traffic lights!)
     for road in root.findall("road"):
         sigs_elem = road.find("signals")
         if sigs_elem is not None:
             for sig in list(sigs_elem.findall("signal")):
                 sig_type = sig.get("type", "")
                 sig_name = sig.get("name", "")
-                # Remove unaligned speed limit signals
-                if sig_type == "274" or "sign:speed" in sig_name:
+                if sig_type == "1000001":
+                    continue
+                if sig_type == "274" or sig_name.startswith("sign:"):
                     sigs_elem.remove(sig)
 
+    used_ids: set[str] = set()
+    for road in root.findall("road"):
+        for sig in road.findall("./signals/signal"):
+            used_ids.add(sig.get("id", ""))
+
+    next_num_id = 500000
     for sign in traffic_signs:
         if sign.road_id < 0:
             continue
@@ -1262,11 +1843,14 @@ def inject_traffic_signs_into_opendrive(
             continue
 
         road_elem = roads_by_id[road_str]
+        road_len = float(road_elem.get("length", "0.0") or "0.0")
+        s_clamped = max(0.05, min(sign.s, max(0.05, road_len - 0.05))) if road_len > 0.1 else max(0.0, sign.s)
+
         sigs_elem = road_elem.find("signals")
         if sigs_elem is None:
             sigs_elem = ET.SubElement(road_elem, "signals")
 
-        # Map StVO code to OpenDRIVE type and subtype
+        # Map StVO code to compliant OpenDRIVE type, subtype, and numeric value
         xodr_type = "274"
         xodr_subtype = str(int(sign.value))
         val_str = str(int(sign.value))
@@ -1276,7 +1860,14 @@ def inject_traffic_signs_into_opendrive(
             xodr_subtype = "-1"
             val_str = "0"
         elif sign.sign_type == "yield":
-            xodr_type = "205"
+            if sign.stvo_code == "208":
+                xodr_type = "208"
+            else:
+                xodr_type = "205"
+            xodr_subtype = "-1"
+            val_str = "0"
+        elif sign.sign_type == "pedestrian_crossing":
+            xodr_type = "350"
             xodr_subtype = "-1"
             val_str = "0"
         elif sign.sign_type == "priority_road":
@@ -1284,20 +1875,37 @@ def inject_traffic_signs_into_opendrive(
             xodr_subtype = "-1"
             val_str = "0"
         elif sign.sign_type == "warning":
-            xodr_type = "101"
+            code_clean = str(sign.stvo_code).split("-")[0]
+            xodr_type = code_clean if code_clean.isdigit() else "101"
             xodr_subtype = "-1"
             val_str = "0"
+
+        # OpenDRIVE orientation & hOffset:
+        #   lane_id < 0 (RHT right side, travels +s): orientation="+", hOffset=0.0
+        #   lane_id > 0 (RHT left side,  travels -s): orientation="-", hOffset=pi (rotates blueprint 180 deg)
+        is_pos_lane = sign.lane_id > 0
+        orient_str = "-" if is_pos_lane else "+"
+        h_offset_str = "3.141593" if is_pos_lane else "0.0"
+
+        # Unique numeric signal ID (never collide with traffic lights)
+        raw_id = str(sign.sign_id).replace("sign_proc_", "").replace("sign_", "")
+        if not raw_id.isdigit() or raw_id in used_ids:
+            while str(next_num_id) in used_ids:
+                next_num_id += 1
+            raw_id = str(next_num_id)
+            next_num_id += 1
+        used_ids.add(raw_id)
 
         signal_elem = ET.SubElement(
             sigs_elem,
             "signal",
             attrib={
-                "id": str(sign.sign_id).replace("sign_", ""),
-                "s": f"{sign.s:.2f}",
+                "id": raw_id,
+                "s": f"{s_clamped:.2f}",
                 "t": f"{sign.t:.2f}",
                 "name": f"sign:{sign.sign_type}:{sign.sign_id}",
                 "dynamic": "no",
-                "orientation": "+",
+                "orientation": orient_str,
                 "zOffset": f"{sign.post_height:.2f}",
                 "country": "Germany",
                 "type": xodr_type,
@@ -1307,16 +1915,23 @@ def inject_traffic_signs_into_opendrive(
                 "height": f"{sign.plate_height:.2f}",
                 "width": f"{sign.plate_width:.2f}",
                 "text": f"StVO {sign.stvo_code}",
-                "hOffset": "0.0",
+                "hOffset": h_offset_str,
                 "pitch": "0.0",
                 "roll": "0.0",
             },
         )
 
-        from_l = sign.from_lane if sign.from_lane != -1 else sign.lane_id
-        to_l = sign.to_lane if sign.to_lane != -1 else sign.lane_id
-        if from_l > to_l:
-            from_l, to_l = to_l, from_l
+        # Full same-direction driving-lane validity so all lanes on this approach see the landmark
+        neg_rng, pos_rng = road_lane_ranges.get(road_str, (None, None))
+        if is_pos_lane and pos_rng is not None:
+            from_l, to_l = pos_rng
+        elif (not is_pos_lane) and neg_rng is not None:
+            from_l, to_l = neg_rng
+        else:
+            from_l = sign.from_lane if sign.from_lane != -1 else sign.lane_id
+            to_l = sign.to_lane if sign.to_lane != -1 else sign.lane_id
+            if from_l > to_l:
+                from_l, to_l = to_l, from_l
 
         ET.SubElement(
             signal_elem,

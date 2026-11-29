@@ -326,29 +326,60 @@ def extract_osm_utilities(
             if wp_any is not None:
                 gz = wp_any.transform.location.z
 
-            # For pillar hydrants and standing cabinets: ensure they do NOT encroach on driving lanes
+            # For pillar hydrants and standing cabinets: ensure they NEVER sit on any roadway
+            # lane (Driving, Biking, Shoulder, Parking, Restricted, Bidirectional, Stop).
             if category in ("fire_hydrant_pillar", "street_cabinet"):
+                roadway_mask = (
+                    carla.LaneType.Driving
+                    | carla.LaneType.Biking
+                    | carla.LaneType.Shoulder
+                    | carla.LaneType.Parking
+                    | carla.LaneType.Restricted
+                    | carla.LaneType.Bidirectional
+                    | carla.LaneType.Stop
+                )
                 wp_drive = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+                wp_on_road = carla_map.get_waypoint(loc, project_to_road=False, lane_type=roadway_mask)
+                needs_push = wp_on_road is not None
+                if not needs_push and wp_drive is not None:
+                    if math.hypot(wp_drive.transform.location.x - gx, wp_drive.transform.location.y - gy) < (wp_drive.lane_width * 0.5 + 0.45):
+                        needs_push = True
+
+                if needs_push and wp_drive is not None:
+                    # Walk outward past all non-sidewalk roadway lanes (Driving, Biking, Shoulder, etc.)
+                    outer_wp = wp_drive
+                    visited_lids = {(outer_wp.road_id, outer_wp.lane_id)}
+                    while True:
+                        nxt = outer_wp.get_right_lane()
+                        if (
+                            nxt is None
+                            or nxt.road_id != outer_wp.road_id
+                            or nxt.lane_id * wp_drive.lane_id <= 0
+                            or (nxt.road_id, nxt.lane_id) in visited_lids
+                            or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+                        ):
+                            break
+                        outer_wp = nxt
+                        visited_lids.add((outer_wp.road_id, outer_wp.lane_id))
+
+                    rv = outer_wp.transform.get_right_vector()
+                    placed_ok = False
+                    for extra in (0.55, 1.0, 1.6):
+                        cand_x = outer_wp.transform.location.x + rv.x * (outer_wp.lane_width * 0.5 + extra)
+                        cand_y = outer_wp.transform.location.y + rv.y * (outer_wp.lane_width * 0.5 + extra)
+                        cand_loc = carla.Location(x=cand_x, y=cand_y, z=gz)
+                        if carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=roadway_mask) is None:
+                            gx, gy = cand_x, cand_y
+                            sw_wp = carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+                            if sw_wp is not None:
+                                gz = sw_wp.transform.location.z
+                            placed_ok = True
+                            break
+                    if not placed_ok:
+                        continue
+
                 if wp_drive is not None:
-                    d_loc = wp_drive.transform.location
-                    dx = d_loc.x - gx
-                    dy = d_loc.y - gy
-                    dist_to_drive = math.hypot(dx, dy)
-                    half_w = wp_drive.lane_width * 0.5
-
-                    # If too close to or on driving lane, push outward onto sidewalk / verge
-                    if dist_to_drive < (half_w + 0.45):
-                        # Vector pointing from road center outward towards curb
-                        norm_dist = dist_to_drive if dist_to_drive > 0.01 else 1.0
-                        dir_out_x = -dx / norm_dist
-                        dir_out_y = -dy / norm_dist
-                        target_dist = half_w + 0.55
-                        shift = target_dist - dist_to_drive
-                        gx += dir_out_x * shift
-                        gy += dir_out_y * shift
-
-                    # Yaw orientation: face the road carriageway
-                    yaw_deg = math.degrees(math.atan2(dy, dx))
+                    yaw_deg = math.degrees(math.atan2(wp_drive.transform.location.y - gy, wp_drive.transform.location.x - gx))
 
         # Semantic Label
         if category == "fire_hydrant_pillar":
@@ -392,6 +423,8 @@ def synthesize_procedural_fire_hydrants(
     min_dist_existing: float = 80.0,
     building_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
     cycleways: Sequence[Any] | None = None,
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    min_prop_clearance: float = 1.6,
 ) -> list[UtilityItem]:
     """
     Synthesizes procedural pillar fire hydrants along road corridors lacking hydrants
@@ -407,6 +440,22 @@ def synthesize_procedural_fire_hydrants(
         for h in existing_hydrants
         if "hydrant" in h.category
     ]
+    occ_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            occ_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
+
+    def _hits_occupied(px: float, py: float) -> bool:
+        if not occ_grid:
+            return False
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        r2 = min_prop_clearance * min_prop_clearance
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ox, oy in occ_grid.get((gx + dx, gy + dy), ()):
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < r2:
+                        return True
+        return False
 
     synth_items: list[UtilityItem] = []
     rng = random.Random(42)
@@ -417,37 +466,73 @@ def synthesize_procedural_fire_hydrants(
     except Exception:
         return []
 
+    roadway_mask = (
+        carla.LaneType.Driving
+        | carla.LaneType.Biking
+        | carla.LaneType.Shoulder
+        | carla.LaneType.Parking
+        | carla.LaneType.Restricted
+        | carla.LaneType.Bidirectional
+        | carla.LaneType.Stop
+    )
+
     for wp in wps:
-        if wp.lane_type != carla.LaneType.Driving:
+        if wp.lane_type != carla.LaneType.Driving or wp.is_junction:
             continue
 
-        # Traverse to the outermost driving lane on the right
+        # Traverse outward past ALL non-sidewalk roadway lanes (Driving, Biking, Shoulder, Parking, etc.)
         curr_wp = wp
-        while curr_wp.get_right_lane() is not None and curr_wp.get_right_lane().lane_type == carla.LaneType.Driving:
-            curr_wp = curr_wp.get_right_lane()
+        visited_lids = {(curr_wp.road_id, curr_wp.lane_id)}
+        while True:
+            nxt = curr_wp.get_right_lane()
+            if (
+                nxt is None
+                or nxt.road_id != curr_wp.road_id
+                or nxt.lane_id * wp.lane_id <= 0
+                or (nxt.road_id, nxt.lane_id) in visited_lids
+                or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+            ):
+                break
+            curr_wp = nxt
+            visited_lids.add((curr_wp.road_id, curr_wp.lane_id))
 
-        # Check if right lane has an adjacent sidewalk or shoulder
-        r_lane = curr_wp.get_right_lane()
         loc = curr_wp.transform.location
-        yaw_rad = math.radians(curr_wp.transform.rotation.yaw)
-        # Right normal vector relative to lane heading in left-handed CARLA coordinates
-        nx, ny = -math.sin(yaw_rad), math.cos(yaw_rad)
+        rv = curr_wp.transform.get_right_vector()
+        fv = curr_wp.transform.get_forward_vector()
+        nx, ny = rv.x, rv.y
 
-        # Place 0.55m past the carriageway outer curb onto sidewalk
+        # Place 0.55m past the outermost roadway curb onto the sidewalk/verge.
+        # Stagger +3.5m along the road tangent (and try alternate nudges if colliding with
+        # another prop layer such as a traffic sign or streetlight).
         half_w = curr_wp.lane_width * 0.5
         setback = half_w + 0.55
-        hx = loc.x + setback * nx
-        hy = loc.y + setback * ny
-        hz = loc.z
+        chosen = None
+        for along in (3.5, -3.5, 6.5, 0.0):
+            cand_x = loc.x + setback * nx + along * fv.x
+            cand_y = loc.y + setback * ny + along * fv.y
+            cand_z = loc.z
+            cand_loc = carla.Location(x=cand_x, y=cand_y, z=cand_z)
+            if _hits_occupied(cand_x, cand_y):
+                continue
+            if carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=roadway_mask) is not None:
+                continue
+            if is_on_active_driving_lane(cand_x, cand_y, cand_z, carla_map, margin=0.35):
+                continue
+            if point_near_cycleway(cand_x, cand_y, cycleways, clearance=0.35):
+                continue
+            if building_polygons and any(point_in_polygon(cand_x, cand_y, poly) for poly in building_polygons):
+                continue
+            near_wp = carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if near_wp is not None:
+                cand_z = max(near_wp.transform.location.z, 0.15)
+            chosen = (cand_x, cand_y, cand_z)
+            break
 
-        # Elevation snap
-        sample_loc = carla.Location(x=hx, y=hy, z=hz)
-        near_wp = carla_map.get_waypoint(sample_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
-        if near_wp is not None:
-            hz = near_wp.transform.location.z
+        if chosen is None:
+            continue
+        hx, hy, hz = chosen
 
-        # Clearance checks
-        # 1. Check distance to existing hydrants
+        # Check distance to existing hydrants
         too_close = False
         for ex, ey in existing_coords:
             if math.hypot(hx - ex, hy - ey) < min_dist_existing:
@@ -455,19 +540,6 @@ def synthesize_procedural_fire_hydrants(
                 break
         if too_close:
             continue
-
-        # 2. Check encroachment into driving lanes
-        if is_on_active_driving_lane(hx, hy, hz, carla_map, margin=0.35):
-            continue
-
-        # 3. Check encroachment into cycleways
-        if point_near_cycleway(hx, hy, cycleways, clearance=0.35):
-            continue
-
-        # 4. Check building polygon collision
-        if building_polygons:
-            if any(point_in_polygon(hx, hy, poly) for poly in building_polygons):
-                continue
 
         # Orientation: face toward the carriageway (facing -nx, -ny)
         face_road_yaw = math.degrees(math.atan2(-ny, -nx))

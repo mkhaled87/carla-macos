@@ -212,9 +212,20 @@ def extract_osm_clutter(
             if any(point_in_polygon(proj_x, proj_y, poly) for poly in building_polygons):
                 continue
 
-        # Spatial filter 2: reject if encroaching on driving lane surface or curb edge
+        # Spatial filter 2: reject if encroaching on ANY roadway lane (Driving, Biking, Shoulder, Parking, etc.)
         if carla_map is not None and carla is not None:
+            roadway_mask = (
+                carla.LaneType.Driving
+                | carla.LaneType.Biking
+                | carla.LaneType.Shoulder
+                | carla.LaneType.Parking
+                | carla.LaneType.Restricted
+                | carla.LaneType.Bidirectional
+                | carla.LaneType.Stop
+            )
             loc = carla.Location(x=proj_x, y=proj_y, z=proj_z)
+            if carla_map.get_waypoint(loc, project_to_road=False, lane_type=roadway_mask) is not None:
+                continue
             wp = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
             if wp is not None:
                 required_clearance = max(min_lane_clearance, wp.lane_width * 0.5 + 0.8)
@@ -229,13 +240,19 @@ def extract_osm_clutter(
         candidates = PROP_CATALOG[category]
         bp_id = candidates[hash(node.get("id", "")) % len(candidates)]
 
-        # Determine heading/yaw from tags if available
+        # Determine heading/yaw from tags if available; orient untagged OSM benches to face the road
         yaw = 0.0
         if "direction" in tags:
             try:
                 yaw = float(tags["direction"])
             except ValueError:
                 pass
+        elif category == "bench" and carla_map is not None and carla is not None:
+            wp_b = carla_map.get_waypoint(carla.Location(x=proj_x, y=proj_y, z=proj_z), project_to_road=True, lane_type=carla.LaneType.Driving)
+            if wp_b is not None:
+                # SM_Bench01/02 seat front faces local +Y (yaw + 90 deg), so yaw = toward_road - 90 deg
+                toward_road = math.degrees(math.atan2(wp_b.transform.location.y - proj_y, wp_b.transform.location.x - proj_x))
+                yaw = (toward_road - 90.0) % 360.0
 
         items.append(
             ClutterItem(
@@ -265,6 +282,8 @@ def synthesize_procedural_sidewalk_clutter(
     min_dist_to_existing: float = 12.0,
     min_dist_to_junction: float = 10.0,
     min_lane_clearance: float = 1.85,
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    min_prop_clearance: float = 1.6,
 ) -> list[ClutterItem]:
     """
     Synthesizes missing urban furniture and trees along road sidewalk edges
@@ -292,8 +311,20 @@ def synthesize_procedural_sidewalk_clutter(
         return inside
 
     existing_coords = [item.location for item in (existing_items or [])]
+    occ_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            occ_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
 
     def is_far_from_existing(x: float, y: float, threshold: float) -> bool:
+        if occ_grid:
+            gx, gy = int(math.floor(x / 4.0)), int(math.floor(y / 4.0))
+            r2 = min_prop_clearance * min_prop_clearance
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for ox, oy in occ_grid.get((gx + dx, gy + dy), ()):
+                        if (x - ox) * (x - ox) + (y - oy) * (y - oy) < r2:
+                            return False
         for ex, ey, _ in existing_coords:
             if math.hypot(x - ex, y - ey) < threshold:
                 return False
@@ -302,24 +333,45 @@ def synthesize_procedural_sidewalk_clutter(
     new_items: list[ClutterItem] = []
     wps = carla_map.generate_waypoints(5.0)
 
-    # Group candidate sidewalk-adjacent waypoints by road_id
-    road_curb_wps: dict[int, list[Any]] = {}
+    roadway_mask = (
+        carla.LaneType.Driving
+        | carla.LaneType.Biking
+        | carla.LaneType.Shoulder
+        | carla.LaneType.Parking
+        | carla.LaneType.Restricted
+        | carla.LaneType.Bidirectional
+        | carla.LaneType.Stop
+    )
+
+    # Group candidate outermost right-curb waypoints by (road_id, lane_sign)
+    road_curb_wps: dict[tuple[int, int], list[Any]] = {}
     for wp in wps:
         if wp.is_junction or wp.lane_type != carla.LaneType.Driving:
             continue
-
-        # Look for right-most curb lane in right-hand driving
-        right_lane = wp.get_right_lane()
-        if right_lane is None or right_lane.lane_type in (
-            carla.LaneType.Sidewalk,
-            carla.LaneType.NONE,
-            carla.LaneType.Shoulder,
-        ):
-            road_curb_wps.setdefault(wp.road_id, []).append(wp)
+        # Keep only outermost driving lane on each direction side
+        rl_drv = wp.get_right_lane()
+        if rl_drv is not None and rl_drv.road_id == wp.road_id and rl_drv.lane_type == carla.LaneType.Driving:
+            continue
+        # Walk outward past all non-sidewalk roadway lanes (Biking, Shoulder, Parking, Restricted, etc.)
+        outer_wp = wp
+        visited_lids = {(outer_wp.road_id, outer_wp.lane_id)}
+        while True:
+            nxt = outer_wp.get_right_lane()
+            if (
+                nxt is None
+                or nxt.road_id != outer_wp.road_id
+                or nxt.lane_id * wp.lane_id <= 0
+                or (nxt.road_id, nxt.lane_id) in visited_lids
+                or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+            ):
+                break
+            outer_wp = nxt
+            visited_lids.add((outer_wp.road_id, outer_wp.lane_id))
+        road_curb_wps.setdefault((wp.road_id, 1 if wp.lane_id > 0 else -1), []).append(outer_wp)
 
     rng = random.Random(1337)
 
-    for road_id, curb_wps in road_curb_wps.items():
+    for _, curb_wps in road_curb_wps.items():
         if len(curb_wps) < 6:
             continue
 
@@ -341,22 +393,25 @@ def synthesize_procedural_sidewalk_clutter(
             dist_since_bench += ds
             dist_since_bin += ds
 
-            # Calculate sidewalk position using CARLA's right vector
+            # Calculate sidewalk position past the outermost roadway lane (Driving/Biking/Shoulder)
             right_vec = wp.transform.get_right_vector()
-            # Sidewalk offset: half lane width + curb margin (offset 0.9m onto sidewalk)
-            sidewalk_offset = (wp.lane_width * 0.5) + 0.9
+            sidewalk_offset = (wp.lane_width * 0.5) + 0.85
             pos = wp.transform.location + right_vec * sidewalk_offset
 
-            # Validate 1: clearance from driving lane centerline
-            chk_wp = carla_map.get_waypoint(pos, project_to_road=False, lane_type=carla.LaneType.Driving)
-            if chk_wp is not None and chk_wp.transform.location.distance(pos) < min_lane_clearance:
+            # Validate 1: must NOT sit on ANY roadway lane (Driving, Biking, Shoulder, Parking, etc.)
+            if carla_map.get_waypoint(pos, project_to_road=False, lane_type=roadway_mask) is not None:
+                continue
+            chk_wp = carla_map.get_waypoint(pos, project_to_road=True, lane_type=carla.LaneType.Driving)
+            if chk_wp is not None and chk_wp.transform.location.distance(pos) < max(min_lane_clearance, chk_wp.lane_width * 0.5 + 0.45):
                 continue
 
             # Validate 2: must not be inside any building footprint
             if building_polygons and any(point_in_polygon(pos.x, pos.y, poly) for poly in building_polygons):
                 continue
 
-            pos_x, pos_y, pos_z = pos.x, pos.y, pos.z + 0.05
+            sw_wp = carla_map.get_waypoint(pos, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            pos_z = max(sw_wp.transform.location.z, 0.15) if sw_wp is not None else pos.z + 0.05
+            pos_x, pos_y = pos.x, pos.y
 
             # 1. Place Tree / Planter
             if dist_since_tree >= tree_interval:
@@ -373,15 +428,25 @@ def synthesize_procedural_sidewalk_clutter(
                     existing_coords.append(item.location)
                     dist_since_tree = 0.0
 
-            # 2. Place Bench
+            # 2. Place Bench (backrest parallel to outer sidewalk edge, seat facing the road)
             if dist_since_bench >= bench_interval:
-                if is_far_from_existing(pos_x, pos_y, min_dist_to_existing):
-                    bench_yaw = (wp.transform.rotation.yaw + 90.0) % 360.0
+                bench_pos = wp.transform.location + right_vec * (sidewalk_offset + 0.35)
+                if (
+                    carla_map.get_waypoint(bench_pos, project_to_road=False, lane_type=roadway_mask) is None
+                    and not (building_polygons and any(point_in_polygon(bench_pos.x, bench_pos.y, poly) for poly in building_polygons))
+                ):
+                    bx, by = bench_pos.x, bench_pos.y
+                else:
+                    bx, by = pos_x, pos_y
+                if is_far_from_existing(bx, by, min_dist_to_existing):
+                    # SM_Bench01/02 seat front faces local +Y (yaw + 90 deg); road lies along
+                    # wp_yaw - 90 deg, so bench_yaw = wp_yaw + 180 deg faces the seat toward the road.
+                    bench_yaw = (wp.transform.rotation.yaw + 180.0) % 360.0
                     bp_id = rng.choice(PROP_CATALOG["bench"])
                     item = ClutterItem(
                         category="bench",
                         blueprint_id=bp_id,
-                        location=(pos_x, pos_y, pos_z),
+                        location=(bx, by, pos_z),
                         rotation=(0.0, bench_yaw, 0.0),
                         source="procedural",
                     )
@@ -613,3 +678,49 @@ def load_clutter_manifest(in_path: Path) -> tuple[list[ClutterItem], list[Clutte
     clutter = [ClutterItem.from_dict(d) for d in data.get("clutter", [])]
     parked = [ClutterItem.from_dict(d) for d in data.get("parked_cars", [])]
     return clutter, parked
+
+
+# Verified CARLA UE5 static mesh paths for HISM sidewalk furniture instantiation
+CLUTTER_HISM_CATALOG: dict[str, list[str]] = {
+    "bench": [
+        "/Game/Carla/Static/Static/SM_Bench01.SM_Bench01",
+        "/Game/Carla/Static/Static/SM_Bench02.SM_Bench02",
+    ],
+    "waste_basket": [
+        "/Game/Carla/Static/Static/SM_TrashCan01.SM_TrashCan01",
+        "/Game/Carla/Static/Static/SM_TrashCan02.SM_TrashCan02",
+        "/Game/Carla/Static/Static/SM_TrashCan03.SM_TrashCan03",
+    ],
+    "tree": [
+        "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot02.SM_PlantPot02",
+        "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot04.SM_PlantPot04",
+        "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot06.SM_PlantPot06",
+    ],
+    "bollard": [
+        "/Game/Carla/Static/StreetLight/00_LegacyAssets/SM_Bollard01.SM_Bollard01",
+        "/Game/Carla/Static/StreetLight/00_LegacyAssets/SM_Bollard02.SM_Bollard02",
+    ],
+    "bus_stop": [
+        "/Game/Carla/Static/Static/Materials/BusStop/SM_BusStop.SM_BusStop",
+    ],
+}
+
+
+def generate_clutter_hism_placements(clutter_items: Sequence[ClutterItem]) -> list[dict[str, Any]]:
+    """Converts ClutterItem records into HISM placement entries for carla-map.json."""
+    by_asset: dict[str, list[dict[str, Any]]] = {}
+    for idx, item in enumerate(clutter_items):
+        assets = CLUTTER_HISM_CATALOG.get(item.category)
+        if not assets:
+            continue
+        asset_path = assets[idx % len(assets)]
+        by_asset.setdefault(asset_path, []).append({
+            "location": [round(float(item.location[0]), 3), round(float(item.location[1]), 3), round(float(item.location[2]), 3)],
+            "rotation": [round(float(item.rotation[0]), 2), round(float(item.rotation[1]), 2), round(float(item.rotation[2]), 2)],
+            "scale": [1.0, 1.0, 1.0],
+        })
+    return [
+        {"asset_path": asset_path, "transforms": transforms}
+        for asset_path, transforms in by_asset.items()
+        if transforms
+    ]

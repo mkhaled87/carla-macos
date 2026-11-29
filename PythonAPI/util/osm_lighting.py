@@ -172,16 +172,52 @@ def extract_osm_street_lamps(
         model_spec = STREETLIGHT_MODELS[model_key]
 
         yaw = 0.0
-        # If CARLA map is provided, orient towards road centerline
+        # If CARLA map is provided, keep pole off all roadway lanes (Driving/Biking/Shoulder/Parking)
+        # and orient towards road centerline.
         if carla_map is not None:
+            roadway_mask = (
+                carla.LaneType.Driving
+                | carla.LaneType.Biking
+                | carla.LaneType.Shoulder
+                | carla.LaneType.Parking
+                | carla.LaneType.Restricted
+                | carla.LaneType.Bidirectional
+                | carla.LaneType.Stop
+            )
             loc = carla.Location(x=proj_x, y=proj_y, z=proj_z)
             wp = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+            on_road = carla_map.get_waypoint(loc, project_to_road=False, lane_type=roadway_mask)
+            if on_road is not None:
+                # Walk outward past all non-sidewalk roadway lanes onto sidewalk/verge
+                outer_wp = on_road
+                visited_lids = {(outer_wp.road_id, outer_wp.lane_id)}
+                while True:
+                    nxt = outer_wp.get_right_lane()
+                    if (
+                        nxt is None
+                        or nxt.road_id != outer_wp.road_id
+                        or nxt.lane_id * on_road.lane_id <= 0
+                        or (nxt.road_id, nxt.lane_id) in visited_lids
+                        or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+                    ):
+                        break
+                    outer_wp = nxt
+                    visited_lids.add((outer_wp.road_id, outer_wp.lane_id))
+                rv = outer_wp.transform.get_right_vector()
+                pushed = False
+                for extra in (0.65, 1.2, 1.8):
+                    cx = outer_wp.transform.location.x + rv.x * (outer_wp.lane_width * 0.5 + extra)
+                    cy = outer_wp.transform.location.y + rv.y * (outer_wp.lane_width * 0.5 + extra)
+                    if carla_map.get_waypoint(carla.Location(cx, cy, proj_z), project_to_road=False, lane_type=roadway_mask) is None:
+                        proj_x, proj_y = cx, cy
+                        pushed = True
+                        break
+                if not pushed:
+                    continue
             if wp is not None:
-                # Vector from lamp to road waypoint
                 dx = wp.transform.location.x - proj_x
                 dy = wp.transform.location.y - proj_y
                 yaw = math.degrees(math.atan2(dy, dx))
-                # Snap Z to road surface
                 proj_z = wp.transform.location.z
 
         # Custom light color from tag
@@ -219,11 +255,13 @@ def synthesize_procedural_street_lamps(
     building_polygons: list[list[tuple[float, float]]] | None = None,
     spacing: float = 22.0,
     min_dist_existing: float = 14.0,
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    min_prop_clearance: float = 1.6,
 ) -> list[StreetLamp]:
     """
     Procedurally synthesizes curbside street lamps along all unmapped avenues, boulevards,
     and intersection perimeters. Ensures realistic lateral sidewalk offsets, proper arm yaw pointing over the road,
-    and 0 collision with buildings or driving lanes.
+    and 0 collision with buildings, driving/biking/shoulder lanes, or other street furniture.
     """
     if carla_map is None:
         return []
@@ -233,45 +271,123 @@ def synthesize_procedural_street_lamps(
         for lamp in existing_lamps:
             existing_coords.append((lamp.location[0], lamp.location[1]))
 
+    occ_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            occ_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
+
+    def _hits_occupied(px: float, py: float) -> bool:
+        if not occ_grid:
+            return False
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        r2 = min_prop_clearance * min_prop_clearance
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ox, oy in occ_grid.get((gx + dx, gy + dy), ()):
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < r2:
+                        return True
+        return False
+
     synth_lamps: list[StreetLamp] = []
     
-    # 1. Road waypoints
-    wps = carla_map.generate_waypoints(spacing)
-    # 2. Junction entry waypoints (to illuminate intersection envelopes)
-    for j in carla_map.get_junctions():
-        for wp_ent in j.get_entry_waypoints(carla.LaneType.Driving):
-            wps.append(wp_ent)
+    roadway_mask = (
+        carla.LaneType.Driving
+        | carla.LaneType.Biking
+        | carla.LaneType.Shoulder
+        | carla.LaneType.Parking
+        | carla.LaneType.Restricted
+        | carla.LaneType.Bidirectional
+        | carla.LaneType.Stop
+    )
+
+    # 1. Corridor road waypoints only (skip interior junction turning tracks)
+    wps = [w for w in carla_map.generate_waypoints(spacing) if not w.is_junction]
 
     for i, wp in enumerate(wps):
-        lane_width = wp.lane_width
-        tf = wp.transform
-        right_vec = tf.get_right_vector()
+        # Walk outward along the right curb past ALL non-sidewalk roadway lanes
+        # (Driving, Biking, Shoulder, Parking, Restricted, etc.)
+        outer_wp = wp
+        visited_lids = {(outer_wp.road_id, outer_wp.lane_id)}
+        while True:
+            nxt = outer_wp.get_right_lane()
+            if (
+                nxt is None
+                or nxt.road_id != outer_wp.road_id
+                or nxt.lane_id * wp.lane_id <= 0
+                or (nxt.road_id, nxt.lane_id) in visited_lids
+                or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+            ):
+                break
+            outer_wp = nxt
+            visited_lids.add((outer_wp.road_id, outer_wp.lane_id))
 
-        # Check both right and left curb boundaries
-        for side, sign in [("right", 1.0), ("left", -1.0)]:
-            chk_wp = wp.get_right_lane() if side == "right" else wp.get_left_lane()
-            if chk_wp is not None and chk_wp.lane_type == carla.LaneType.Driving:
-                continue  # Not an outer curb lane
+        # Place on the right sidewalk/verge of this carriageway, plus the left sidewalk
+        # ONLY if this is a one-way road that explicitly carries a left-side sidewalk.
+        side_candidates: list[tuple[str, Any, float]] = [("right", outer_wp, 1.0)]
+        left_probe = wp.get_left_lane()
+        if left_probe is not None and left_probe.road_id == wp.road_id and left_probe.lane_id * wp.lane_id < 0:
+            # Check if the opposite side has NO driving lanes (one-way road with a real left sidewalk)
+            opp = left_probe
+            opp_has_drv = False
+            opp_has_sw = False
+            opp_outer = wp
+            seen_opp = {(wp.road_id, wp.lane_id)}
+            while opp is not None and opp.road_id == wp.road_id and (opp.road_id, opp.lane_id) not in seen_opp:
+                seen_opp.add((opp.road_id, opp.lane_id))
+                if opp.lane_type == carla.LaneType.Driving:
+                    opp_has_drv = True
+                    break
+                if opp.lane_type == carla.LaneType.Sidewalk:
+                    opp_has_sw = True
+                    break
+                if opp.lane_type != carla.LaneType.NONE:
+                    opp_outer = opp
+                opp = opp.get_right_lane()
+            if not opp_has_drv and opp_has_sw:
+                side_candidates.append(("left", opp_outer, -1.0 if opp_outer is wp else 1.0))
 
-            lat_off = (lane_width / 2.0 + 0.85) * sign
-            lamp_x = tf.location.x + right_vec.x * lat_off
-            lamp_y = tf.location.y + right_vec.y * lat_off
-            lamp_z = tf.location.z
+        for side, curb_wp, sign in side_candidates:
+            lane_width = curb_wp.lane_width
+            tf = curb_wp.transform
+            right_vec = tf.get_right_vector()
+            fwd_vec = tf.get_forward_vector()
+
+            lat_off = (lane_width / 2.0 + 0.65) * sign
+            chosen = None
+            for along in (7.5, 4.0, -4.0, 0.0):
+                cx = tf.location.x + right_vec.x * lat_off + fwd_vec.x * along
+                cy = tf.location.y + right_vec.y * lat_off + fwd_vec.y * along
+                cz = tf.location.z
+                if _hits_occupied(cx, cy):
+                    continue
+                lamp_loc = carla.Location(x=cx, y=cy, z=cz)
+                if carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=roadway_mask) is not None:
+                    continue
+                wp_drv_chk = carla_map.get_waypoint(lamp_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+                if wp_drv_chk is not None:
+                    if math.hypot(cx - wp_drv_chk.transform.location.x, cy - wp_drv_chk.transform.location.y) < (wp_drv_chk.lane_width * 0.5 + 0.35):
+                        continue
+                if building_polygons and any(point_in_polygon(cx, cy, poly) for poly in building_polygons):
+                    continue
+                sw_wp = carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+                if sw_wp is not None:
+                    cz = max(sw_wp.transform.location.z, 0.15)
+                chosen = (cx, cy, cz)
+                break
+
+            if chosen is None:
+                continue
+            lamp_x, lamp_y, lamp_z = chosen
 
             # Check proximity to already placed lamps
             if any((lamp_x - ex) ** 2 + (lamp_y - ey) ** 2 < min_dist_existing ** 2 for ex, ey in existing_coords):
                 continue
 
-            # Check building penetration
-            if building_polygons:
-                if any(point_in_polygon(lamp_x, lamp_y, poly) for poly in building_polygons):
-                    continue
-
             # Compute orientation: the cantilever arm must point out over the road
             yaw = math.degrees(math.atan2(-right_vec.y * sign, -right_vec.x * sign))
 
             # Select model based on lane count and street width
-            model_key = "arterial_cantilever" if (wp.is_junction or lane_width > 3.4) else "urban_avenue"
+            model_key = "arterial_cantilever" if (wp.lane_width > 3.4) else "urban_avenue"
             spec = STREETLIGHT_MODELS[model_key]
 
             lamp = StreetLamp(
@@ -292,6 +408,24 @@ def synthesize_procedural_street_lamps(
             existing_coords.append((lamp_x, lamp_y))
 
     return synth_lamps
+
+
+def generate_lighting_hism_placements(lamps: Sequence[StreetLamp]) -> list[dict[str, Any]]:
+    """Groups street lamps into HISM placement entries for carla-map.json."""
+    by_asset: dict[str, list[dict[str, Any]]] = {}
+    for lamp in lamps:
+        if not lamp.mesh_path:
+            continue
+        by_asset.setdefault(lamp.mesh_path, []).append({
+            "location": [round(float(lamp.location[0]), 3), round(float(lamp.location[1]), 3), round(float(lamp.location[2]), 3)],
+            "rotation": [round(float(lamp.rotation[0]), 2), round(float(lamp.rotation[1]), 2), round(float(lamp.rotation[2]), 2)],
+            "scale": [1.0, 1.0, 1.0],
+        })
+    return [
+        {"asset_path": asset_path, "transforms": transforms}
+        for asset_path, transforms in by_asset.items()
+        if transforms
+    ]
 
 
 def save_lighting_manifest(

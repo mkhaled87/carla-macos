@@ -119,6 +119,8 @@ def generate_osm_vegetation_placements(
     building_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
     street_tree_spacing: float = 24.0,
     park_tree_spacing: float = 16.0,
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    min_prop_clearance: float = 2.2,
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]],
@@ -142,10 +144,22 @@ def generate_osm_vegetation_placements(
     tree = ET.parse(osm_file)
     root = tree.getroot()
 
-    # Spatial occupancy hash grid (cell size = 4m)
+    # Spatial occupancy hash grid (cell size = 4m) + cross-layer prop occupancy grid
     occupied_grid: set[tuple[int, int]] = set()
+    ext_prop_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            ext_prop_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
 
     def is_occupied(gx: float, gy: float, radius: float = 5.0) -> bool:
+        if ext_prop_grid:
+            egx, egy = int(math.floor(gx / 4.0)), int(math.floor(gy / 4.0))
+            r2 = min_prop_clearance * min_prop_clearance
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for ox, oy in ext_prop_grid.get((egx + dx, egy + dy), ()):
+                        if (gx - ox) * (gx - ox) + (gy - oy) * (gy - oy) < r2:
+                            return True
         r_grid = int(math.ceil(radius / 4.0))
         cx, cy = int(round(gx / 4.0)), int(round(gy / 4.0))
         for dx in range(-r_grid, r_grid + 1):
@@ -350,15 +364,25 @@ def generate_osm_vegetation_placements(
                         sample_wps.append(w)
 
             for wp in sample_wps:
-                # Find outermost curb lane
+                # Find outermost roadway lane (past Driving, Biking, Shoulder, Parking, etc.)
                 r_wp = wp
-                while r_wp.get_right_lane() is not None and r_wp.get_right_lane().lane_type == carla.LaneType.Driving:
-                    r_wp = r_wp.get_right_lane()
+                visited_lids = {(r_wp.road_id, r_wp.lane_id)}
+                while True:
+                    nxt = r_wp.get_right_lane()
+                    if (
+                        nxt is None
+                        or nxt.road_id != r_wp.road_id
+                        or nxt.lane_id * wp.lane_id <= 0
+                        or (nxt.road_id, nxt.lane_id) in visited_lids
+                        or nxt.lane_type in (carla.LaneType.Sidewalk, carla.LaneType.NONE)
+                    ):
+                        break
+                    r_wp = nxt
+                    visited_lids.add((r_wp.road_id, r_wp.lane_id))
 
                 loc = r_wp.transform.location
-                yaw = math.radians(r_wp.transform.rotation.yaw)
-                # Right normal vector relative to lane heading in left-handed CARLA coordinates
-                nx, ny = -math.sin(yaw), math.cos(yaw)
+                rv = r_wp.transform.get_right_vector()
+                nx, ny = rv.x, rv.y
 
                 # Setback 2.4m past carriageway outer edge onto sidewalk / verge
                 tx = loc.x + (0.5 * r_wp.lane_width + 2.4) * nx

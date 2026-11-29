@@ -1,0 +1,2250 @@
+#!/usr/bin/env python3
+"""
+Procedural Road-Surface Markings Engine for CARLA Map Maker.
+
+Generates crisp, realistic painted pavement markings aligned to the OpenDRIVE
+road network:
+  - 1.1 Painted Lane Turn Arrows (StVO Zeichen 297 / RMS-1 style):
+        Supports both HERE HDLM `highway=lane` + `turn:direction` ways and
+        standard OSM `turn:lanes` / `turn:lanes:forward` / `turn:lanes:backward`
+        tags for global city coverage.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from typing import Any, Callable, Sequence
+import xml.etree.ElementTree as ET
+
+try:
+    import carla
+except ImportError:
+    carla = None  # type: ignore[assignment]
+
+try:
+    from Util.MapBuilder.cmesh import write_cmesh_file
+    from Util.MapBuilder.osm_crosswalks import make_lat_lon_projector
+except ImportError:
+    try:
+        from cmesh import write_cmesh_file  # type: ignore
+    except ImportError:
+        write_cmesh_file = None  # type: ignore[assignment]
+    try:
+        from osm_crosswalks import make_lat_lon_projector  # type: ignore
+    except ImportError:
+        make_lat_lon_projector = None  # type: ignore[assignment]
+
+
+@dataclass
+class TurnArrowConfig:
+    enabled: bool = True
+    z_offset_m: float = 0.018          # 1.8 cm above road surface (zero Z-fighting)
+    arrow_length_m: float = 4.4        # Standard European approach arrow length
+    min_lane_length_m: float = 9.0     # Skip tiny connectors / junction stubs
+    lead_setback_m: float = 7.0        # Initial distance upstream of lane end / junction
+    second_arrow_min_len_m: float = 48.0
+    second_arrow_spacing_m: float = 22.0
+    crosswalk_clearance_m: float = 5.5
+    stop_line_clearance_m: float = 4.2
+    max_lane_snap_dist_m: float = 1.8
+    material_preset: str = "marking_white"
+
+
+@dataclass
+class TurnArrowPlacement:
+    x: float
+    y: float
+    z: float
+    yaw_deg: float
+    lane_width: float
+    turn_key: str        # Canonical sorted tuple joined by ';', e.g. "left", "straight;right"
+    road_id: int
+    lane_id: int
+    source_way_id: str = ""
+
+
+_VALID_TURN_TOKENS = frozenset({
+    "left",
+    "slight_left",
+    "sharp_left",
+    "through",
+    "straight",
+    "slight_right",
+    "right",
+    "sharp_right",
+    "reverse",
+})
+
+
+def canonicalize_turn_direction(raw: str) -> str | None:
+    """Normalizes an OSM/HERE turn string into canonical directions joined by ';'."""
+    if not raw:
+        return None
+    parts: set[str] = set()
+    for tok in raw.lower().replace("|", ";").split(";"):
+        tok = tok.strip()
+        if not tok or tok in ("none", "merge_to_left", "merge_to_right"):
+            continue
+        if tok in ("through", "straight"):
+            parts.add("straight")
+        elif tok in ("left", "slight_left", "sharp_left"):
+            parts.add("left")
+        elif tok in ("right", "slight_right", "sharp_right"):
+            parts.add("right")
+        elif tok == "reverse":
+            parts.add("reverse")
+    if not parts:
+        return None
+    # Deterministic ordering: left, straight, right, reverse
+    order = ("left", "straight", "right", "reverse")
+    ordered = [d for d in order if d in parts]
+    return ";".join(ordered)
+
+
+def _polyline_length(pts: Sequence[tuple[float, float]]) -> float:
+    return sum(
+        math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        for i in range(len(pts) - 1)
+    )
+
+
+def _sample_from_end(
+    pts: Sequence[tuple[float, float]],
+    dist_from_end: float,
+) -> tuple[float, float, float, float] | None:
+    """
+    Returns (x, y, tx, ty) at `dist_from_end` meters upstream of `pts[-1]`,
+    where (tx, ty) is the unit forward tangent pointing toward `pts[-1]`.
+    """
+    if len(pts) < 2 or dist_from_end < 0.0:
+        return None
+    rem = dist_from_end
+    for i in range(len(pts) - 1, 0, -1):
+        ax, ay = pts[i - 1]
+        bx, by = pts[i]
+        seg_l = math.hypot(bx - ax, by - ay)
+        if seg_l < 1e-6:
+            continue
+        if rem <= seg_l:
+            t = rem / seg_l  # 0 at b, 1 at a
+            x = bx - t * (bx - ax)
+            y = by - t * (by - ay)
+            return (x, y, (bx - ax) / seg_l, (by - ay) / seg_l)
+        rem -= seg_l
+    return None
+
+
+def _build_local_arrow_polygons(turn_key: str) -> tuple[list[list[tuple[float, float]]], float]:
+    """
+    Constructs clean, non-overlapping 2D convex quads/triangles for an elongated
+    European-style painted lane arrow in local coordinates:
+      u = forward along driving direction (meters, roughly [-2.1, +2.2])
+      v = driver's RIGHT (meters, +v right, -v left)
+    Returns (polygons, nominal_half_width).
+    """
+    polys: list[list[tuple[float, float]]] = []
+    tokens = set(turn_key.split(";"))
+    has_left = "left" in tokens
+    has_straight = "straight" in tokens
+    has_right = "right" in tokens
+    has_reverse = "reverse" in tokens
+
+    def _add_rect(u0: float, u1: float, v0: float, v1: float) -> None:
+        polys.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+
+    def _add_ribbon(
+        centerline: list[tuple[float, float]],
+        half_w: float,
+    ) -> None:
+        """Builds non-overlapping quads along a smooth 2D centerline."""
+        n = len(centerline)
+        if n < 2:
+            return
+        left_e: list[tuple[float, float]] = []
+        right_e: list[tuple[float, float]] = []
+        for i in range(n):
+            if i == 0:
+                du = centerline[1][0] - centerline[0][0]
+                dv = centerline[1][1] - centerline[0][1]
+            elif i == n - 1:
+                du = centerline[-1][0] - centerline[-2][0]
+                dv = centerline[-1][1] - centerline[-2][1]
+            else:
+                du = centerline[i + 1][0] - centerline[i - 1][0]
+                dv = centerline[i + 1][1] - centerline[i - 1][1]
+            L = math.hypot(du, dv)
+            if L < 1e-6:
+                nu, nv = 0.0, 1.0
+            else:
+                # Perpendicular to (du, dv) in (u, v) plane
+                nu, nv = -dv / L, du / L
+            u, v = centerline[i]
+            left_e.append((u - half_w * nu, v - half_w * nv))
+            right_e.append((u + half_w * nu, v + half_w * nv))
+        for i in range(n - 1):
+            polys.append([left_e[i], right_e[i], right_e[i + 1], left_e[i + 1]])
+
+    def _add_straight_head(u_base: float, u_tip: float, v_center: float, half_w: float) -> None:
+        polys.append([
+            (u_base, v_center - half_w),
+            (u_tip, v_center),
+            (u_base, v_center + half_w),
+        ])
+
+    def _add_side_branch(
+        v_stem: float,
+        side_sign: float,  # +1.0 for RIGHT (+v), -1.0 for LEFT (-v)
+        u_branch_start: float,
+        u_arm: float,
+        v_head_base: float,
+        v_tip: float,
+        shaft_hw: float = 0.145,
+        head_u_hw: float = 0.48,
+    ) -> None:
+        """Adds a smooth curved turn arm + crisp elongated side arrowhead."""
+        # Quadratic Bezier emerging tangentially from the vertical stem centerline
+        # (u_branch_start, v_stem) -> (u_arm, v_stem) -> (u_arm, v_head_base)
+        # so the outer edge flows smoothly with zero shoulder/collar step.
+        p0u, p0v = u_branch_start, v_stem
+        p1u, p1v = u_arm, v_stem
+        p2u, p2v = u_arm, v_head_base
+        curve: list[tuple[float, float]] = []
+        n_seg = 6
+        for k in range(n_seg + 1):
+            t = k / n_seg
+            mt = 1.0 - t
+            cu = mt * mt * p0u + 2.0 * mt * t * p1u + t * t * p2u
+            cv = mt * mt * p0v + 2.0 * mt * t * p1v + t * t * p2v
+            curve.append((cu, cv))
+        _add_ribbon(curve, half_w=shaft_hw)
+        # Side-pointing arrowhead
+        polys.append([
+            (u_arm - head_u_hw, v_head_base),
+            (u_arm + head_u_hw, v_head_base),
+            (u_arm + 0.08, v_tip),
+        ])
+
+    shaft_hw = 0.145
+
+    if has_straight and not has_left and not has_right and not has_reverse:
+        # Pure straight arrow (↑)
+        _add_rect(-2.15, 0.85, -shaft_hw, shaft_hw)
+        _add_straight_head(0.85, 2.20, 0.0, 0.46)
+        return polys, 0.50
+
+    if not has_straight and (has_right != has_left) and not has_reverse:
+        # Pure right (↱) or pure left (↰) arrow — centered cleanly in lane
+        s = 1.0 if has_right else -1.0
+        v_stem = -0.34 * s
+        # Lower vertical stem
+        _add_rect(-2.10, -0.35, v_stem - shaft_hw, v_stem + shaft_hw)
+        # Smooth 90-deg curved bend into side arm
+        p0u, p0v = -0.35, v_stem
+        p1u, p1v = 0.72, v_stem
+        p2u, p2v = 0.72, 0.44 * s
+        curve: list[tuple[float, float]] = []
+        for k in range(7):
+            t = k / 6.0
+            mt = 1.0 - t
+            curve.append((
+                mt * mt * p0u + 2.0 * mt * t * p1u + t * t * p2u,
+                mt * mt * p0v + 2.0 * mt * t * p1v + t * t * p2v,
+            ))
+        _add_ribbon(curve, half_w=shaft_hw)
+        # Crisp side arrowhead
+        polys.append([
+            (0.72 - 0.52, 0.44 * s),
+            (0.72 + 0.52, 0.44 * s),
+            (0.72 + 0.06, 0.96 * s),
+        ])
+        return polys, 0.96
+
+    if has_straight and (has_right != has_left):
+        # Straight + Right (↑↱) or Straight + Left (↰↑)
+        s = 1.0 if has_right else -1.0
+        v_stem = -0.24 * s
+        _add_rect(-2.15, 0.90, v_stem - shaft_hw, v_stem + shaft_hw)
+        _add_straight_head(0.90, 2.20, v_stem, 0.42)
+        _add_side_branch(
+            v_stem=v_stem,
+            side_sign=s,
+            u_branch_start=-0.95,
+            u_arm=0.12,
+            v_head_base=0.46 * s,
+            v_tip=0.96 * s,
+            shaft_hw=0.135,
+            head_u_hw=0.44,
+        )
+        return polys, 0.96
+
+    if has_left and has_right and not has_straight:
+        # Left + Right (↰↱)
+        _add_rect(-2.10, -0.50, -shaft_hw, shaft_hw)
+        for s in (-1.0, 1.0):
+            _add_side_branch(
+                v_stem=0.0,
+                side_sign=s,
+                u_branch_start=-0.55,
+                u_arm=0.35,
+                v_head_base=0.58 * s,
+                v_tip=1.02 * s,
+                shaft_hw=0.135,
+                head_u_hw=0.44,
+            )
+        return polys, 1.02
+
+    if has_straight and has_left and has_right:
+        # Straight + Left + Right (↰↑↱)
+        _add_rect(-2.15, 0.95, -shaft_hw, shaft_hw)
+        _add_straight_head(0.95, 2.20, 0.0, 0.40)
+        for s in (-1.0, 1.0):
+            _add_side_branch(
+                v_stem=0.0,
+                side_sign=s,
+                u_branch_start=-0.95,
+                u_arm=0.05,
+                v_head_base=0.58 * s,
+                v_tip=1.02 * s,
+                shaft_hw=0.125,
+                head_u_hw=0.42,
+            )
+        return polys, 1.02
+
+    # Fallback / U-turn (reverse)
+    v_stem = 0.28
+    _add_rect(-2.10, 0.45, v_stem - shaft_hw, v_stem + shaft_hw)
+    # 180-deg arch curving left (-v) and back down
+    curve = []
+    for k in range(9):
+        ang = math.pi * (k / 8.0)  # 0 -> pi
+        cu = 0.45 + 0.55 * math.sin(ang)
+        cv = 0.0 + 0.28 * math.cos(ang)
+        curve.append((cu, cv))
+    _add_ribbon(curve, half_w=shaft_hw)
+    _add_rect(-0.30, 0.45, -0.28 - shaft_hw, -0.28 + shaft_hw)
+    polys.append([(-0.30, -0.28 - 0.36), (-0.30, -0.28 + 0.36), (-1.10, -0.28)])
+    return polys, 0.70
+
+
+def extract_turn_arrow_placements(
+    osm_path: str | Path,
+    carla_map: Any,
+    xodr_xml: str | None = None,
+    project_coord_fn: Callable[[float, float], tuple[float, float, float]] | None = None,
+    config: TurnArrowConfig | None = None,
+) -> tuple[list[TurnArrowPlacement], dict[str, Any]]:
+    """
+    Extracts valid painted turn arrow placements from OSM (HERE HDLM `turn:direction`
+    on `highway=lane` ways, with automatic fallback to standard OSM `turn:lanes*`
+    tags on highway ways).
+    """
+    if config is None:
+        config = TurnArrowConfig()
+    if carla_map is None:
+        return [], {"total_arrows": 0}
+
+    osm_file = Path(osm_path)
+    if not osm_file.is_file():
+        return [], {"total_arrows": 0}
+
+    if project_coord_fn is None and make_lat_lon_projector is not None:
+        project_coord_fn = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
+    if project_coord_fn is None:
+        return [], {"total_arrows": 0}
+
+    # Parse OSM nodes, HDLM lanes, crosswalks/stop-lines (for clearance), and standard turn:lanes
+    nodes_latlon: dict[str, tuple[float, float]] = {}
+    hdlm_lanes: list[tuple[str, list[str], dict[str, str]]] = []
+    lg_lanes: dict[str, list[dict[str, str]]] = defaultdict(list)
+    std_turn_ways: list[tuple[str, list[str], dict[str, str]]] = []
+
+    crosswalk_pts: list[tuple[float, float]] = []
+    stopline_pts: list[tuple[float, float]] = []
+
+    for _ev, elem in ET.iterparse(str(osm_file), events=("end",)):
+        if elem.tag == "node":
+            nid = elem.attrib.get("id", "")
+            lat_s = elem.attrib.get("lat")
+            lon_s = elem.attrib.get("lon")
+            if nid and lat_s and lon_s:
+                lat_f, lon_f = float(lat_s), float(lon_s)
+                nodes_latlon[nid] = (lat_f, lon_f)
+                tags = {t.attrib["k"]: t.attrib["v"] for t in elem.findall("tag")}
+                if tags.get("highway") == "crossing":
+                    cx, cy, _ = project_coord_fn(lat_f, lon_f)
+                    crosswalk_pts.append((cx, cy))
+            elem.clear()
+        elif elem.tag == "way":
+            wid = elem.attrib.get("id", "")
+            tags = {t.attrib["k"]: t.attrib["v"] for t in elem.findall("tag")}
+            nd_refs = [nd.attrib["ref"] for nd in elem.findall("nd") if nd.attrib.get("ref") in nodes_latlon]
+
+            sl_kind = tags.get("here:stopping_location", "").strip().lower()
+            rm_kind = tags.get("road_marking", "").strip().lower()
+            if sl_kind == "crosswalk" and len(nd_refs) >= 2:
+                la0, lo0 = nodes_latlon[nd_refs[0]]
+                la1, lo1 = nodes_latlon[nd_refs[-1]]
+                x0, y0, _ = project_coord_fn(la0, lo0)
+                x1, y1, _ = project_coord_fn(la1, lo1)
+                crosswalk_pts.append((0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+            elif (sl_kind == "stop_line" or rm_kind == "stop_line") and len(nd_refs) >= 2:
+                la0, lo0 = nodes_latlon[nd_refs[0]]
+                la1, lo1 = nodes_latlon[nd_refs[-1]]
+                x0, y0, _ = project_coord_fn(la0, lo0)
+                x1, y1, _ = project_coord_fn(la1, lo1)
+                stopline_pts.append((0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+
+            if tags.get("highway") == "lane" and "turn:direction" in tags and len(nd_refs) >= 2:
+                hdlm_lanes.append((wid, nd_refs, tags))
+                lg = tags.get("lane_group_id", "")
+                if lg:
+                    lg_lanes[lg].append(tags)
+            elif (
+                any(k in tags for k in ("turn:lanes", "turn:lanes:forward", "turn:lanes:backward"))
+                and tags.get("highway") not in (None, "lane", "lane_group", "footway", "cycleway")
+                and len(nd_refs) >= 2
+            ):
+                std_turn_ways.append((wid, nd_refs, tags))
+            elem.clear()
+
+    # Spatial grids for fast crosswalk & stop-line clearance checks
+    cell_sz = 10.0
+    cw_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for x, y in crosswalk_pts:
+        cw_grid[(int(math.floor(x / cell_sz)), int(math.floor(y / cell_sz)))].append((x, y))
+    sl_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for x, y in stopline_pts:
+        sl_grid[(int(math.floor(x / cell_sz)), int(math.floor(y / cell_sz)))].append((x, y))
+
+    def _is_clear_of_markings(px: float, py: float) -> bool:
+        gx, gy = int(math.floor(px / cell_sz)), int(math.floor(py / cell_sz))
+        cw_r2 = config.crosswalk_clearance_m ** 2
+        sl_r2 = config.stop_line_clearance_m ** 2
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for cx, cy in cw_grid.get((ix, iy), ()):
+                    if (px - cx) ** 2 + (py - cy) ** 2 < cw_r2:
+                        return False
+                for sx, sy in sl_grid.get((ix, iy), ()):
+                    if (px - sx) ** 2 + (py - sy) ** 2 < sl_r2:
+                        return False
+        return True
+
+    placements: list[TurnArrowPlacement] = []
+    placed_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    by_type: dict[str, int] = defaultdict(int)
+    skipped_stats: dict[str, int] = defaultdict(int)
+
+    def _too_close_to_existing(px: float, py: float, min_d: float = 3.2) -> bool:
+        gx, gy = int(math.floor(px / 8.0)), int(math.floor(py / 8.0))
+        r2 = min_d * min_d
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for ex, ey in placed_grid.get((ix, iy), ()):
+                    if (px - ex) ** 2 + (py - ey) ** 2 < r2:
+                        return True
+        return False
+
+    def _try_place_along_lane(
+        pts: list[tuple[float, float]],
+        lane_len: float,
+        turn_key: str,
+        wid: str,
+        target_dists: list[float],
+    ) -> int:
+        added = 0
+        for d_start in target_dists:
+            if d_start >= lane_len - 2.5:
+                continue
+            # Try walking slightly further upstream if obstructed by junction / crosswalk / stop line
+            placed_one = False
+            for extra in (0.0, 2.5, 5.0, 7.5, 10.0):
+                d = d_start + extra
+                if d >= lane_len - 2.5:
+                    break
+                sample = _sample_from_end(pts, d)
+                if sample is None:
+                    break
+                sx, sy, tx, ty = sample
+                wp = carla_map.get_waypoint(
+                    carla.Location(x=sx, y=sy, z=0.0),
+                    project_to_road=True,
+                    lane_type=carla.LaneType.Driving,
+                )
+                if wp is None or wp.is_junction:
+                    continue
+                wloc = wp.transform.location
+                if math.hypot(wloc.x - sx, wloc.y - sy) > config.max_lane_snap_dist_m:
+                    continue
+                wyaw = wp.transform.rotation.yaw
+                wrad = math.radians(wyaw)
+                if (tx * math.cos(wrad) + ty * math.sin(wrad)) < 0.70:
+                    continue
+                # Also verify the arrow nose (+2.2 m ahead) is still outside any junction
+                nxts = wp.next(2.4)
+                if nxts and any(n.is_junction for n in nxts):
+                    continue
+                if not _is_clear_of_markings(wloc.x, wloc.y):
+                    continue
+                if _too_close_to_existing(wloc.x, wloc.y):
+                    continue
+
+                placements.append(TurnArrowPlacement(
+                    x=wloc.x,
+                    y=wloc.y,
+                    z=wloc.z,
+                    yaw_deg=wyaw,
+                    lane_width=max(2.0, float(wp.lane_width)),
+                    turn_key=turn_key,
+                    road_id=int(wp.road_id),
+                    lane_id=int(wp.lane_id),
+                    source_way_id=wid,
+                ))
+                placed_grid[(int(math.floor(wloc.x / 8.0)), int(math.floor(wloc.y / 8.0)))].append((wloc.x, wloc.y))
+                by_type[turn_key] += 1
+                added += 1
+                placed_one = True
+                break
+            if not placed_one and d_start == target_dists[0]:
+                skipped_stats["no_clear_spot"] += 1
+        return added
+
+    # -------------------------------------------------------------------------
+    # Path A: HERE HDLM per-lane `turn:direction`
+    # -------------------------------------------------------------------------
+    if hdlm_lanes:
+        # Identify (lane_group_id, here:direction) approaches that have >=1 turning lane
+        # AND >=2 same-direction driving/bus lanes so sibling straight lanes are also marked.
+        approach_turn_present: set[tuple[str, str]] = set()
+        approach_lane_count: dict[tuple[str, str], int] = defaultdict(int)
+        for lg, tag_list in lg_lanes.items():
+            for t in tag_list:
+                if t.get("lane:type") not in ("driving", "bus"):
+                    continue
+                dkey = (lg, t.get("here:direction", "forward"))
+                approach_lane_count[dkey] += 1
+                tk = canonicalize_turn_direction(t.get("turn:direction", ""))
+                if tk and tk != "straight":
+                    approach_turn_present.add(dkey)
+
+        for wid, nd_refs, tags in hdlm_lanes:
+            if tags.get("lane:type") not in ("driving", "bus"):
+                continue
+            turn_key = canonicalize_turn_direction(tags.get("turn:direction", ""))
+            if not turn_key:
+                continue
+
+            dkey = (tags.get("lane_group_id", ""), tags.get("here:direction", "forward"))
+            if turn_key == "straight":
+                # Only mark straight arrows on multi-lane approaches alongside turn lanes
+                if not (dkey in approach_turn_present and approach_lane_count[dkey] >= 2):
+                    continue
+
+            pts = [project_coord_fn(*nodes_latlon[r])[:2] for r in nd_refs]
+            lane_len = _polyline_length(pts)
+            if lane_len < config.min_lane_length_m:
+                skipped_stats["too_short"] += 1
+                continue
+
+            dists = [config.lead_setback_m]
+            if lane_len >= config.second_arrow_min_len_m:
+                dists.append(config.lead_setback_m + config.second_arrow_spacing_m)
+            _try_place_along_lane(pts, lane_len, turn_key, wid, dists)
+
+    # -------------------------------------------------------------------------
+    # Path B: Standard OSM `turn:lanes*` fallback (for non-HERE OSM maps)
+    # -------------------------------------------------------------------------
+    elif std_turn_ways:
+        for wid, nd_refs, tags in std_turn_ways:
+            base_pts = [project_coord_fn(*nodes_latlon[r])[:2] for r in nd_refs]
+            way_len = _polyline_length(base_pts)
+            if way_len < config.min_lane_length_m:
+                continue
+            specs: list[tuple[list[tuple[float, float]], str]] = []
+            if "turn:lanes" in tags:
+                specs.append((base_pts, tags["turn:lanes"]))
+            if "turn:lanes:forward" in tags:
+                specs.append((base_pts, tags["turn:lanes:forward"]))
+            if "turn:lanes:backward" in tags:
+                specs.append((list(reversed(base_pts)), tags["turn:lanes:backward"]))
+
+            for pts, raw_spec in specs:
+                lane_tokens = [canonicalize_turn_direction(p) for p in raw_spec.split("|")]
+                has_non_straight = any(tk and tk != "straight" for tk in lane_tokens)
+                if not has_non_straight:
+                    continue
+                sample = _sample_from_end(pts, config.lead_setback_m)
+                if sample is None:
+                    continue
+                sx, sy, tx, ty = sample
+                wp0 = carla_map.get_waypoint(
+                    carla.Location(x=sx, y=sy, z=0.0),
+                    project_to_road=True,
+                    lane_type=carla.LaneType.Driving,
+                )
+                if wp0 is None or wp0.is_junction:
+                    continue
+                # Collect same-direction driving lanes left-to-right
+                same_dir: list[Any] = [wp0]
+                cur = wp0
+                while True:
+                    ll = cur.get_left_lane()
+                    if ll and ll.lane_type == carla.LaneType.Driving and ll.lane_id * wp0.lane_id > 0:
+                        same_dir.insert(0, ll)
+                        cur = ll
+                    else:
+                        break
+                cur = wp0
+                while True:
+                    rl = cur.get_right_lane()
+                    if rl and rl.lane_type == carla.LaneType.Driving and rl.lane_id * wp0.lane_id > 0:
+                        same_dir.append(rl)
+                        cur = rl
+                    else:
+                        break
+
+                if len(same_dir) != len(lane_tokens):
+                    continue
+                for lwp, tk in zip(same_dir, lane_tokens):
+                    if not tk:
+                        continue
+                    wloc = lwp.transform.location
+                    if not _is_clear_of_markings(wloc.x, wloc.y) or _too_close_to_existing(wloc.x, wloc.y):
+                        continue
+                    placements.append(TurnArrowPlacement(
+                        x=wloc.x,
+                        y=wloc.y,
+                        z=wloc.z,
+                        yaw_deg=lwp.transform.rotation.yaw,
+                        lane_width=max(2.0, float(lwp.lane_width)),
+                        turn_key=tk,
+                        road_id=int(lwp.road_id),
+                        lane_id=int(lwp.lane_id),
+                        source_way_id=wid,
+                    ))
+                    placed_grid[(int(math.floor(wloc.x / 8.0)), int(math.floor(wloc.y / 8.0)))].append((wloc.x, wloc.y))
+                    by_type[tk] += 1
+
+    metrics = {
+        "total_arrows": len(placements),
+        "by_turn_type": dict(sorted(by_type.items())),
+        "skipped": dict(skipped_stats),
+        "source": "here_hdlm" if hdlm_lanes else ("osm_turn_lanes" if std_turn_ways else "none"),
+    }
+    return placements, metrics
+
+
+def build_turn_arrows_geometry(
+    placements: Sequence[TurnArrowPlacement],
+    config: TurnArrowConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Converts turn arrow placements into a skyward-wound (UE CW) 3D triangle mesh.
+    """
+    if config is None:
+        config = TurnArrowConfig()
+
+    all_verts: list[tuple[float, float, float]] = []
+    all_tris: list[tuple[int, int, int]] = []
+    all_norms: list[tuple[float, float, float]] = []
+    all_uvs: list[tuple[float, float]] = []
+
+    z_off = config.z_offset_m
+    len_scale = config.arrow_length_m / 4.4
+
+    # Cache local polygons by turn_key
+    poly_cache: dict[str, tuple[list[list[tuple[float, float]]], float]] = {}
+
+    for p in placements:
+        if p.turn_key not in poly_cache:
+            poly_cache[p.turn_key] = _build_local_arrow_polygons(p.turn_key)
+        polys, nom_hw = poly_cache[p.turn_key]
+
+        # Scale width gracefully to stay well inside narrow lanes (max 62% of lane width)
+        max_hw = max(0.55, 0.31 * p.lane_width)
+        v_scale = min(1.0, max_hw / max(nom_hw, 0.1))
+        u_scale = len_scale * min(1.0, max(0.82, v_scale))
+
+        rad = math.radians(p.yaw_deg)
+        # CARLA left-handed Z-up: forward = (cos, sin), driver's RIGHT = (-sin, cos)
+        fx, fy = math.cos(rad), math.sin(rad)
+        rx, ry = -math.sin(rad), math.cos(rad)
+        z = p.z + z_off
+
+        for poly in polys:
+            n = len(poly)
+            if n < 3:
+                continue
+            base = len(all_verts)
+            for u, v in poly:
+                us = u * u_scale
+                vs = v * v_scale
+                wx = p.x + us * fx + vs * rx
+                wy = p.y + us * fy + vs * ry
+                all_verts.append((wx, wy, z))
+                all_norms.append((0.0, 0.0, 1.0))
+                all_uvs.append((wx * 0.5, wy * 0.5))
+
+            # Fan triangulation with guaranteed skyward (+Z) UE CW winding
+            v0 = all_verts[base]
+            for k in range(1, n - 1):
+                va = all_verts[base + k]
+                vb = all_verts[base + k + 1]
+                # UE front-face normal for (v0, va, vb) is Cross(vb - v0, va - v0)
+                fz = (vb[0] - v0[0]) * (va[1] - v0[1]) - (vb[1] - v0[1]) * (va[0] - v0[0])
+                if abs(fz) < 1e-10:
+                    continue
+                if fz >= 0.0:
+                    all_tris.append((base, base + k, base + k + 1))
+                else:
+                    all_tris.append((base, base + k + 1, base + k))
+
+    return {
+        "vertices": all_verts,
+        "triangles": all_tris,
+        "normals": all_norms,
+        "uvs": all_uvs,
+    }
+
+
+def generate_turn_arrows_mesh(
+    osm_path: str | Path,
+    carla_map: Any,
+    xodr_xml: str | None = None,
+    output_cmesh_path: Path | str | None = None,
+    project_coord_fn: Callable[[float, float], tuple[float, float, float]] | None = None,
+    config: TurnArrowConfig | None = None,
+) -> dict[str, Any]:
+    """End-to-end lane turn arrow generator and optional .cmesh writer."""
+    if config is None:
+        config = TurnArrowConfig()
+    placements, metrics = extract_turn_arrow_placements(
+        osm_path=osm_path,
+        carla_map=carla_map,
+        xodr_xml=xodr_xml,
+        project_coord_fn=project_coord_fn,
+        config=config,
+    )
+    geom = build_turn_arrows_geometry(placements, config=config)
+    geom["placements"] = placements
+    geom["metrics"] = metrics
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and geom["vertices"]:
+        out_p = Path(output_cmesh_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(
+            out_p,
+            vertices=geom["vertices"],
+            triangles=geom["triangles"],
+            normals=geom["normals"],
+            uvs=geom["uvs"],
+        )
+
+    return geom
+
+
+# =============================================================================
+# 1.4 Dedicated Bike Lanes (Tinted Asphalt Surface + Bicycle Stencils)
+# =============================================================================
+
+@dataclass
+class BikeLaneConfig:
+    enabled: bool = True
+    surface_z_offset_m: float = 0.011     # Below crosswalks (0.015) and stencils (0.020)
+    stencil_z_offset_m: float = 0.020
+    edge_inset_m: float = 0.06            # Keep OpenDRIVE white lane lines clean & uncovered
+    sample_step_m: float = 1.0
+    simplify_tol_m: float = 0.03
+    stencil_spacing_m: float = 35.0
+    min_lane_length_m: float = 6.0
+    crosswalk_clearance_m: float = 5.0
+    stencil_material_preset: str = "marking_white"
+
+
+def generate_bike_lane_asphalt_texture(output_path: Path | str) -> Path:
+    """
+    Generates a tileable 512x512 weathered oxide-red cycle-lane asphalt PNG
+    (subtle mineral aggregate speckle matching European Radfahrstreifen).
+    """
+    import random
+    from PIL import Image
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    size = 512
+    rng = random.Random(20260401)
+    # Base German/European weathered oxide-red bike lane asphalt RGB (~132, 54, 48)
+    pixels = bytearray(size * size * 3)
+    idx = 0
+    for _ in range(size * size):
+        n = rng.randint(-14, 14)
+        speck = rng.randint(0, 18) if rng.random() < 0.08 else 0
+        r = max(0, min(255, 134 + n + speck))
+        g = max(0, min(255, 56 + (n * 2) // 3 + speck))
+        b = max(0, min(255, 50 + (n * 2) // 3 + speck))
+        pixels[idx] = r
+        pixels[idx + 1] = g
+        pixels[idx + 2] = b
+        idx += 3
+    img = Image.frombytes("RGB", (size, size), bytes(pixels))
+    img.save(out, "PNG")
+    return out
+
+
+def _simplify_ribbon_stations(
+    stations: list[tuple[float, float, float, float, float, float]],
+    tol_xy: float = 0.03,
+    tol_z: float = 0.01,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """
+    Douglas-Peucker simplification for a 3D lane ribbon of stations:
+    each station is (lx, ly, rx, ry, z, s).
+    """
+    n = len(stations)
+    if n <= 2:
+        return list(stations)
+    tol2 = tol_xy * tol_xy
+    keep = [False] * n
+    keep[0] = True
+    keep[n - 1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a <= 1:
+            continue
+        sa, sb = stations[a], stations[b]
+        ds = sb[5] - sa[5]
+        inv_ds = (1.0 / ds) if ds > 1e-6 else 0.0
+        max_e = -1.0
+        split = -1
+        for k in range(a + 1, b):
+            sk = stations[k]
+            t = (sk[5] - sa[5]) * inv_ds if inv_ds > 0.0 else (k - a) / (b - a)
+            elx = sk[0] - (sa[0] + t * (sb[0] - sa[0]))
+            ely = sk[1] - (sa[1] + t * (sb[1] - sa[1]))
+            erx = sk[2] - (sa[2] + t * (sb[2] - sa[2]))
+            ery = sk[3] - (sa[3] + t * (sb[3] - sa[3]))
+            dz = abs(sk[4] - (sa[4] + t * (sb[4] - sa[4])))
+            d2 = max(elx * elx + ely * ely, erx * erx + ery * ery)
+            if d2 > tol2 or dz > tol_z:
+                err = max(math.sqrt(d2) / max(tol_xy, 1e-6), dz / max(tol_z, 1e-6))
+                if err > max_e:
+                    max_e = err
+                    split = k
+        if split != -1:
+            keep[split] = True
+            stack.append((a, split))
+            stack.append((split, b))
+    return [stations[i] for i in range(n) if keep[i]]
+
+
+def _append_skyward_poly(
+    all_verts: list[tuple[float, float, float]],
+    all_tris: list[tuple[int, int, int]],
+    all_norms: list[tuple[float, float, float]],
+    all_uvs: list[tuple[float, float]],
+    poly_uv_local: Sequence[tuple[float, float]],
+    cx: float,
+    cy: float,
+    z: float,
+    fx: float,
+    fy: float,
+    rx: float,
+    ry: float,
+    u_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> None:
+    """Appends a convex 2D polygon in local (u=forward, v=right) coords with UE CW skyward winding."""
+    n = len(poly_uv_local)
+    if n < 3:
+        return
+    base = len(all_verts)
+    for u, v in poly_uv_local:
+        wx = cx + (u * u_scale) * fx + (v * v_scale) * rx
+        wy = cy + (u * u_scale) * fy + (v * v_scale) * ry
+        all_verts.append((wx, wy, z))
+        all_norms.append((0.0, 0.0, 1.0))
+        all_uvs.append((wx * 0.5, wy * 0.5))
+    v0 = all_verts[base]
+    for k in range(1, n - 1):
+        va = all_verts[base + k]
+        vb = all_verts[base + k + 1]
+        fz = (vb[0] - v0[0]) * (va[1] - v0[1]) - (vb[1] - v0[1]) * (va[0] - v0[0])
+        if abs(fz) < 1e-10:
+            continue
+        if fz >= 0.0:
+            all_tris.append((base, base + k, base + k + 1))
+        else:
+            all_tris.append((base, base + k + 1, base + k))
+
+
+def _build_local_bike_stencil_polygons() -> list[list[tuple[float, float]]]:
+    """
+    Constructs a crisp side-profile StVO bicycle pictogram + small forward chevron
+    in local coordinates (u = forward along lane, v = driver's RIGHT).
+    Nominal span: u in [-0.85, +1.05] (1.9 m long), v in [-0.55, +0.55] (1.1 m wide).
+    """
+    polys: list[list[tuple[float, float]]] = []
+
+    def _add_ring(cu: float, cv: float, r_in: float, r_out: float, segs: int = 14) -> None:
+        for i in range(segs):
+            a0 = 2.0 * math.pi * i / segs
+            a1 = 2.0 * math.pi * (i + 1) / segs
+            polys.append([
+                (cu + r_in * math.sin(a0), cv + r_in * math.cos(a0)),
+                (cu + r_out * math.sin(a0), cv + r_out * math.cos(a0)),
+                (cu + r_out * math.sin(a1), cv + r_out * math.cos(a1)),
+                (cu + r_in * math.sin(a1), cv + r_in * math.cos(a1)),
+            ])
+
+    def _add_bar(u0: float, v0: float, u1: float, v1: float, half_w: float = 0.036) -> None:
+        du, dv = u1 - u0, v1 - v0
+        L = math.hypot(du, dv)
+        if L < 1e-5:
+            return
+        nu, nv = -dv / L * half_w, du / L * half_w
+        polys.append([
+            (u0 - nu, v0 - nv),
+            (u0 + nu, v0 + nv),
+            (u1 + nu, v1 + nv),
+            (u1 - nu, v1 - nv),
+        ])
+
+    # Side-profile bicycle facing left (-v) so it reads cleanly upright to approaching cyclists/drivers:
+    # Wheels at bottom (u = -0.42), rear wheel right (+0.34), front wheel left (-0.34)
+    u_wh = -0.42
+    v_front, v_rear = -0.34, 0.34
+    _add_ring(u_wh, v_front, 0.135, 0.215, segs=14)
+    _add_ring(u_wh, v_rear, 0.135, 0.215, segs=14)
+
+    # Frame key joints: bottom bracket, seat post top, head tube top, fork crown
+    u_bb, v_bb = -0.40, 0.02
+    u_seat, v_seat = 0.04, 0.16
+    u_head, v_head = 0.06, -0.20
+    # Rear triangle + main diamond
+    _add_bar(u_wh, v_rear, u_bb, v_bb, 0.034)
+    _add_bar(u_wh, v_rear, u_seat, v_seat, 0.034)
+    _add_bar(u_bb, v_bb, u_seat, v_seat, 0.038)
+    _add_bar(u_bb, v_bb, u_head, v_head, 0.038)
+    _add_bar(u_seat, v_seat, u_head, v_head, 0.036)
+    # Front fork & handlebars
+    _add_bar(u_wh, v_front, u_head + 0.14, v_head + 0.03, 0.036)
+    _add_bar(u_head + 0.14, v_head - 0.07, u_head + 0.14, v_head + 0.10, 0.034)
+    # Saddle
+    _add_bar(u_seat + 0.06, v_seat - 0.07, u_seat + 0.06, v_seat + 0.11, 0.036)
+
+    # Forward direction arrow / chevron cleanly above bicycle (u in [0.48, 1.05])
+    _add_bar(0.46, 0.0, 0.80, 0.0, 0.055)
+    polys.append([(0.72, -0.22), (1.06, 0.0), (0.72, 0.22)])
+
+    return polys
+
+
+def generate_bike_lanes_meshes(
+    carla_map: Any,
+    xodr_xml: str,
+    osm_path: str | Path | None = None,
+    output_surface_cmesh_path: Path | str | None = None,
+    output_stencils_cmesh_path: Path | str | None = None,
+    config: BikeLaneConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Generates two clean, lightweight layers for all OpenDRIVE `biking` corridor lanes:
+      1. `surface`: weathered oxide-red tinted cycle-lane overlay (simplified shared-vertex strips).
+      2. `stencils`: crisp white StVO bicycle pictograms + direction chevrons spaced along lanes.
+    """
+    if config is None:
+        config = BikeLaneConfig()
+
+    surf_v: list[tuple[float, float, float]] = []
+    surf_t: list[tuple[int, int, int]] = []
+    surf_n: list[tuple[float, float, float]] = []
+    surf_uv: list[tuple[float, float]] = []
+
+    st_v: list[tuple[float, float, float]] = []
+    st_t: list[tuple[int, int, int]] = []
+    st_n: list[tuple[float, float, float]] = []
+    st_uv: list[tuple[float, float]] = []
+
+    if carla_map is None or not xodr_xml:
+        return {"surface": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
+                "stencils": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
+                "metrics": {"corridor_lanes": 0, "total_length_m": 0.0, "stencils_count": 0}}
+
+    # Optional crosswalk locations from OSM so bicycle stencils never overlap zebra stripes
+    cw_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    if osm_path and Path(osm_path).is_file() and make_lat_lon_projector is not None:
+        proj = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
+        nodes_ll: dict[str, tuple[float, float]] = {}
+        for _ev, el in ET.iterparse(str(osm_path), events=("end",)):
+            if el.tag == "node":
+                nid = el.attrib.get("id", "")
+                if nid and "lat" in el.attrib and "lon" in el.attrib:
+                    lat_f, lon_f = float(el.attrib["lat"]), float(el.attrib["lon"])
+                    nodes_ll[nid] = (lat_f, lon_f)
+                    if any(t.attrib.get("k") == "highway" and t.attrib.get("v") == "crossing" for t in el.findall("tag")):
+                        cx, cy, _ = proj(lat_f, lon_f)
+                        cw_grid[(int(math.floor(cx / 10.0)), int(math.floor(cy / 10.0)))].append((cx, cy))
+                el.clear()
+            elif el.tag == "way":
+                tags = {t.attrib["k"]: t.attrib["v"] for t in el.findall("tag")}
+                if tags.get("here:stopping_location", "").strip().lower() == "crosswalk":
+                    nds = [nd.attrib["ref"] for nd in el.findall("nd") if nd.attrib.get("ref") in nodes_ll]
+                    if len(nds) >= 2:
+                        p0 = proj(*nodes_ll[nds[0]])
+                        p1 = proj(*nodes_ll[nds[-1]])
+                        cx, cy = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+                        cw_grid[(int(math.floor(cx / 10.0)), int(math.floor(cy / 10.0)))].append((cx, cy))
+                el.clear()
+
+    def _near_crosswalk(px: float, py: float) -> bool:
+        if not cw_grid:
+            return False
+        gx, gy = int(math.floor(px / 10.0)), int(math.floor(py / 10.0))
+        r2 = config.crosswalk_clearance_m ** 2
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for cx, cy in cw_grid.get((ix, iy), ()):
+                    if (px - cx) ** 2 + (py - cy) ** 2 < r2:
+                        return True
+        return False
+
+    bike_polys = _build_local_bike_stencil_polygons()
+    root = ET.fromstring(xodr_xml)
+    corridor_lanes = 0
+    total_len_m = 0.0
+    stencils_count = 0
+
+    for road in root.findall("road"):
+        rid = int(road.get("id", "0"))
+        if int(road.get("junction", "-1")) != -1:
+            continue
+        length = float(road.get("length", "0.0"))
+        if length < 1.5:
+            continue
+        ls = road.find("./lanes/laneSection[1]")
+        if ls is None:
+            continue
+
+        for lane in ls.findall(".//lane"):
+            if lane.get("type") != "biking":
+                continue
+            lid = int(lane.get("id", "0"))
+            n_steps = max(2, int(math.ceil(length / max(config.sample_step_m, 0.25))))
+            stations: list[tuple[float, float, float, float, float, float]] = []
+            for i in range(n_steps + 1):
+                s = min(float(i) * (length / n_steps), length)
+                s_q = min(max(s, 0.02), max(0.02, length - 0.02))
+                wp = carla_map.get_waypoint_xodr(rid, lid, s_q)
+                if wp is None or wp.lane_width < 0.50:
+                    continue
+                loc = wp.transform.location
+                rad = math.radians(wp.transform.rotation.yaw)
+                rx, ry = -math.sin(rad), math.cos(rad)
+                hw = max(0.20, 0.5 * wp.lane_width - config.edge_inset_m)
+                stations.append((
+                    loc.x - hw * rx, loc.y - hw * ry,
+                    loc.x + hw * rx, loc.y + hw * ry,
+                    loc.z + config.surface_z_offset_m,
+                    s,
+                ))
+
+            if len(stations) < 2:
+                continue
+            corridor_lanes += 1
+            total_len_m += length
+
+            # 1. Simplified shared-vertex tinted surface strip
+            simp = _simplify_ribbon_stations(stations, tol_xy=config.simplify_tol_m)
+            base_idx = len(surf_v)
+            for lx, ly, rx_p, ry_p, z_p, _s in simp:
+                surf_v.append((lx, ly, z_p))
+                surf_v.append((rx_p, ry_p, z_p))
+                surf_n.append((0.0, 0.0, 1.0))
+                surf_n.append((0.0, 0.0, 1.0))
+                surf_uv.append((lx * 0.25, ly * 0.25))
+                surf_uv.append((rx_p * 0.25, ry_p * 0.25))
+            for i in range(len(simp) - 1):
+                i0 = base_idx + 2 * i
+                i1 = base_idx + 2 * i + 1
+                i2 = base_idx + 2 * i + 3
+                i3 = base_idx + 2 * i + 2
+                v0, v1, v2 = surf_v[i0], surf_v[i1], surf_v[i2]
+                fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+                if fz >= 0.0:
+                    surf_t.append((i0, i1, i2))
+                    surf_t.append((i0, i2, i3))
+                else:
+                    surf_t.append((i0, i2, i1))
+                    surf_t.append((i0, i3, i2))
+
+            # 2. Periodic StVO white bicycle stencils along corridor
+            if length < config.min_lane_length_m:
+                continue
+            # Place first stencil ~6m into the segment (or midpoint if short), then every spacing_m
+            if length < 16.0:
+                s_samples = [length * 0.5]
+            else:
+                s_samples = []
+                s_cur = 6.5
+                while s_cur <= length - 5.5:
+                    s_samples.append(s_cur)
+                    s_cur += config.stencil_spacing_m
+
+            for s_st in s_samples:
+                wp = carla_map.get_waypoint_xodr(rid, lid, s_st)
+                if wp is None or wp.is_junction or wp.lane_width < 0.85:
+                    continue
+                loc = wp.transform.location
+                if _near_crosswalk(loc.x, loc.y):
+                    continue
+                rad = math.radians(wp.transform.rotation.yaw)
+                fx, fy = math.cos(rad), math.sin(rad)
+                rx, ry = -math.sin(rad), math.cos(rad)
+                # Fit bicycle stencil cleanly inside lane width (max 68% of lane width)
+                scale = min(1.0, (wp.lane_width * 0.68) / 1.12)
+                z_st = loc.z + config.stencil_z_offset_m
+                for poly in bike_polys:
+                    _append_skyward_poly(
+                        st_v, st_t, st_n, st_uv, poly,
+                        loc.x, loc.y, z_st, fx, fy, rx, ry,
+                        u_scale=scale, v_scale=scale,
+                    )
+                stencils_count += 1
+
+    surface_geom = {"vertices": surf_v, "triangles": surf_t, "normals": surf_n, "uvs": surf_uv}
+    stencils_geom = {"vertices": st_v, "triangles": st_t, "normals": st_n, "uvs": st_uv}
+
+    if output_surface_cmesh_path is not None and write_cmesh_file is not None and surf_v:
+        p = Path(output_surface_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=surf_v, triangles=surf_t, normals=surf_n, uvs=surf_uv)
+
+    if output_stencils_cmesh_path is not None and write_cmesh_file is not None and st_v:
+        p = Path(output_stencils_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=st_v, triangles=st_t, normals=st_n, uvs=st_uv)
+
+    return {
+        "surface": surface_geom,
+        "stencils": stencils_geom,
+        "metrics": {
+            "corridor_lanes": corridor_lanes,
+            "total_length_m": round(total_len_m, 1),
+            "stencils_count": stencils_count,
+            "surface_verts": len(surf_v),
+            "surface_tris": len(surf_t),
+            "stencils_verts": len(st_v),
+            "stencils_tris": len(st_t),
+        },
+    }
+
+
+# =============================================================================
+# 1.5 Dedicated Bus Lanes ("BUS" Pavement Stencils + Breitstrich Separator)
+# =============================================================================
+
+@dataclass
+class BusLaneConfig:
+    enabled: bool = True
+    z_offset_m: float = 0.018
+    stencil_spacing_m: float = 42.0
+    min_lane_length_m: float = 12.0
+    min_lane_width_m: float = 2.2
+    breitstrich_width_m: float = 0.24     # German StVO 25cm wide bus-lane divider line
+    crosswalk_clearance_m: float = 5.5
+    arrow_clearance_m: float = 5.0
+    material_preset: str = "marking_white"
+
+
+def _build_local_bus_text_polygons() -> tuple[list[list[tuple[float, float]]], float]:
+    """
+    Constructs elongated European StVO/RMS-1 "BUS" pavement stencil lettering
+    in local coordinates (u = forward along driving direction, v = driver's RIGHT):
+      - B on the left (v in [-0.88, -0.36])
+      - U in the center (v in [-0.26, +0.26])
+      - S on the right (v in [+0.36, +0.88])
+      - Total height along u: [-1.55, +1.55] (3.1 m perspective-stretched)
+    Returns (polygons, nominal_half_width = 0.88).
+    """
+    polys: list[list[tuple[float, float]]] = []
+
+    def _rect(u0: float, u1: float, v0: float, v1: float) -> None:
+        polys.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+
+    u_bot, u_top = -1.55, 1.55
+    stroke_v = 0.115   # Vertical stroke thickness (lateral)
+    stroke_u = 0.28    # Horizontal stroke thickness (longitudinal, stretched for road perspective)
+
+    # --- Letter 'B' (v in [-0.88, -0.36]) ---
+    bl, br = -0.88, -0.36
+    bm_u = 0.08  # Middle crossbar slightly above center
+    _rect(u_bot, u_top, bl, bl + stroke_v)                     # Left vertical stem
+    _rect(u_top - stroke_u, u_top, bl + stroke_v, br - 0.04)   # Top bar
+    _rect(bm_u - stroke_u * 0.45, bm_u + stroke_u * 0.45, bl + stroke_v, br - 0.04)  # Middle bar
+    _rect(u_bot, u_bot + stroke_u, bl + stroke_v, br - 0.04)   # Bottom bar
+    _rect(bm_u + stroke_u * 0.35, u_top - stroke_u * 0.35, br - stroke_v, br)        # Upper right bowl
+    _rect(u_bot + stroke_u * 0.35, bm_u - stroke_u * 0.35, br - stroke_v, br)        # Lower right bowl
+
+    # --- Letter 'U' (v in [-0.26, +0.26]) ---
+    ul, ur = -0.26, 0.26
+    _rect(u_bot + stroke_u, u_top, ul, ul + stroke_v)          # Left stem
+    _rect(u_bot + stroke_u, u_top, ur - stroke_v, ur)          # Right stem
+    _rect(u_bot, u_bot + stroke_u, ul + 0.03, ur - 0.03)       # Bottom bar
+
+    # --- Letter 'S' (v in [+0.36, +0.88]) ---
+    sl, sr = 0.36, 0.88
+    sm_u = 0.0
+    _rect(u_top - stroke_u, u_top, sl + 0.03, sr)              # Top bar
+    _rect(sm_u - stroke_u * 0.45, u_top - stroke_u, sl, sl + stroke_v)   # Upper-left vertical
+    _rect(sm_u - stroke_u * 0.45, sm_u + stroke_u * 0.45, sl + stroke_v, sr - stroke_v)  # Center bar
+    _rect(u_bot + stroke_u, sm_u + stroke_u * 0.45, sr - stroke_v, sr)   # Lower-right vertical
+    _rect(u_bot, u_bot + stroke_u, sl, sr - 0.03)              # Bottom bar
+
+    return polys, 0.88
+
+
+def generate_bus_lanes_mesh(
+    osm_path: str | Path,
+    carla_map: Any,
+    xodr_xml: str,
+    output_cmesh_path: Path | str | None = None,
+    avoid_coords: Sequence[tuple[float, float]] | None = None,
+    config: BusLaneConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Generates painted "BUS" pavement stencils and thickened StVO Breitstrich
+    inner boundary lines for all dedicated bus lanes (`lane:type=bus` in HERE
+    HDLM or `bus:lanes*` in standard OSM).
+    """
+    if config is None:
+        config = BusLaneConfig()
+
+    all_v: list[tuple[float, float, float]] = []
+    all_t: list[tuple[int, int, int]] = []
+    all_n: list[tuple[float, float, float]] = []
+    all_uv: list[tuple[float, float]] = []
+
+    osm_file = Path(osm_path)
+    if carla_map is None or not xodr_xml or not osm_file.is_file() or make_lat_lon_projector is None:
+        return {"vertices": [], "triangles": [], "normals": [], "uvs": [],
+                "bus_lanes_metadata": [], "metrics": {"bus_lanes": 0, "stencils_count": 0}}
+
+    proj = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
+
+    # Parse OSM nodes, bus lane ways, and crosswalk/stop-line locations
+    nodes_ll: dict[str, tuple[float, float]] = {}
+    bus_ways: list[tuple[str, list[tuple[float, float]]]] = []
+    cw_pts: list[tuple[float, float]] = []
+
+    for _ev, el in ET.iterparse(str(osm_file), events=("end",)):
+        if el.tag == "node":
+            nid = el.attrib.get("id", "")
+            if nid and "lat" in el.attrib and "lon" in el.attrib:
+                lat_f, lon_f = float(el.attrib["lat"]), float(el.attrib["lon"])
+                nodes_ll[nid] = (lat_f, lon_f)
+                if any(t.attrib.get("k") == "highway" and t.attrib.get("v") == "crossing" for t in el.findall("tag")):
+                    cx, cy, _ = proj(lat_f, lon_f)
+                    cw_pts.append((cx, cy))
+            el.clear()
+        elif el.tag == "way":
+            tags = {t.attrib["k"]: t.attrib["v"] for t in el.findall("tag")}
+            nds = [nd.attrib["ref"] for nd in el.findall("nd") if nd.attrib.get("ref") in nodes_ll]
+            sl_kind = tags.get("here:stopping_location", "").strip().lower()
+            if sl_kind in ("crosswalk", "stop_line") and len(nds) >= 2:
+                p0 = proj(*nodes_ll[nds[0]])
+                p1 = proj(*nodes_ll[nds[-1]])
+                cw_pts.append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])))
+            if tags.get("lane:type") == "bus" and len(nds) >= 2:
+                pts = [proj(*nodes_ll[r])[:2] for r in nds]
+                bus_ways.append((el.attrib.get("id", ""), pts))
+            el.clear()
+
+    # Build fast spatial grids for crosswalks + turn arrows (so "BUS" never overlaps arrows/crosswalks!)
+    avoid_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    for cx, cy in cw_pts:
+        avoid_grid[(int(math.floor(cx / 10.0)), int(math.floor(cy / 10.0)))].append((cx, cy, config.crosswalk_clearance_m ** 2))
+    if avoid_coords:
+        r2_a = config.arrow_clearance_m ** 2
+        for ax, ay in avoid_coords:
+            avoid_grid[(int(math.floor(ax / 10.0)), int(math.floor(ay / 10.0)))].append((ax, ay, r2_a))
+
+    def _is_clear(px: float, py: float) -> bool:
+        gx, gy = int(math.floor(px / 10.0)), int(math.floor(py / 10.0))
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for ox, oy, r2 in avoid_grid.get((ix, iy), ()):
+                    if (px - ox) ** 2 + (py - oy) ** 2 < r2:
+                        return False
+        return True
+
+    # Map OSM bus lanes to unique OpenDRIVE (road_id, lane_id) corridor sections
+    root_x = ET.fromstring(xodr_xml)
+    road_lengths: dict[int, float] = {
+        int(r.get("id", "0")): float(r.get("length", "0.0"))
+        for r in root_x.findall("road")
+        if int(r.get("junction", "-1")) == -1
+    }
+
+    bus_road_lanes: set[tuple[int, int]] = set()
+    for _wid, pts in bus_ways:
+        # Sample midpoint and quartiles to catch any multi-road bus corridor cleanly
+        for frac in (0.25, 0.50, 0.75):
+            idx = min(len(pts) - 1, max(0, int(round(frac * (len(pts) - 1)))))
+            px, py = pts[idx]
+            wp = carla_map.get_waypoint(
+                carla.Location(x=px, y=py, z=0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if wp is None or wp.is_junction:
+                continue
+            if math.hypot(wp.transform.location.x - px, wp.transform.location.y - py) > 1.8:
+                continue
+            if wp.lane_width < config.min_lane_width_m:
+                continue
+            if int(wp.road_id) in road_lengths:
+                bus_road_lanes.add((int(wp.road_id), int(wp.lane_id)))
+
+    bus_polys, nom_hw = _build_local_bus_text_polygons()
+    bus_meta: list[dict[str, Any]] = []
+    stencils_count = 0
+    total_len_m = 0.0
+    placed_stencils: list[tuple[float, float]] = []
+
+    for rid, lid in sorted(bus_road_lanes):
+        length = road_lengths.get(rid, 0.0)
+        if length < 3.0:
+            continue
+        total_len_m += length
+        bus_meta.append({"road_id": rid, "lane_id": lid, "length_m": round(length, 1)})
+
+        # 1. Thickened Breitstrich (24cm) white separator along inner (left) edge of bus lane
+        #    when an adjacent same-direction driving lane sits to its left.
+        wp_mid = carla_map.get_waypoint_xodr(rid, lid, length * 0.5)
+        if wp_mid is not None:
+            left_adj = wp_mid.get_left_lane()
+            has_left_driving = (
+                left_adj is not None
+                and left_adj.lane_type == carla.LaneType.Driving
+                and left_adj.lane_id * lid > 0
+            )
+            if has_left_driving:
+                n_st = max(2, int(math.ceil(length / 1.0)))
+                stations: list[tuple[float, float, float, float, float, float]] = []
+                half_bw = 0.5 * config.breitstrich_width_m
+                for i in range(n_st + 1):
+                    s = min(float(i) * (length / n_st), length)
+                    s_q = min(max(s, 0.05), max(0.05, length - 0.05))
+                    wp = carla_map.get_waypoint_xodr(rid, lid, s_q)
+                    if wp is None or wp.lane_width < config.min_lane_width_m:
+                        continue
+                    loc = wp.transform.location
+                    rad = math.radians(wp.transform.rotation.yaw)
+                    # Driver's LEFT = (sin(yaw), -cos(yaw))
+                    lx_dir, ly_dir = math.sin(rad), -math.cos(rad)
+                    ex = loc.x + 0.5 * wp.lane_width * lx_dir
+                    ey = loc.y + 0.5 * wp.lane_width * ly_dir
+                    stations.append((
+                        ex - half_bw * lx_dir, ey - half_bw * ly_dir,
+                        ex + half_bw * lx_dir, ey + half_bw * ly_dir,
+                        loc.z + config.z_offset_m - 0.001,
+                        s,
+                    ))
+                if len(stations) >= 2:
+                    simp = _simplify_ribbon_stations(stations, tol_xy=0.025)
+                    base_idx = len(all_v)
+                    for p0x, p0y, p1x, p1y, pz, _s in simp:
+                        all_v.append((p0x, p0y, pz))
+                        all_v.append((p1x, p1y, pz))
+                        all_n.append((0.0, 0.0, 1.0))
+                        all_n.append((0.0, 0.0, 1.0))
+                        all_uv.append((p0x * 0.5, p0y * 0.5))
+                        all_uv.append((p1x * 0.5, p1y * 0.5))
+                    for i in range(len(simp) - 1):
+                        i0 = base_idx + 2 * i
+                        i1 = base_idx + 2 * i + 1
+                        i2 = base_idx + 2 * i + 3
+                        i3 = base_idx + 2 * i + 2
+                        v0, v1, v2 = all_v[i0], all_v[i1], all_v[i2]
+                        fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+                        if fz >= 0.0:
+                            all_t.append((i0, i1, i2))
+                            all_t.append((i0, i2, i3))
+                        else:
+                            all_t.append((i0, i2, i1))
+                            all_t.append((i0, i3, i2))
+
+        # 2. Elongated white "BUS" stencils spaced along the bus lane corridor
+        if length < config.min_lane_length_m:
+            continue
+        if length < 26.0:
+            s_cands = [length * 0.5]
+        else:
+            s_cands = []
+            s_cur = 11.0
+            while s_cur <= length - 10.0:
+                s_cands.append(s_cur)
+                s_cur += config.stencil_spacing_m
+
+        for s_base in s_cands:
+            for nudge in (0.0, 4.5, -4.5, 9.0, -9.0):
+                s_try = s_base + nudge
+                if s_try < 4.5 or s_try > length - 4.5:
+                    continue
+                wp = carla_map.get_waypoint_xodr(rid, lid, s_try)
+                if wp is None or wp.is_junction or wp.lane_width < config.min_lane_width_m:
+                    continue
+                loc = wp.transform.location
+                if not _is_clear(loc.x, loc.y):
+                    continue
+                if any(math.hypot(loc.x - px, loc.y - py) < 12.0 for px, py in placed_stencils):
+                    continue
+                rad = math.radians(wp.transform.rotation.yaw)
+                fx, fy = math.cos(rad), math.sin(rad)
+                rx, ry = -math.sin(rad), math.cos(rad)
+                v_scale = min(1.0, (wp.lane_width * 0.62) / (2.0 * nom_hw))
+                u_scale = min(1.0, max(0.82, v_scale))
+                z_st = loc.z + config.z_offset_m
+                for poly in bus_polys:
+                    _append_skyward_poly(
+                        all_v, all_t, all_n, all_uv, poly,
+                        loc.x, loc.y, z_st, fx, fy, rx, ry,
+                        u_scale=u_scale, v_scale=v_scale,
+                    )
+                placed_stencils.append((loc.x, loc.y))
+                stencils_count += 1
+                break
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and all_v:
+        p = Path(output_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=all_v, triangles=all_t, normals=all_n, uvs=all_uv)
+
+    return {
+        "vertices": all_v,
+        "triangles": all_t,
+        "normals": all_n,
+        "uvs": all_uv,
+        "bus_lanes_metadata": bus_meta,
+        "metrics": {
+            "bus_lanes": len(bus_meta),
+            "total_length_m": round(total_len_m, 1),
+            "stencils_count": stencils_count,
+            "vertices": len(all_v),
+            "triangles": len(all_t),
+        },
+    }
+
+
+# =============================================================================
+# 1.6 Non-Driving Gore & Hatched Island Markings (StVO Zeichen 298 Sperrfläche)
+# =============================================================================
+
+@dataclass
+class GoreMarkingConfig:
+    enabled: bool = True
+    z_offset_m: float = 0.017
+    border_width_m: float = 0.14        # Crisp white Sperrfläche perimeter frame
+    hatch_bar_width_m: float = 0.30     # 30cm diagonal white hatch stripe
+    hatch_spacing_m: float = 1.65       # Center-to-center diagonal stripe pitch
+    min_width_m: float = 0.65
+    max_width_m: float = 6.50
+    min_length_m: float = 3.0
+    crosswalk_clearance_m: float = 3.5
+    material_preset: str = "marking_white"
+
+
+def _sample_polyline_at_s(
+    pts: Sequence[tuple[float, float]],
+    cum_s: Sequence[float],
+    target_s: float,
+) -> tuple[float, float]:
+    """Linearly interpolates (x, y) at arc-length `target_s` along a polyline."""
+    if target_s <= 0.0:
+        return pts[0]
+    if target_s >= cum_s[-1]:
+        return pts[-1]
+    lo, hi = 0, len(cum_s) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if cum_s[mid] <= target_s:
+            lo = mid
+        else:
+            hi = mid
+    seg = max(cum_s[hi] - cum_s[lo], 1e-8)
+    t = max(0.0, min(1.0, (target_s - cum_s[lo]) / seg))
+    return (
+        pts[lo][0] + t * (pts[hi][0] - pts[lo][0]),
+        pts[lo][1] + t * (pts[hi][1] - pts[lo][1]),
+    )
+
+
+def _cum_arc_lengths(pts: Sequence[tuple[float, float]]) -> list[float]:
+    cum = [0.0]
+    for i in range(len(pts) - 1):
+        cum.append(cum[-1] + math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]))
+    return cum
+
+
+def _append_world_quad_skyward(
+    all_v: list[tuple[float, float, float]],
+    all_t: list[tuple[int, int, int]],
+    all_n: list[tuple[float, float, float]],
+    all_uv: list[tuple[float, float]],
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    z: float,
+) -> None:
+    """Appends a world-space 2D quad at height `z` with UE CW skyward (+Z) winding."""
+    base = len(all_v)
+    for x, y in (p0, p1, p2, p3):
+        all_v.append((x, y, z))
+        all_n.append((0.0, 0.0, 1.0))
+        all_uv.append((x * 0.5, y * 0.5))
+    for ia, ib, ic in ((base, base + 1, base + 2), (base, base + 2, base + 3)):
+        va, vb, vc = all_v[ia], all_v[ib], all_v[ic]
+        fz = (vc[0] - va[0]) * (vb[1] - va[1]) - (vc[1] - va[1]) * (vb[0] - va[0])
+        if abs(fz) < 1e-10:
+            continue
+        if fz >= 0.0:
+            all_t.append((ia, ib, ic))
+        else:
+            all_t.append((ia, ic, ib))
+
+
+def generate_gore_markings_mesh(
+    osm_path: str | Path,
+    carla_map: Any,
+    xodr_xml: str,
+    output_cmesh_path: Path | str | None = None,
+    config: GoreMarkingConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Generates StVO Zeichen 298 (Sperrfläche) white perimeter frames and 45-deg
+    diagonal hatched markings on painted non-driving gore wedges and interior
+    median islands (`lane:type=non_driving`).
+
+    Excludes uniform outer curb/parking shoulders and junction interiors so
+    only genuine painted medians and split/merge gore zones are hatched.
+    """
+    if config is None:
+        config = GoreMarkingConfig()
+
+    all_v: list[tuple[float, float, float]] = []
+    all_t: list[tuple[int, int, int]] = []
+    all_n: list[tuple[float, float, float]] = []
+    all_uv: list[tuple[float, float]] = []
+
+    osm_file = Path(osm_path)
+    if carla_map is None or not xodr_xml or not osm_file.is_file() or make_lat_lon_projector is None:
+        return {"vertices": [], "triangles": [], "normals": [], "uvs": [],
+                "gore_spots": [], "metrics": {"gore_zones": 0, "hatch_bars": 0}}
+
+    proj = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
+
+    nodes_ll: dict[str, tuple[float, float]] = {}
+    bnds_by_lg: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(dict)
+    lg_lanes: dict[str, list[tuple[int, str, str, list[tuple[float, float]], dict[str, str]]]] = defaultdict(list)
+    cw_pts: list[tuple[float, float]] = []
+
+    for _ev, el in ET.iterparse(str(osm_file), events=("end",)):
+        if el.tag == "node":
+            nid = el.attrib.get("id", "")
+            if nid and "lat" in el.attrib and "lon" in el.attrib:
+                lat_f, lon_f = float(el.attrib["lat"]), float(el.attrib["lon"])
+                nodes_ll[nid] = (lat_f, lon_f)
+                if any(t.attrib.get("k") == "highway" and t.attrib.get("v") == "crossing" for t in el.findall("tag")):
+                    cx, cy, _ = proj(lat_f, lon_f)
+                    cw_pts.append((cx, cy))
+            el.clear()
+        elif el.tag == "way":
+            tags = {t.attrib["k"]: t.attrib["v"] for t in el.findall("tag")}
+            nds = [nd.attrib["ref"] for nd in el.findall("nd") if nd.attrib.get("ref") in nodes_ll]
+            lg = tags.get("lane_group_id", "")
+            if tags.get("here:stopping_location", "").strip().lower() == "crosswalk" and len(nds) >= 2:
+                p0 = proj(*nodes_ll[nds[0]])
+                p1 = proj(*nodes_ll[nds[-1]])
+                cw_pts.append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])))
+            if tags.get("barrier") == "lane_divider" and lg and len(nds) >= 2:
+                bnds_by_lg[lg][tags.get("boundary:index", "")] = [proj(*nodes_ll[r])[:2] for r in nds]
+            elif tags.get("highway") == "lane" and lg and len(nds) >= 2:
+                lg_lanes[lg].append((
+                    int(tags.get("lane:index", "0")),
+                    tags.get("lane:type", ""),
+                    el.attrib.get("id", ""),
+                    [proj(*nodes_ll[r])[:2] for r in nds],
+                    tags,
+                ))
+            el.clear()
+
+    cw_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for cx, cy in cw_pts:
+        cw_grid[(int(math.floor(cx / 10.0)), int(math.floor(cy / 10.0)))].append((cx, cy))
+
+    def _near_crosswalk(px: float, py: float) -> bool:
+        gx, gy = int(math.floor(px / 10.0)), int(math.floor(py / 10.0))
+        r2 = config.crosswalk_clearance_m ** 2
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for cx, cy in cw_grid.get((ix, iy), ()):
+                    if (px - cx) ** 2 + (py - cy) ** 2 < r2:
+                        return True
+        return False
+
+    gore_zones = 0
+    hatch_bars = 0
+    gore_spots: list[tuple[float, float, float, str]] = []
+
+    for lg, items in lg_lanes.items():
+        items.sort(key=lambda x: x[0])
+        for pos, (_idx, ltype, wid, pts, tags) in enumerate(items):
+            if ltype != "non_driving":
+                continue
+            bl = bnds_by_lg[lg].get(tags.get("boundary:left", ""))
+            br = bnds_by_lg[lg].get(tags.get("boundary:right", ""))
+            if not bl or not br or len(bl) < 2 or len(br) < 2:
+                continue
+
+            # Orient br consistently with bl
+            if math.hypot(bl[0][0] - br[0][0], bl[0][1] - br[0][1]) > math.hypot(bl[0][0] - br[-1][0], bl[0][1] - br[-1][1]):
+                br = list(reversed(br))
+
+            cum_l = _cum_arc_lengths(bl)
+            cum_r = _cum_arc_lengths(br)
+            len_l, len_r = cum_l[-1], cum_r[-1]
+            span = 0.5 * (len_l + len_r)
+            if span < config.min_length_m:
+                continue
+
+            w0 = math.hypot(bl[0][0] - br[0][0], bl[0][1] - br[0][1])
+            w1 = math.hypot(bl[-1][0] - br[-1][0], bl[-1][1] - br[-1][1])
+            mid_l = _sample_polyline_at_s(bl, cum_l, len_l * 0.5)
+            mid_r = _sample_polyline_at_s(br, cum_r, len_r * 0.5)
+            wm = math.hypot(mid_l[0] - mid_r[0], mid_l[1] - mid_r[1])
+            if wm < config.min_width_m or wm > config.max_width_m:
+                continue
+
+            # Qualify as painted gore/island:
+            #   (A) interior non_driving between two active lanes, OR
+            #   (B) tapering split/merge gore wedge (|w1 - w0| > 0.65m and narrow tip < 1.2m)
+            has_left = any(x[1] in ("driving", "bus", "cycling") for x in items[:pos])
+            has_right = any(x[1] in ("driving", "bus", "cycling") for x in items[pos + 1:])
+            is_interior = has_left and has_right
+            is_taper = (abs(w1 - w0) > 0.65) and (min(w0, w1) < 1.2)
+            if not (is_interior or is_taper):
+                continue
+
+            # Reject if sitting inside an intersection or on a driving lane / raised sidewalk
+            mx, my = 0.5 * (mid_l[0] + mid_r[0]), 0.5 * (mid_l[1] + mid_r[1])
+            wp_chk = carla_map.get_waypoint(
+                carla.Location(x=mx, y=my, z=0.0),
+                project_to_road=False,
+                lane_type=carla.LaneType.Any,
+            )
+            if wp_chk is None or wp_chk.is_junction:
+                continue
+            if wp_chk.lane_type not in (carla.LaneType.Shoulder, carla.LaneType.Median, carla.LaneType.Border):
+                continue
+
+            z = wp_chk.transform.location.z + config.z_offset_m
+            kind_label = "interior_island" if is_interior else "taper_gore"
+            gore_zones += 1
+            gore_spots.append((mx, my, wp_chk.transform.rotation.yaw, kind_label))
+
+            # Helper to get left & right boundary points at normalized fraction f in [0, 1]
+            def _lr_at(frac: float) -> tuple[tuple[float, float], tuple[float, float]]:
+                f = max(0.0, min(1.0, frac))
+                return (
+                    _sample_polyline_at_s(bl, cum_l, f * len_l),
+                    _sample_polyline_at_s(br, cum_r, f * len_r),
+                )
+
+            def _inset_pair(
+                pl: tuple[float, float],
+                pr: tuple[float, float],
+                inset_m: float,
+            ) -> tuple[tuple[float, float], tuple[float, float], float]:
+                dx, dy = pr[0] - pl[0], pr[1] - pl[1]
+                w = math.hypot(dx, dy)
+                if w <= 2.0 * inset_m + 0.05:
+                    m = (0.5 * (pl[0] + pr[0]), 0.5 * (pl[1] + pr[1]))
+                    return m, m, 0.0
+                ux, uy = dx / w, dy / w
+                return (
+                    (pl[0] + inset_m * ux, pl[1] + inset_m * uy),
+                    (pr[0] - inset_m * ux, pr[1] - inset_m * uy),
+                    w - 2.0 * inset_m,
+                )
+
+            # 1. Perimeter white frame along left edge, right edge, and end caps
+            n_seg = max(2, int(math.ceil(span / 1.5)))
+            bw = config.border_width_m
+            prev_l_out = prev_l_in = prev_r_out = prev_r_in = None
+            for k in range(n_seg + 1):
+                f = k / n_seg
+                pl, pr = _lr_at(f)
+                dx, dy = pr[0] - pl[0], pr[1] - pl[1]
+                w = math.hypot(dx, dy)
+                if w < 0.15:
+                    prev_l_out = prev_l_in = prev_r_out = prev_r_in = None
+                    continue
+                ux, uy = dx / w, dy / w
+                edge_pad = 0.04
+                eff_bw = min(bw, w * 0.35)
+                l_out = (pl[0] + edge_pad * ux, pl[1] + edge_pad * uy)
+                l_in = (pl[0] + (edge_pad + eff_bw) * ux, pl[1] + (edge_pad + eff_bw) * uy)
+                r_out = (pr[0] - edge_pad * ux, pr[1] - edge_pad * uy)
+                r_in = (pr[0] - (edge_pad + eff_bw) * ux, pr[1] - (edge_pad + eff_bw) * uy)
+
+                if prev_l_out is not None:
+                    mid_px = 0.5 * (l_out[0] + r_out[0])
+                    mid_py = 0.5 * (l_out[1] + r_out[1])
+                    if not _near_crosswalk(mid_px, mid_py):
+                        _append_world_quad_skyward(all_v, all_t, all_n, all_uv, prev_l_out, prev_l_in, l_in, l_out, z)
+                        _append_world_quad_skyward(all_v, all_t, all_n, all_uv, prev_r_in, prev_r_out, r_out, r_in, z)
+                prev_l_out, prev_l_in, prev_r_out, prev_r_in = l_out, l_in, r_out, r_in
+
+            # End-cap bars at start & end (if wide enough)
+            for end_f, step_f in ((0.0, min(0.08, bw / span)), (1.0, -min(0.08, bw / span))):
+                pl0, pr0 = _lr_at(end_f)
+                pl1, pr1 = _lr_at(end_f + step_f)
+                if math.hypot(pr0[0] - pl0[0], pr0[1] - pl0[1]) >= 0.40:
+                    mcx, mcy = 0.5 * (pl0[0] + pr0[0]), 0.5 * (pl0[1] + pr0[1])
+                    if not _near_crosswalk(mcx, mcy):
+                        _append_world_quad_skyward(all_v, all_t, all_n, all_uv, pl0, pr0, pr1, pl1, z)
+
+            # 2. 45-degree diagonal parallel white hatch stripes strictly inside perimeter
+            inset_h = bw + 0.04
+            hb = config.hatch_bar_width_m
+            s_cur = 0.6
+            while s_cur < span - 0.6:
+                f_l0 = s_cur / span
+                pl_c, pr_c = _lr_at(f_l0)
+                w_loc = math.hypot(pr_c[0] - pl_c[0], pr_c[1] - pl_c[1])
+                if w_loc < 0.55:
+                    s_cur += config.hatch_spacing_m
+                    continue
+                # 45-deg diagonal shear along s: right side shifted ahead by ~0.70 * local_width
+                shear = min(0.70 * w_loc, max(0.0, span - s_cur - hb - 0.25))
+                s_r0 = s_cur + shear
+                s_l1 = min(span - 0.15, s_cur + hb)
+                s_r1 = min(span - 0.15, s_r0 + hb)
+                if s_r1 <= s_r0 + 0.05 or s_l1 <= s_cur + 0.05:
+                    s_cur += config.hatch_spacing_m
+                    continue
+
+                al0, ar0 = _lr_at(s_cur / span)
+                al1, ar1 = _lr_at(s_l1 / span)
+                bl0, br0 = _lr_at(s_r0 / span)
+                bl1, br1 = _lr_at(s_r1 / span)
+
+                p_l0, _, wl0 = _inset_pair(al0, ar0, inset_h)
+                p_l1, _, wl1 = _inset_pair(al1, ar1, inset_h)
+                _, p_r0, wr0 = _inset_pair(bl0, br0, inset_h)
+                _, p_r1, wr1 = _inset_pair(bl1, br1, inset_h)
+
+                if wl0 > 0.15 and wl1 > 0.15 and wr0 > 0.15 and wr1 > 0.15:
+                    bx = 0.25 * (p_l0[0] + p_l1[0] + p_r0[0] + p_r1[0])
+                    by = 0.25 * (p_l0[1] + p_l1[1] + p_r0[1] + p_r1[1])
+                    if not _near_crosswalk(bx, by):
+                        _append_world_quad_skyward(all_v, all_t, all_n, all_uv, p_l0, p_r0, p_r1, p_l1, z)
+                        hatch_bars += 1
+
+                s_cur += config.hatch_spacing_m
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and all_v:
+        p = Path(output_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=all_v, triangles=all_t, normals=all_n, uvs=all_uv)
+
+    return {
+        "vertices": all_v,
+        "triangles": all_t,
+        "normals": all_n,
+        "uvs": all_uv,
+        "gore_spots": gore_spots,
+        "metrics": {
+            "gore_zones": gore_zones,
+            "hatch_bars": hatch_bars,
+            "vertices": len(all_v),
+            "triangles": len(all_t),
+        },
+    }
+
+
+# =============================================================================
+# 1.7 Dual-Carriageway Curbed Central Medians (Mittelstreifen)
+# =============================================================================
+
+@dataclass
+class DividedMedianConfig:
+    enabled: bool = True
+    sample_step_m: float = 1.5
+    min_gap_width_m: float = 0.55       # Minimum clear gap between opposing carriageways
+    max_gap_width_m: float = 6.50       # Max gap treated as curbed road median (wider = plaza/promenade)
+    min_segment_length_m: float = 2.5
+    edge_inset_m: float = 0.05          # Keep carriageway boundary lines clean & uncovered
+    deck_elevation_m: float = 0.152     # Matches CARLA's 15.24cm sidewalk curb height
+    flush_elevation_m: float = 0.003    # Flush crossing apron under +0.015m zebra stripes
+    chamfer_size_m: float = 0.03        # 3cm 45-deg curb bevel
+    submerge_depth_m: float = 0.08      # Submerged curb skirt (-8cm)
+    crosswalk_cut_half_m: float = 2.6   # Half-width of barrier-free flush crosswalk cut-through
+    end_setback_m: float = 0.15         # Tight flush end alignment at road endpoints
+    material_preset: str = "sidewalk_tiles"
+
+
+def _leftmost_road_edge(wp_inner: Any, carla_map: Any) -> tuple[float, float, float, float, float, bool]:
+    """
+    Steps from an active lane outward along its LEFT side across any left-adjacent
+    lanes of the same road (shoulder, biking, sidewalk) to find the true left
+    outer boundary point `(ex, ey, ez, lx, ly, has_sidewalk)`.
+    """
+    rad = math.radians(wp_inner.transform.rotation.yaw)
+    lx, ly = math.sin(rad), -math.cos(rad)  # Driver's LEFT in CARLA left-handed Z-up
+    probe = wp_inner
+    has_sw = False
+    visited: set[int] = {int(probe.lane_id)}
+    for _ in range(8):
+        ll = probe.get_left_lane()
+        if ll is None or int(ll.road_id) != int(wp_inner.road_id) or int(ll.lane_id) in visited:
+            break
+        # Stop if we cross into an opposing driving lane on the same road
+        if ll.lane_type == carla.LaneType.Driving and ll.lane_id * wp_inner.lane_id < 0:
+            break
+        if ll.lane_type == carla.LaneType.Sidewalk:
+            has_sw = True
+        visited.add(int(ll.lane_id))
+        probe = ll
+    ploc = probe.transform.location
+    hw = 0.5 * probe.lane_width
+    # Recompute exact left normal from the outermost left lane
+    prad = math.radians(probe.transform.rotation.yaw)
+    # Note: opposite-sign non-driving lanes (e.g. lane +1 shoulder on a lane -1 road) have reversed yaw!
+    if probe.lane_id * wp_inner.lane_id < 0:
+        plx, ply = -math.sin(prad), math.cos(prad)
+    else:
+        plx, ply = math.sin(prad), -math.cos(prad)
+    return (ploc.x + hw * plx, ploc.y + hw * ply, ploc.z, lx, ly, has_sw)
+
+
+def generate_divided_medians_mesh(
+    carla_map: Any,
+    xodr_xml: str,
+    osm_path: str | Path | None = None,
+    output_cmesh_path: Path | str | None = None,
+    config: DividedMedianConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Detects parallel opposing one-way carriageways separated by a 0.55-6.50m
+    median gap and builds watertight, curbed paved stone central medians
+    (`Mittelstreifen`) with barrier-free flush cut-throughs at crosswalks so
+    zebra stripes sit over flush stone instead of bare dirt.
+    """
+    if config is None:
+        config = DividedMedianConfig()
+
+    all_v: list[tuple[float, float, float]] = []
+    all_t: list[tuple[int, int, int]] = []
+    all_n: list[tuple[float, float, float]] = []
+    all_uv: list[tuple[float, float]] = []
+
+    if carla_map is None or not xodr_xml:
+        return {"vertices": [], "triangles": [], "normals": [], "uvs": [],
+                "median_spots": [], "metrics": {"medians": 0, "total_length_m": 0.0}}
+
+    # Collect crosswalk centers for barrier-free flush cut-throughs
+    cw_pts: list[tuple[float, float]] = []
+    if osm_path and Path(osm_path).is_file() and make_lat_lon_projector is not None:
+        proj = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
+        nodes_ll: dict[str, tuple[float, float]] = {}
+        for _ev, el in ET.iterparse(str(osm_path), events=("end",)):
+            if el.tag == "node":
+                nid = el.attrib.get("id", "")
+                if nid and "lat" in el.attrib and "lon" in el.attrib:
+                    lat_f, lon_f = float(el.attrib["lat"]), float(el.attrib["lon"])
+                    nodes_ll[nid] = (lat_f, lon_f)
+                    if any(t.attrib.get("k") == "highway" and t.attrib.get("v") == "crossing" for t in el.findall("tag")):
+                        cx, cy, _ = proj(lat_f, lon_f)
+                        cw_pts.append((cx, cy))
+                el.clear()
+            elif el.tag == "way":
+                tags = {t.attrib["k"]: t.attrib["v"] for t in el.findall("tag")}
+                if tags.get("here:stopping_location", "").strip().lower() == "crosswalk":
+                    nds = [nd.attrib["ref"] for nd in el.findall("nd") if nd.attrib.get("ref") in nodes_ll]
+                    if len(nds) >= 2:
+                        p0 = proj(*nodes_ll[nds[0]])
+                        p1 = proj(*nodes_ll[nds[-1]])
+                        cw_pts.append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])))
+                el.clear()
+
+    cw_grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for cx, cy in cw_pts:
+        cw_grid[(int(math.floor(cx / 10.0)), int(math.floor(cy / 10.0)))].append((cx, cy))
+
+    def _is_in_crosswalk(px: float, py: float, fx: float, fy: float) -> bool:
+        """
+        Checks if a crosswalk spans across this divided carriageway at `(px, py)`
+        using anisotropic road-aligned clearance (within `crosswalk_cut_half_m`
+        longitudinally along `(fx, fy)` and within `14 m` laterally across lanes).
+        """
+        if not cw_grid:
+            return False
+        rx_c, ry_c = -fy, fx
+        gx, gy = int(math.floor(px / 10.0)), int(math.floor(py / 10.0))
+        for ix in (gx - 2, gx - 1, gx, gx + 1, gx + 2):
+            for iy in (gy - 2, gy - 1, gy, gy + 1, gy + 2):
+                for cx, cy in cw_grid.get((ix, iy), ()):
+                    dx, dy = cx - px, cy - py
+                    if abs(dx * fx + dy * fy) <= config.crosswalk_cut_half_m and abs(dx * rx_c + dy * ry_c) <= 14.0:
+                        return True
+        return False
+
+    # Identify all one-way corridor roads (len >= min_segment_length_m)
+    root = ET.fromstring(xodr_xml)
+    one_way_roads: list[tuple[int, float, int]] = []
+    for r in root.findall("road"):
+        if int(r.get("junction", "-1")) != -1:
+            continue
+        rid = int(r.get("id", "0"))
+        L = float(r.get("length", "0.0"))
+        if L < config.min_segment_length_m:
+            continue
+        ls = r.find("./lanes/laneSection[1]")
+        if ls is None:
+            continue
+        drv = [
+            int(l.get("id", "0"))
+            for l in ls.findall(".//lane")
+            if l.get("type") == "driving" and l.get("id", "0").lstrip("-").isdigit()
+        ]
+        if not drv:
+            continue
+        if all(d < 0 for d in drv):
+            one_way_roads.append((rid, L, max(drv)))  # lane -1 is leftmost
+        elif all(d > 0 for d in drv):
+            one_way_roads.append((rid, L, min(drv)))  # lane +1 is leftmost
+
+    roadway_mask = (
+        carla.LaneType.Driving
+        | carla.LaneType.Biking
+        | carla.LaneType.Sidewalk
+    )
+
+    def _append_oriented_quad_3d(
+        q0: tuple[float, float, float],
+        q1: tuple[float, float, float],
+        q2: tuple[float, float, float],
+        q3: tuple[float, float, float],
+        norm: tuple[float, float, float],
+        uvs_q: list[tuple[float, float]],
+    ) -> None:
+        b = len(all_v)
+        all_v.extend([q0, q1, q2, q3])
+        all_n.extend([norm] * 4)
+        all_uv.extend(uvs_q)
+        e1 = (q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2])
+        e2 = (q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2])
+        fx = e1[1] * e2[2] - e1[2] * e2[1]
+        fy = e1[2] * e2[0] - e1[0] * e2[2]
+        fz = e1[0] * e2[1] - e1[1] * e2[0]
+        if (fx * norm[0] + fy * norm[1] + fz * norm[2]) >= 0.0:
+            all_t.append((b, b + 1, b + 2))
+            all_t.append((b, b + 2, b + 3))
+        else:
+            all_t.append((b, b + 2, b + 1))
+            all_t.append((b, b + 3, b + 2))
+
+    def _emit_median_strip(
+        run_pts: list[tuple[float, float, float, float, float, float, bool]],
+    ) -> float:
+        """
+        Emits a watertight curbed stone median strip from a continuous run of
+        `(ax, ay, bx, by, z_ground, s, is_flush)` stations.
+        Raised stations sit at `+deck_elevation_m` with 45-deg beveled curbs + skirts;
+        crosswalk flush stations sit at `+flush_elevation_m` cleanly beneath zebra stripes.
+        """
+        if len(run_pts) < 2:
+            return 0.0
+        span = run_pts[-1][5] - run_pts[0][5]
+        if span < 0.8:
+            return 0.0
+
+        # Split into sub-runs of contiguous raised vs flush (crosswalk) spans
+        # so raised segments get clean beveled curbs & transverse end caps!
+        sub_runs: list[tuple[bool, list[tuple[float, float, float, float, float, float]]]] = []
+        cur_flush = run_pts[0][6]
+        cur_buf: list[tuple[float, float, float, float, float, float]] = [run_pts[0][:6]]
+        for pt in run_pts[1:]:
+            if pt[6] != cur_flush:
+                # Duplicate boundary station into both sub-runs so there's zero seam gap
+                cur_buf.append(pt[:6])
+                sub_runs.append((cur_flush, cur_buf))
+                cur_flush = pt[6]
+                cur_buf = [pt[:6]]
+            else:
+                cur_buf.append(pt[:6])
+        if len(cur_buf) >= 2:
+            sub_runs.append((cur_flush, cur_buf))
+
+        B = config.chamfer_size_m
+        z_bot_off = -config.submerge_depth_m
+
+        for is_flush, raw_sub in sub_runs:
+            if len(raw_sub) < 2:
+                continue
+            sub = _simplify_ribbon_stations(raw_sub, tol_xy=0.03)
+            m = len(sub)
+            if m < 2:
+                continue
+            z_off = config.flush_elevation_m if is_flush else config.deck_elevation_m
+
+            for i in range(m - 1):
+                a0x, a0y, b0x, b0y, z0, s0 = sub[i]
+                a1x, a1y, b1x, b1y, z1, s1 = sub[i + 1]
+
+                # Cross vectors from A -> B
+                ab0x, ab0y = b0x - a0x, b0y - a0y
+                w0 = math.hypot(ab0x, ab0y)
+                ab1x, ab1y = b1x - a1x, b1y - a1y
+                w1 = math.hypot(ab1x, ab1y)
+                if w0 < 0.20 or w1 < 0.20:
+                    continue
+                u0x, u0y = ab0x / w0, ab0y / w0
+                u1x, u1y = ab1x / w1, ab1y / w1
+
+                zt0, zt1 = z0 + z_off, z1 + z_off
+                zb0, zb1 = z0 + z_bot_off, z1 + z_bot_off
+
+                if is_flush:
+                    # Flush stone apron cleanly underneath zebra stripes (zero curb bump)
+                    _append_oriented_quad_3d(
+                        (a0x, a0y, zt0), (b0x, b0y, zt0), (b1x, b1y, zt1), (a1x, a1y, zt1),
+                        (0.0, 0.0, 1.0),
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, w0 * 0.5), (s1 * 0.5, w1 * 0.5), (s1 * 0.5, 0.0)],
+                    )
+                else:
+                    # Raised curbed stone median: top deck + both 45-deg chamfers + vertical curb skirts
+                    b_eff0 = min(B, w0 * 0.2)
+                    b_eff1 = min(B, w1 * 0.2)
+                    at0 = (a0x + b_eff0 * u0x, a0y + b_eff0 * u0y, zt0)
+                    at1 = (a1x + b_eff1 * u1x, a1y + b_eff1 * u1y, zt1)
+                    bt0 = (b0x - b_eff0 * u0x, b0y - b_eff0 * u0y, zt0)
+                    bt1 = (b1x - b_eff1 * u1x, b1y - b_eff1 * u1y, zt1)
+
+                    ac0 = (a0x, a0y, zt0 - b_eff0)
+                    ac1 = (a1x, a1y, zt1 - b_eff1)
+                    bc0 = (b0x, b0y, zt0 - b_eff0)
+                    bc1 = (b1x, b1y, zt1 - b_eff1)
+
+                    ab_bot0 = (a0x, a0y, zb0)
+                    ab_bot1 = (a1x, a1y, zb1)
+                    bb_bot0 = (b0x, b0y, zb0)
+                    bb_bot1 = (b1x, b1y, zb1)
+
+                    # Top paved deck
+                    _append_oriented_quad_3d(
+                        at0, bt0, bt1, at1,
+                        (0.0, 0.0, 1.0),
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, w0 * 0.5), (s1 * 0.5, w1 * 0.5), (s1 * 0.5, 0.0)],
+                    )
+                    # Side A chamfer & vertical curb face (faces -u toward carriageway A)
+                    na = (-0.5 * (u0x + u1x), -0.5 * (u0y + u1y), 0.0)
+                    _append_oriented_quad_3d(
+                        ac0, at0, at1, ac1,
+                        (na[0] * 0.707, na[1] * 0.707, 0.707),
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, 0.06), (s1 * 0.5, 0.06), (s1 * 0.5, 0.0)],
+                    )
+                    _append_oriented_quad_3d(
+                        ab_bot0, ac0, ac1, ab_bot1,
+                        na,
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, 0.25), (s1 * 0.5, 0.25), (s1 * 0.5, 0.0)],
+                    )
+                    # Side B chamfer & vertical curb face (faces +u toward carriageway B)
+                    nb = (0.5 * (u0x + u1x), 0.5 * (u0y + u1y), 0.0)
+                    _append_oriented_quad_3d(
+                        bc0, bt0, bt1, bc1,
+                        (nb[0] * 0.707, nb[1] * 0.707, 0.707),
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, 0.06), (s1 * 0.5, 0.06), (s1 * 0.5, 0.0)],
+                    )
+                    _append_oriented_quad_3d(
+                        bb_bot0, bc0, bc1, bb_bot1,
+                        nb,
+                        [(s0 * 0.5, 0.0), (s0 * 0.5, 0.25), (s1 * 0.5, 0.25), (s1 * 0.5, 0.0)],
+                    )
+
+            # Watertight transverse end caps for raised median segments
+            if not is_flush:
+                for idx_e, idx_n in ((0, 1), (m - 1, m - 2)):
+                    ae_x, ae_y, be_x, be_y, ze, _ = sub[idx_e]
+                    an_x, an_y, bn_x, bn_y, _, _ = sub[idx_n]
+                    tx = 0.5 * (ae_x + be_x) - 0.5 * (an_x + bn_x)
+                    ty = 0.5 * (ae_y + be_y) - 0.5 * (an_y + bn_y)
+                    tl = math.hypot(tx, ty)
+                    ncap = (tx / tl, ty / tl, 0.0) if tl > 1e-6 else (1.0, 0.0, 0.0)
+                    we = math.hypot(be_x - ae_x, be_y - ae_y)
+                    _append_oriented_quad_3d(
+                        (ae_x, ae_y, ze + z_bot_off),
+                        (ae_x, ae_y, ze + z_off),
+                        (be_x, be_y, ze + z_off),
+                        (be_x, be_y, ze + z_bot_off),
+                        ncap,
+                        [(0.0, 0.0), (0.0, 0.25), (we * 0.5, 0.25), (we * 0.5, 0.0)],
+                    )
+        return span
+
+    medians_count = 0
+    total_len_m = 0.0
+    median_spots: list[tuple[float, float, float, float]] = []
+    # Spatial dedup grid so each physical median gap is emitted ONLY once (never twice from both carriageways!)
+    covered_midpoints: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+
+    def _already_covered(mx: float, my: float) -> bool:
+        gx, gy = int(math.floor(mx / 4.0)), int(math.floor(my / 4.0))
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for cx, cy in covered_midpoints.get((ix, iy), ()):
+                    if (mx - cx) ** 2 + (my - cy) ** 2 < 2.25:  # 1.5m radius
+                        return True
+        return False
+
+    for rid, L, inner_drv in one_way_roads:
+        s_start = min(config.end_setback_m, L * 0.15)
+        s_end = max(s_start, L - min(config.end_setback_m, L * 0.15))
+        if s_end - s_start < 1.5:
+            continue
+        n_steps = max(2, int(math.ceil((s_end - s_start) / config.sample_step_m)))
+        # Collect continuous runs of valid median gap stations
+        current_run: list[tuple[float, float, float, float, float, float, bool]] = []
+        last_partner_rid = -1
+
+        def _flush_run() -> None:
+            nonlocal medians_count, total_len_m, current_run
+            if len(current_run) >= 2:
+                span = _emit_median_strip(current_run)
+                if span >= 0.8:
+                    medians_count += 1
+                    total_len_m += span
+                    mid_st = current_run[len(current_run) // 2]
+                    mx_r = 0.5 * (mid_st[0] + mid_st[2])
+                    my_r = 0.5 * (mid_st[1] + mid_st[3])
+                    w_r = math.hypot(mid_st[2] - mid_st[0], mid_st[3] - mid_st[1])
+                    median_spots.append((mx_r, my_r, span, w_r))
+                    for st in current_run:
+                        smx, smy = 0.5 * (st[0] + st[2]), 0.5 * (st[1] + st[3])
+                        covered_midpoints[(int(math.floor(smx / 4.0)), int(math.floor(smy / 4.0)))].append((smx, smy))
+            current_run = []
+
+        for i in range(n_steps + 1):
+            s = s_start + (s_end - s_start) * (i / n_steps)
+            wp_a = carla_map.get_waypoint_xodr(rid, inner_drv, s)
+            if wp_a is None or wp_a.is_junction:
+                _flush_run()
+                continue
+
+            ax, ay, az, lx, ly, _has_sw_a = _leftmost_road_edge(wp_a, carla_map)
+            rad_a = math.radians(wp_a.transform.rotation.yaw)
+            fax, fay = math.cos(rad_a), math.sin(rad_a)
+
+            # Probe outward along left normal lx, ly to find nearest opposing carriageway B
+            wp_b = None
+            for d_probe in (0.7, 1.2, 1.8, 2.5, 3.3, 4.2, 5.2, 6.2, 7.2):
+                px = ax + d_probe * lx
+                py = ay + d_probe * ly
+                cand = carla_map.get_waypoint(
+                    carla.Location(x=px, y=py, z=0.0),
+                    project_to_road=False,
+                    lane_type=carla.LaneType.Driving | carla.LaneType.Biking | carla.LaneType.Sidewalk,
+                )
+                if cand is None:
+                    continue
+                if int(cand.road_id) == rid:
+                    continue
+                if cand.is_junction:
+                    wp_b = None
+                    break
+                # Find opposing driving lane on partner road
+                cand_drv = cand
+                if cand_drv.lane_type != carla.LaneType.Driving:
+                    cand_drv = carla_map.get_waypoint(
+                        carla.Location(x=px + 1.8 * lx, y=py + 1.8 * ly, z=0.0),
+                        project_to_road=True,
+                        lane_type=carla.LaneType.Driving,
+                    )
+                if cand_drv is None or int(cand_drv.road_id) != int(cand.road_id) or cand_drv.is_junction:
+                    break
+                rad_b = math.radians(cand_drv.transform.rotation.yaw)
+                # Must be opposing (antiparallel) carriageway
+                if (fax * math.cos(rad_b) + fay * math.sin(rad_b)) > -0.78:
+                    break
+                wp_b = cand_drv
+                break
+
+            if wp_b is None:
+                _flush_run()
+                continue
+
+            # Walk to B's leftmost edge (which faces A!)
+            bx, by, bz, _lbx, _lby, _has_sw_b = _leftmost_road_edge(wp_b, carla_map)
+            gap_w = (bx - ax) * lx + (by - ay) * ly
+            if gap_w < config.min_gap_width_m or gap_w > config.max_gap_width_m:
+                _flush_run()
+                continue
+
+            # Inset slightly from both carriageway edges so road lines remain visible
+            inset = min(config.edge_inset_m, gap_w * 0.15)
+            p_ax, p_ay = ax + inset * lx, ay + inset * ly
+            p_bx, p_by = ax + (gap_w - inset) * lx, ay + (gap_w - inset) * ly
+            mx, my = 0.5 * (p_ax + p_bx), 0.5 * (p_ay + p_by)
+
+            # Skip if midpoint is already covered by a driving/biking/sidewalk lane or earlier median
+            if _already_covered(mx, my):
+                _flush_run()
+                continue
+            mid_occ = carla_map.get_waypoint(
+                carla.Location(x=mx, y=my, z=0.0),
+                project_to_road=False,
+                lane_type=roadway_mask,
+            )
+            if mid_occ is not None:
+                _flush_run()
+                continue
+
+            if current_run and int(wp_b.road_id) != last_partner_rid:
+                # Allow seamless continuation if gap jumps < 1.5m; break on large discontinuity
+                prev = current_run[-1]
+                if math.hypot(p_ax - prev[0], p_ay - prev[1]) > 3.0:
+                    _flush_run()
+
+            last_partner_rid = int(wp_b.road_id)
+            is_flush = _is_in_crosswalk(mx, my, fax, fay)
+            current_run.append((p_ax, p_ay, p_bx, p_by, 0.5 * (az + bz), s, is_flush))
+
+        _flush_run()
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and all_v:
+        p = Path(output_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=all_v, triangles=all_t, normals=all_n, uvs=all_uv)
+
+    return {
+        "vertices": all_v,
+        "triangles": all_t,
+        "normals": all_n,
+        "uvs": all_uv,
+        "median_spots": median_spots,
+        "metrics": {
+            "medians": medians_count,
+            "total_length_m": round(total_len_m, 1),
+            "vertices": len(all_v),
+            "triangles": len(all_t),
+        },
+    }
+
+
+

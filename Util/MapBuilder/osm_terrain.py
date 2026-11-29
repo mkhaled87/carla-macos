@@ -30,6 +30,11 @@ except ImportError:
     HAS_MATPLOTLIB = False
 
 try:
+    import carla  # type: ignore
+except ImportError:
+    carla = None  # type: ignore
+
+try:
     from Util.MapBuilder.osm_buildings import triangulate_polygon_2d
 except ImportError:
     from osm_buildings import triangulate_polygon_2d
@@ -60,6 +65,20 @@ TERRAIN_CATEGORIES = {
         "default_z_offset": 0.005,
         "skirt_depth": 0.4,
         "uv_scale": 6.0,
+    },
+    "walkways": {
+        "material_preset": "sidewalk_tiles",
+        "semantic_label": "Sidewalks",
+        "default_z_offset": 0.025,
+        "skirt_depth": 0.15,
+        "uv_scale": 2.5,
+    },
+    "unpaved_walkways": {
+        "material_preset": "sidewalk_concrete",
+        "semantic_label": "Sidewalks",
+        "default_z_offset": 0.02,
+        "skirt_depth": 0.15,
+        "uv_scale": 3.0,
     },
     "subbase": {
         "material_preset": "dirt",
@@ -258,6 +277,379 @@ def extract_osm_terrain_polygons(osm_xml_or_path: str | Path) -> list[TerrainPol
 
 
 # =============================================================================
+# Pedestrian Walkway Ribbon Extraction & Extrusion (footway / pedestrian / path)
+# =============================================================================
+
+_UNPAVED_SURFACES = frozenset({
+    "unpaved",
+    "gravel",
+    "fine_gravel",
+    "compacted",
+    "pebblestone",
+    "dirt",
+    "ground",
+    "earth",
+    "sand",
+    "woodchips",
+    "grass",
+})
+
+
+class PedestrianWalkway:
+    """Represents a linear OSM pedestrian walkway (footway, pedestrian street, or park path)."""
+
+    def __init__(
+        self,
+        osm_id: str,
+        category: str,
+        width_m: float,
+        tags: dict[str, str],
+        nodes: list[tuple[float, float]],
+        is_closed: bool = False,
+    ):
+        self.osm_id = osm_id
+        self.category = category  # "walkways" or "unpaved_walkways"
+        self.width_m = width_m
+        self.tags = tags
+        self.nodes = nodes  # list of (lat, lon)
+        self.is_closed = is_closed
+
+
+def _parse_walkway_width(tags: dict[str, str], highway: str) -> float:
+    raw = tags.get("width", "").strip().lower()
+    if raw:
+        m = re.match(r"^([\d.]+)\s*(cm|m)?$", raw)
+        if m:
+            try:
+                val = float(m.group(1))
+                if m.group(2) == "cm":
+                    val /= 100.0
+                if val > 0.2:
+                    return max(1.2, min(12.0, val))
+            except ValueError:
+                pass
+    if highway == "pedestrian":
+        return 4.5
+    if highway in ("footway", "steps"):
+        return 2.6
+    return 2.0
+
+
+def extract_osm_pedestrian_walkways(osm_xml_or_path: str | Path) -> list[PedestrianWalkway]:
+    """
+    Extracts standalone linear pedestrian walkways (highway=footway/pedestrian/path/steps)
+    from OSM XML. Excludes road-attached sidewalks (footway=sidewalk), crosswalks
+    (footway=crossing), and closed area=yes plazas (handled by extract_osm_terrain_polygons).
+    """
+    if isinstance(osm_xml_or_path, Path) or (
+        isinstance(osm_xml_or_path, str) and not osm_xml_or_path.strip().startswith("<")
+    ):
+        root = ET.parse(str(osm_xml_or_path)).getroot()
+    else:
+        root = ET.fromstring(osm_xml_or_path)
+
+    nodes: dict[str, tuple[float, float]] = {}
+    for node in root.findall("node"):
+        nid = node.get("id")
+        lat = node.get("lat")
+        lon = node.get("lon")
+        if nid and lat and lon:
+            nodes[nid] = (float(lat), float(lon))
+
+    walkways: list[PedestrianWalkway] = []
+    for way in root.findall("way"):
+        wid = way.get("id", "")
+        tags = {t.get("k", ""): t.get("v", "") for t in way.findall("tag")}
+        hw = tags.get("highway", "").strip().lower()
+        if hw not in ("footway", "pedestrian", "path", "steps"):
+            continue
+        if "building" in tags or "building:part" in tags:
+            continue
+        # Skip synthesized road sidewalks and crossings (handled separately)
+        fw_sub = tags.get("footway", "").strip().lower()
+        if fw_sub in ("sidewalk", "crossing"):
+            continue
+        # Skip area=yes plazas (handled as polygons)
+        if tags.get("area", "").strip().lower() == "yes":
+            continue
+
+        nd_refs = [nd.get("ref", "") for nd in way.findall("nd") if nd.get("ref", "") in nodes]
+        if len(nd_refs) < 2:
+            continue
+
+        is_closed = len(nd_refs) >= 4 and nd_refs[0] == nd_refs[-1]
+        coords = [nodes[ref] for ref in (nd_refs[:-1] if is_closed else nd_refs)]
+        if len(coords) < 2:
+            continue
+
+        surface = tags.get("surface", "").strip().lower()
+        cat = "unpaved_walkways" if surface in _UNPAVED_SURFACES else "walkways"
+        width_m = _parse_walkway_width(tags, hw)
+        walkways.append(PedestrianWalkway(wid, cat, width_m, tags, coords, is_closed=is_closed))
+
+    return walkways
+
+
+def extrude_walkway_ribbon(
+    pts_2d: Sequence[tuple[float, float]],
+    width_m: float = 2.6,
+    base_z: float = 0.025,
+    skirt_depth: float = 0.15,
+    uv_scale: float = 2.5,
+    is_closed: bool = False,
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int]],
+    list[tuple[float, float, float]],
+    list[tuple[float, float]],
+]:
+    """
+    Extrudes a 2D polyline (open or closed loop) into a flat 3D pedestrian walkway ribbon
+    with mitered corners (clamped against spikes), skyward UE CW top faces, and downward
+    perimeter skirts.
+    """
+    # Deduplicate consecutive near-identical points
+    clean: list[tuple[float, float]] = []
+    for p in pts_2d:
+        if not clean or math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-3:
+            clean.append(p)
+    if is_closed and len(clean) >= 3 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-3:
+        clean.pop()
+
+    n = len(clean)
+    if n < 2 or (is_closed and n < 3):
+        return [], [], [], []
+
+    half_w = max(0.4, float(width_m) * 0.5)
+    miter_limit = half_w * 2.0
+
+    # Compute left/right offset points for each centerline vertex
+    left_pts: list[tuple[float, float]] = []
+    right_pts: list[tuple[float, float]] = []
+
+    def _seg_left_normal(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        L = math.hypot(dx, dy)
+        if L < 1e-6:
+            return (0.0, 1.0)
+        return (-dy / L, dx / L)
+
+    for i in range(n):
+        if is_closed:
+            p_prev = clean[(i - 1) % n]
+            p_curr = clean[i]
+            p_next = clean[(i + 1) % n]
+            n0 = _seg_left_normal(p_prev, p_curr)
+            n1 = _seg_left_normal(p_curr, p_next)
+            mx = n0[0] + n1[0]
+            my = n0[1] + n1[1]
+            mlen = math.hypot(mx, my)
+            if mlen < 1e-4:
+                nx, ny, offset = n0[0], n0[1], half_w
+            else:
+                nx, ny = mx / mlen, my / mlen
+                cos_half = max(0.35, nx * n0[0] + ny * n0[1])
+                offset = min(miter_limit, half_w / cos_half)
+        elif i == 0:
+            nx, ny = _seg_left_normal(clean[0], clean[1])
+            offset = half_w
+        elif i == n - 1:
+            nx, ny = _seg_left_normal(clean[-2], clean[-1])
+            offset = half_w
+        else:
+            n0 = _seg_left_normal(clean[i - 1], clean[i])
+            n1 = _seg_left_normal(clean[i], clean[i + 1])
+            mx = n0[0] + n1[0]
+            my = n0[1] + n1[1]
+            mlen = math.hypot(mx, my)
+            if mlen < 1e-4:
+                nx, ny, offset = n0[0], n0[1], half_w
+            else:
+                nx, ny = mx / mlen, my / mlen
+                cos_half = max(0.35, nx * n0[0] + ny * n0[1])
+                offset = min(miter_limit, half_w / cos_half)
+
+        cx, cy = clean[i]
+        left_pts.append((cx + nx * offset, cy + ny * offset))
+        right_pts.append((cx - nx * offset, cy - ny * offset))
+
+    vertices: list[tuple[float, float, float]] = []
+    triangles: list[tuple[int, int, int]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+
+    def _emit_skyward_tri(i0: int, i1: int, i2: int) -> None:
+        v0, v1, v2 = vertices[i0], vertices[i1], vertices[i2]
+        cross = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0])
+        if cross > 0:
+            triangles.append((i0, i2, i1))
+        else:
+            triangles.append((i0, i1, i2))
+
+    # 1. Top walkway surface quads
+    seg_count = n if is_closed else n - 1
+    u_cum = 0.0
+    v_width = (2.0 * half_w) / uv_scale
+
+    for s in range(seg_count):
+        i0 = s
+        i1 = (s + 1) % n
+        seg_len = math.hypot(clean[i1][0] - clean[i0][0], clean[i1][1] - clean[i0][1])
+        if seg_len < 1e-4:
+            continue
+
+        u0 = u_cum / uv_scale
+        u1 = (u_cum + seg_len) / uv_scale
+        u_cum += seg_len
+
+        l0, r0 = left_pts[i0], right_pts[i0]
+        l1, r1 = left_pts[i1], right_pts[i1]
+
+        vb = len(vertices)
+        vertices.extend([
+            (l0[0], l0[1], base_z),
+            (r0[0], r0[1], base_z),
+            (r1[0], r1[1], base_z),
+            (l1[0], l1[1], base_z),
+        ])
+        normals.extend([(0.0, 0.0, 1.0)] * 4)
+        uvs.extend([(u0, 0.0), (u0, v_width), (u1, v_width), (u1, 0.0)])
+
+        _emit_skyward_tri(vb, vb + 1, vb + 2)
+        _emit_skyward_tri(vb, vb + 2, vb + 3)
+
+        # 2. Left & right downward edge skirts
+        if skirt_depth > 0.01:
+            # Left edge skirt: l1 -> l0 so outward normal points left
+            for p_a, p_b in ((l1, l0), (r0, r1)):
+                edx = p_b[0] - p_a[0]
+                edy = p_b[1] - p_a[1]
+                elen = math.hypot(edx, edy)
+                if elen < 1e-4:
+                    continue
+                enx = edy / elen
+                eny = -edx / elen
+                vs = len(vertices)
+                vertices.extend([
+                    (p_a[0], p_a[1], base_z),
+                    (p_b[0], p_b[1], base_z),
+                    (p_b[0], p_b[1], base_z - skirt_depth),
+                    (p_a[0], p_a[1], base_z - skirt_depth),
+                ])
+                normals.extend([(enx, eny, 0.0)] * 4)
+                uvs.extend([(u0, 0.0), (u1, 0.0), (u1, skirt_depth / uv_scale), (u0, skirt_depth / uv_scale)])
+                triangles.append((vs, vs + 1, vs + 2))
+                triangles.append((vs, vs + 2, vs + 3))
+
+    return vertices, triangles, normals, uvs
+
+
+def clip_walkway_polyline_outside_roads(
+    pts_2d: Sequence[tuple[float, float]],
+    carla_map: Any,
+    sample_step: float = 1.0,
+    min_run_length: float = 1.5,
+    is_closed: bool = False,
+) -> list[tuple[list[tuple[float, float]], bool]]:
+    """
+    Clips a 2D pedestrian walkway polyline against all OpenDRIVE road surfaces
+    (Driving, Biking, Shoulder, Border, Sidewalk, and junctions) so walkways join
+    flush at the outer edge of road sidewalks and NEVER protrude onto road asphalt.
+
+    Returns a list of (clipped_pts_2d, clipped_is_closed) runs.
+    """
+    if carla_map is None or carla is None or len(pts_2d) < 2:
+        return [(list(pts_2d), is_closed)]
+
+    # Build densified polyline (closing ring if needed)
+    ring_pts = list(pts_2d) + ([pts_2d[0]] if is_closed else [])
+    dense: list[tuple[float, float]] = [ring_pts[0]]
+    for i in range(len(ring_pts) - 1):
+        x0, y0 = ring_pts[i]
+        x1, y1 = ring_pts[i + 1]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1e-4:
+            continue
+        n_sub = max(1, int(math.ceil(L / sample_step)))
+        for k in range(1, n_sub + 1):
+            t = k / n_sub
+            dense.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+
+    if len(dense) < 2:
+        return []
+
+    def _is_inside_road_or_sidewalk(px: float, py: float) -> bool:
+        loc = carla.Location(x=px, y=py, z=0.0)
+        # Strict containment inside ANY OpenDRIVE lane (Driving, Biking, Shoulder, Sidewalk, Junction)
+        wp_any = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Any)
+        if wp_any is not None:
+            return True
+        # Extra 0.45m safety buffer around driving lanes (covers curbs/gutters if sidewalk absent)
+        wp_drv = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+        if wp_drv is not None:
+            d = math.hypot(px - wp_drv.transform.location.x, py - wp_drv.transform.location.y)
+            if d < (wp_drv.lane_width * 0.5 + 0.45):
+                return True
+        return False
+
+    inside_flags = [_is_inside_road_or_sidewalk(p[0], p[1]) for p in dense]
+
+    # Fast path: completely outside all roads -> keep original untouched (preserving closed rings!)
+    if not any(inside_flags):
+        return [(list(pts_2d), is_closed)]
+
+    # Completely inside roads -> discard
+    if all(inside_flags):
+        return []
+
+    # Extract contiguous outside runs; extend each boundary endpoint 0.15m into the sidewalk outer edge
+    # for a watertight, gap-free join (never enough to reach road asphalt, which is 2.0m inside sidewalk)
+    runs: list[tuple[list[tuple[float, float]], bool]] = []
+    n_d = len(dense)
+    i = 0
+    while i < n_d:
+        if inside_flags[i]:
+            i += 1
+            continue
+        start = i
+        while i < n_d and not inside_flags[i]:
+            i += 1
+        end = i - 1
+
+        seg_pts = list(dense[start : end + 1])
+
+        # Gently tuck boundary point 0.15m toward adjacent sidewalk if it bordered a Sidewalk (not Driving)
+        if start > 0 and inside_flags[start - 1]:
+            p_out = dense[start]
+            p_in = dense[start - 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.insert(0, (p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        if end < n_d - 1 and inside_flags[end + 1]:
+            p_out = dense[end]
+            p_in = dense[end + 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.append((p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        run_len = sum(math.hypot(seg_pts[k + 1][0] - seg_pts[k][0], seg_pts[k + 1][1] - seg_pts[k][1]) for k in range(len(seg_pts) - 1))
+        if len(seg_pts) >= 2 and run_len >= min_run_length:
+            runs.append((seg_pts, False))
+
+    return runs
+
+
+# =============================================================================
 # Geometric Triangulation & Foundation Skirts
 # =============================================================================
 
@@ -417,6 +809,111 @@ def triangulate_terrain_polygon(
     return vertices, triangles, normals, uvs
 
 
+
+def clip_walkway_polyline_outside_roads(
+    pts_2d: Sequence[tuple[float, float]],
+    carla_map: Any,
+    sample_step: float = 1.0,
+    min_run_length: float = 1.5,
+    is_closed: bool = False,
+) -> list[tuple[list[tuple[float, float]], bool]]:
+    """
+    Clips a 2D pedestrian walkway polyline against all OpenDRIVE road surfaces
+    (Driving, Biking, Shoulder, Border, Sidewalk, and junctions) so walkways join
+    flush at the outer edge of road sidewalks and NEVER protrude onto road asphalt.
+
+    Returns a list of (clipped_pts_2d, clipped_is_closed) runs.
+    """
+    if carla_map is None or carla is None or len(pts_2d) < 2:
+        return [(list(pts_2d), is_closed)]
+
+    # Build densified polyline (closing ring if needed)
+    ring_pts = list(pts_2d) + ([pts_2d[0]] if is_closed else [])
+    dense: list[tuple[float, float]] = [ring_pts[0]]
+    for i in range(len(ring_pts) - 1):
+        x0, y0 = ring_pts[i]
+        x1, y1 = ring_pts[i + 1]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1e-4:
+            continue
+        n_sub = max(1, int(math.ceil(L / sample_step)))
+        for k in range(1, n_sub + 1):
+            t = k / n_sub
+            dense.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+
+    if len(dense) < 2:
+        return []
+
+    def _is_inside_road_or_sidewalk(px: float, py: float) -> bool:
+        loc = carla.Location(x=px, y=py, z=0.0)
+        # Strict containment inside ANY OpenDRIVE lane (Driving, Biking, Shoulder, Sidewalk, Junction)
+        wp_any = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Any)
+        if wp_any is not None:
+            return True
+        # Extra 0.45m safety buffer around driving lanes (covers curbs/gutters if sidewalk absent)
+        wp_drv = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+        if wp_drv is not None:
+            d = math.hypot(px - wp_drv.transform.location.x, py - wp_drv.transform.location.y)
+            if d < (wp_drv.lane_width * 0.5 + 0.45):
+                return True
+        return False
+
+    inside_flags = [_is_inside_road_or_sidewalk(p[0], p[1]) for p in dense]
+
+    # Fast path: completely outside all roads -> keep original untouched (preserving closed rings!)
+    if not any(inside_flags):
+        return [(list(pts_2d), is_closed)]
+
+    # Completely inside roads -> discard
+    if all(inside_flags):
+        return []
+
+    # Extract contiguous outside runs; extend each boundary endpoint 0.15m into the sidewalk outer edge
+    # for a watertight, gap-free join (never enough to reach road asphalt, which is 2.0m inside sidewalk)
+    runs: list[tuple[list[tuple[float, float]], bool]] = []
+    n_d = len(dense)
+    i = 0
+    while i < n_d:
+        if inside_flags[i]:
+            i += 1
+            continue
+        start = i
+        while i < n_d and not inside_flags[i]:
+            i += 1
+        end = i - 1
+
+        seg_pts = list(dense[start : end + 1])
+
+        # Gently tuck boundary point 0.15m toward adjacent sidewalk if it bordered a Sidewalk (not Driving)
+        if start > 0 and inside_flags[start - 1]:
+            p_out = dense[start]
+            p_in = dense[start - 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.insert(0, (p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        if end < n_d - 1 and inside_flags[end + 1]:
+            p_out = dense[end]
+            p_in = dense[end + 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.append((p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        run_len = sum(math.hypot(seg_pts[k + 1][0] - seg_pts[k][0], seg_pts[k + 1][1] - seg_pts[k][1]) for k in range(len(seg_pts) - 1))
+        if len(seg_pts) >= 2 and run_len >= min_run_length:
+            runs.append((seg_pts, False))
+
+    return runs
+
+
 # =============================================================================
 # Continuous Sub-Base Ground Plane
 # =============================================================================
@@ -478,6 +975,111 @@ def generate_subbase_grid(
     return vertices, triangles, normals, uvs
 
 
+
+def clip_walkway_polyline_outside_roads(
+    pts_2d: Sequence[tuple[float, float]],
+    carla_map: Any,
+    sample_step: float = 1.0,
+    min_run_length: float = 1.5,
+    is_closed: bool = False,
+) -> list[tuple[list[tuple[float, float]], bool]]:
+    """
+    Clips a 2D pedestrian walkway polyline against all OpenDRIVE road surfaces
+    (Driving, Biking, Shoulder, Border, Sidewalk, and junctions) so walkways join
+    flush at the outer edge of road sidewalks and NEVER protrude onto road asphalt.
+
+    Returns a list of (clipped_pts_2d, clipped_is_closed) runs.
+    """
+    if carla_map is None or carla is None or len(pts_2d) < 2:
+        return [(list(pts_2d), is_closed)]
+
+    # Build densified polyline (closing ring if needed)
+    ring_pts = list(pts_2d) + ([pts_2d[0]] if is_closed else [])
+    dense: list[tuple[float, float]] = [ring_pts[0]]
+    for i in range(len(ring_pts) - 1):
+        x0, y0 = ring_pts[i]
+        x1, y1 = ring_pts[i + 1]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1e-4:
+            continue
+        n_sub = max(1, int(math.ceil(L / sample_step)))
+        for k in range(1, n_sub + 1):
+            t = k / n_sub
+            dense.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+
+    if len(dense) < 2:
+        return []
+
+    def _is_inside_road_or_sidewalk(px: float, py: float) -> bool:
+        loc = carla.Location(x=px, y=py, z=0.0)
+        # Strict containment inside ANY OpenDRIVE lane (Driving, Biking, Shoulder, Sidewalk, Junction)
+        wp_any = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Any)
+        if wp_any is not None:
+            return True
+        # Extra 0.45m safety buffer around driving lanes (covers curbs/gutters if sidewalk absent)
+        wp_drv = carla_map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+        if wp_drv is not None:
+            d = math.hypot(px - wp_drv.transform.location.x, py - wp_drv.transform.location.y)
+            if d < (wp_drv.lane_width * 0.5 + 0.45):
+                return True
+        return False
+
+    inside_flags = [_is_inside_road_or_sidewalk(p[0], p[1]) for p in dense]
+
+    # Fast path: completely outside all roads -> keep original untouched (preserving closed rings!)
+    if not any(inside_flags):
+        return [(list(pts_2d), is_closed)]
+
+    # Completely inside roads -> discard
+    if all(inside_flags):
+        return []
+
+    # Extract contiguous outside runs; extend each boundary endpoint 0.15m into the sidewalk outer edge
+    # for a watertight, gap-free join (never enough to reach road asphalt, which is 2.0m inside sidewalk)
+    runs: list[tuple[list[tuple[float, float]], bool]] = []
+    n_d = len(dense)
+    i = 0
+    while i < n_d:
+        if inside_flags[i]:
+            i += 1
+            continue
+        start = i
+        while i < n_d and not inside_flags[i]:
+            i += 1
+        end = i - 1
+
+        seg_pts = list(dense[start : end + 1])
+
+        # Gently tuck boundary point 0.15m toward adjacent sidewalk if it bordered a Sidewalk (not Driving)
+        if start > 0 and inside_flags[start - 1]:
+            p_out = dense[start]
+            p_in = dense[start - 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.insert(0, (p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        if end < n_d - 1 and inside_flags[end + 1]:
+            p_out = dense[end]
+            p_in = dense[end + 1]
+            wp_b = carla_map.get_waypoint(carla.Location(x=p_in[0], y=p_in[1], z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_b is not None:
+                dx, dy = p_in[0] - p_out[0], p_in[1] - p_out[1]
+                L = math.hypot(dx, dy)
+                if L > 1e-4:
+                    tuck = min(0.20, L * 0.5)
+                    seg_pts.append((p_out[0] + dx / L * tuck, p_out[1] + dy / L * tuck))
+
+        run_len = sum(math.hypot(seg_pts[k + 1][0] - seg_pts[k][0], seg_pts[k + 1][1] - seg_pts[k][1]) for k in range(len(seg_pts) - 1))
+        if len(seg_pts) >= 2 and run_len >= min_run_length:
+            runs.append((seg_pts, False))
+
+    return runs
+
+
 # =============================================================================
 # Build Pipeline: Grouped Layers Generation
 # =============================================================================
@@ -488,9 +1090,11 @@ def build_osm_terrain_layers(
     map_bounds: tuple[float, float, float, float] | None = None,
     include_subbase: bool = True,
     subbase_margin: float = 50.0,
+    walkways: Sequence[PedestrianWalkway] | None = None,
+    carla_map: Any = None,
 ) -> dict[str, dict[str, Any]]:
     """
-    Builds categorized 3D terrain meshes (grass, water, plaza, subbase).
+    Builds categorized 3D terrain meshes (grass, water, plaza, walkways, unpaved_walkways, subbase).
     Returns a dictionary mapping layer category name to mesh geometry and metadata:
       category -> {"vertices": [...], "triangles": [...], "normals": [...], "uvs": [...], "config": {...}}
     """
@@ -575,6 +1179,78 @@ def build_osm_terrain_layers(
                 "semantic_label": cfg["semantic_label"],
                 "enable_collision": True,
             }
+
+    # Build linear pedestrian walkway ribbon layers (paved & unpaved)
+    if walkways:
+        categorized_walkways: dict[str, list[PedestrianWalkway]] = {
+            "walkways": [],
+            "unpaved_walkways": [],
+        }
+        for ww in walkways:
+            if ww.category in categorized_walkways:
+                categorized_walkways[ww.category].append(ww)
+
+        layer_display_names = {
+            "walkways": "OSM_Terrain_Walkways",
+            "unpaved_walkways": "OSM_Terrain_Walkways_Unpaved",
+        }
+        for w_cat, w_list in categorized_walkways.items():
+            if not w_list:
+                continue
+            cfg = TERRAIN_CATEGORIES[w_cat]
+            z_offset = cfg["default_z_offset"]
+            skirt_depth = cfg["skirt_depth"]
+            uv_scale = cfg["uv_scale"]
+
+            w_verts: list[tuple[float, float, float]] = []
+            w_tris: list[tuple[int, int, int]] = []
+            w_norms: list[tuple[float, float, float]] = []
+            w_uvs: list[tuple[float, float]] = []
+
+            for ww in w_list:
+                pts_2d: list[tuple[float, float]] = []
+                base_z = 0.0
+                for lat, lon in ww.nodes:
+                    xyz = project_coord_fn(lat, lon)
+                    pts_2d.append((xyz[0], xyz[1]))
+                    base_z = xyz[2]
+                    all_x.append(xyz[0])
+                    all_y.append(xyz[1])
+
+                clipped_runs = clip_walkway_polyline_outside_roads(
+                    pts_2d,
+                    carla_map=carla_map,
+                    is_closed=ww.is_closed,
+                )
+                for run_pts, run_closed in clipped_runs:
+                    rv, rt, rn, ruv = extrude_walkway_ribbon(
+                        run_pts,
+                        width_m=ww.width_m,
+                        base_z=base_z + z_offset,
+                        skirt_depth=skirt_depth,
+                        uv_scale=uv_scale,
+                        is_closed=run_closed,
+                    )
+                    if not rv:
+                        continue
+                    v_off = len(w_verts)
+                    w_verts.extend(rv)
+                    w_norms.extend(rn)
+                    w_uvs.extend(ruv)
+                    for tri in rt:
+                        w_tris.append((v_off + tri[0], v_off + tri[1], v_off + tri[2]))
+
+            if w_verts:
+                output_layers[w_cat] = {
+                    "name": layer_display_names[w_cat],
+                    "vertices": w_verts,
+                    "triangles": w_tris,
+                    "normals": w_norms,
+                    "uvs": w_uvs,
+                    "material_preset": cfg["material_preset"],
+                    "semantic_label": cfg["semantic_label"],
+                    "enable_collision": True,
+                }
 
     # Generate continuous Sub-Base Ground Plane
     if include_subbase:

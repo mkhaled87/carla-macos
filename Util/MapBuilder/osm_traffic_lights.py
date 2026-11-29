@@ -237,6 +237,7 @@ def extract_osm_traffic_signals(
             "is_hw": is_hw_signal,
             "is_cr": is_cr_signal,
             "proj_pos": (proj_x, proj_y, proj_z),
+            "direction": tags.get("direction", "").strip(),
             "wp": None,
         }
 
@@ -262,7 +263,80 @@ def extract_osm_traffic_signals(
         carla.LaneType.Biking,
         carla.LaneType.Shoulder,
         carla.LaneType.Parking,
+        carla.LaneType.Restricted,
+        carla.LaneType.Bidirectional,
+        carla.LaneType.Stop,
     ) if carla_map is not None else ()
+    roadway_mask = (
+        carla.LaneType.Driving
+        | carla.LaneType.Biking
+        | carla.LaneType.Shoulder
+        | carla.LaneType.Parking
+        | carla.LaneType.Restricted
+        | carla.LaneType.Bidirectional
+        | carla.LaneType.Stop
+    ) if carla_map is not None else None
+
+    # Spatial index of non-junction corridor waypoints so OSM highway=traffic_signals nodes
+    # located inside intersections snap cleanly to their incoming corridor approach stop line.
+    corridor_grid: dict[tuple[int, int], list[Any]] = {}
+    if carla_map is not None:
+        try:
+            for cwp in carla_map.generate_waypoints(2.0):
+                if cwp.is_junction or cwp.lane_type != carla.LaneType.Driving:
+                    continue
+                gx = int(math.floor(cwp.transform.location.x / 25.0))
+                gy = int(math.floor(cwp.transform.location.y / 25.0))
+                corridor_grid.setdefault((gx, gy), []).append(cwp)
+        except Exception:
+            corridor_grid = {}
+
+    def _snap_to_corridor_approach(cand_item: dict[str, Any]) -> Any:
+        wp_in = cand_item["wp"]
+        if wp_in is not None and not wp_in.is_junction:
+            return wp_in
+        if not corridor_grid:
+            return None
+        px, py, _ = cand_item["proj_pos"]
+        dir_str = cand_item.get("direction", "")
+        target_yaw: float | None = None
+        if dir_str:
+            try:
+                # Compass deg (0=N, 90=E, 180=S, 270=W) -> CARLA yaw (0=E, +90=S, -90=N)
+                target_yaw = float(dir_str) - 90.0
+            except ValueError:
+                target_yaw = None
+
+        gx0, gy0 = int(math.floor(px / 25.0)), int(math.floor(py / 25.0))
+        best_wp = None
+        best_score = 1e9
+        max_r = 24.0 if target_yaw is not None else 16.0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for cwp in corridor_grid.get((gx0 + dx, gy0 + dy), ()):
+                    d = math.hypot(cwp.transform.location.x - px, cwp.transform.location.y - py)
+                    if d > max_r:
+                        continue
+                    if target_yaw is not None:
+                        ad = abs((cwp.transform.rotation.yaw - target_yaw + 180.0) % 360.0 - 180.0)
+                        if ad > 40.0:
+                            continue
+                        score = d + 0.15 * ad
+                    else:
+                        score = d
+                    if score < best_score:
+                        best_score = score
+                        best_wp = cwp
+        return best_wp
+
+    def _find_clear_pole_pos(wp_in: Any, base_setback: float) -> tuple[Any, float, Any, list[int]] | None:
+        for sb in (base_setback, base_setback + 0.6, base_setback + 1.3):
+            outer_l, t_p, p_pos, drv_ids = _find_carriageway_curb(wp_in, valid_road_lanes, setback=sb)
+            if roadway_mask is None:
+                return outer_l, t_p, p_pos, drv_ids
+            if carla_map.get_waypoint(p_pos, project_to_road=False, lane_type=roadway_mask) is None:
+                return outer_l, t_p, p_pos, drv_ids
+        return None
 
     if carla_map is not None:
         from collections import defaultdict
@@ -270,12 +344,16 @@ def extract_osm_traffic_signals(
         unmapped_hw: list[dict[str, Any]] = []
 
         for cand in hw_candidates:
-            wp = cand["wp"]
+            wp = _snap_to_corridor_approach(cand)
             if wp is not None:
+                cand["wp"] = wp
                 lane_sign = -1 if wp.lane_id < 0 else 1
                 hw_groups[(wp.road_id, lane_sign)].append(cand)
             else:
-                unmapped_hw.append(cand)
+                # Never dump unmapped junction-center nodes in the middle of roadways
+                px, py, pz = cand["proj_pos"]
+                if carla_map.get_waypoint(carla.Location(px, py, pz), project_to_road=False, lane_type=roadway_mask) is None:
+                    unmapped_hw.append(cand)
 
         for (road_id, lane_sign), c_list in hw_groups.items():
             c_list.sort(key=lambda x: x["wp"].s)
@@ -293,9 +371,10 @@ def extract_osm_traffic_signals(
                 # Pick earliest stop line on this approach
                 rep = cluster[0]
                 wp = rep["wp"]
-                _, t_pole, pole_pos, driving_lane_ids = _find_carriageway_curb(
-                    wp, valid_road_lanes, setback=0.8
-                )
+                placed = _find_clear_pole_pos(wp, base_setback=0.8)
+                if placed is None:
+                    continue
+                _, t_pole, pole_pos, driving_lane_ids = placed
 
                 yaw = wp.transform.rotation.yaw + 90.0
                 if yaw > 180.0:
@@ -376,7 +455,7 @@ def extract_osm_traffic_signals(
 
     # 2. Process Pedestrian Signals
     for cand in ped_candidates:
-        wp = cand["wp"]
+        wp = _snap_to_corridor_approach(cand) if carla_map is not None else cand["wp"]
         road_id = -1
         lane_id = -1
         s_coord = 0.0
@@ -385,12 +464,13 @@ def extract_osm_traffic_signals(
         loc = cand["proj_pos"]
 
         if wp is not None:
+            placed = _find_clear_pole_pos(wp, base_setback=0.55)
+            if placed is None:
+                continue
+            outermost_lane, t_coord, pos, _ = placed
             road_id = wp.road_id
             lane_id = wp.lane_id
             s_coord = wp.s
-            outermost_lane, t_coord, pos, _ = _find_carriageway_curb(
-                wp, valid_road_lanes, setback=0.5
-            )
             loc = (pos.x, pos.y, outermost_lane.transform.location.z)
 
             yaw = wp.transform.rotation.yaw + 90.0
@@ -398,6 +478,10 @@ def extract_osm_traffic_signals(
                 yaw -= 360.0
             elif yaw < -180.0:
                 yaw += 360.0
+        elif carla_map is not None and roadway_mask is not None:
+            px, py, pz = loc
+            if carla_map.get_waypoint(carla.Location(px, py, pz), project_to_road=False, lane_type=roadway_mask) is not None:
+                continue
 
         spec = TRAFFIC_LIGHT_MODELS["pedestrian_signal"]
         signals.append(

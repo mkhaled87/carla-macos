@@ -656,12 +656,28 @@ bool FCarlaMapBundle::LoadBundleFromDir(
           Layer.MaterialParams.metallic = static_cast<float>((*MatParamsObj)->GetNumberField(TEXT("metallic")));
         if ((*MatParamsObj)->HasField(TEXT("specular")))
           Layer.MaterialParams.specular = static_cast<float>((*MatParamsObj)->GetNumberField(TEXT("specular")));
+        auto ResolveBundleTexPath = [&](const FString &RawPath) -> std::string
+        {
+          if (RawPath.IsEmpty())
+          {
+            return {};
+          }
+          if (FPaths::IsRelative(RawPath))
+          {
+            const FString Candidate = OutBundle.BundleDir / RawPath;
+            if (FPaths::FileExists(Candidate))
+            {
+              return carla::rpc::FromFString(Candidate);
+            }
+          }
+          return carla::rpc::FromFString(RawPath);
+        };
         if ((*MatParamsObj)->HasField(TEXT("albedo_texture_path")))
-          Layer.MaterialParams.albedo_texture_path = carla::rpc::FromFString((*MatParamsObj)->GetStringField(TEXT("albedo_texture_path")));
+          Layer.MaterialParams.albedo_texture_path = ResolveBundleTexPath((*MatParamsObj)->GetStringField(TEXT("albedo_texture_path")));
         if ((*MatParamsObj)->HasField(TEXT("normal_texture_path")))
-          Layer.MaterialParams.normal_texture_path = carla::rpc::FromFString((*MatParamsObj)->GetStringField(TEXT("normal_texture_path")));
+          Layer.MaterialParams.normal_texture_path = ResolveBundleTexPath((*MatParamsObj)->GetStringField(TEXT("normal_texture_path")));
         if ((*MatParamsObj)->HasField(TEXT("roughness_texture_path")))
-          Layer.MaterialParams.roughness_texture_path = carla::rpc::FromFString((*MatParamsObj)->GetStringField(TEXT("roughness_texture_path")));
+          Layer.MaterialParams.roughness_texture_path = ResolveBundleTexPath((*MatParamsObj)->GetStringField(TEXT("roughness_texture_path")));
 
         const TArray<TSharedPtr<FJsonValue>> *UVScaleArr;
         if ((*MatParamsObj)->TryGetArrayField(TEXT("uv_scale"), UVScaleArr) && UVScaleArr->Num() >= 2)

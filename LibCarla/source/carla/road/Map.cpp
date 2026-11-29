@@ -2065,8 +2065,10 @@ namespace road {
       const double s_c = at_end ? length : 0.0;
       const double s_in = at_end ? std::max(0.0, length - 1.0) : std::min(length, 1.0);
       const Vec3 p_in = arm.GetDirectedPointIn(s_in).location;
-      Vec3 outward = at_end ? Vec3(p_end.x - p_in.x, p_end.y - p_in.y, 0.0f)
-                            : Vec3(p_start.x - p_in.x, p_start.y - p_in.y, 0.0f);
+      // Extrude away from the junction (back along the arm road's own asphalt)
+      // so the cap seals the arm mouth without masking unpaved junction interior.
+      Vec3 outward = at_end ? Vec3(p_in.x - p_end.x, p_in.y - p_end.y, 0.0f)
+                            : Vec3(p_in.x - p_start.x, p_in.y - p_start.y, 0.0f);
       outward.z = 0.0f;
       if (outward.Length2D() < 1e-4f) {
         continue;
@@ -2340,6 +2342,7 @@ namespace road {
         return 0;
       }
       out_mesh.AddVertex(Vec3(px, py, z - kZBelow));
+      out_mesh.AddUV(geom::Vector2D(px * 0.25f, py * 0.25f));
       mesh_index[vid] = out_mesh.GetVerticesNum();
       return mesh_index[vid];
     };
@@ -2365,10 +2368,12 @@ namespace road {
         if (!(ok0 && ok1 && ok2 && ok3)) {
           continue;
         }
-        // Same winding as MeshFactory's lane strips (clockwise in the
-        // stored x/y frame) so the UE side culls consistently.
-        out_mesh.AddIndex(i00); out_mesh.AddIndex(i01); out_mesh.AddIndex(i11);
-        out_mesh.AddIndex(i00); out_mesh.AddIndex(i11); out_mesh.AddIndex(i10);
+        // OpenDriveGenerator::ExtractMaterialRange flips (0, 1, 2) -> (0, 2, 1)
+        // for Unreal's left-handed frame; emitting (i00, i11, i01) and
+        // (i00, i10, i11) produces upward-facing (+Z) front faces in UE so the
+        // junction fill is visible from above rather than back-face culled.
+        out_mesh.AddIndex(i00); out_mesh.AddIndex(i11); out_mesh.AddIndex(i01);
+        out_mesh.AddIndex(i00); out_mesh.AddIndex(i10); out_mesh.AddIndex(i11);
         ++filled_cells;
       }
     }

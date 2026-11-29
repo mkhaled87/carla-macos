@@ -103,6 +103,94 @@ def _dist_pt_polyline(px: float, py: float, poly: Sequence[tuple[float, float]])
     return d_min
 
 
+def simplify_curb_run(
+    run: Sequence[CurbRunPoint],
+    tol_xy: float = 0.02,
+    tol_z: float = 0.01,
+    max_angle_deg: float = 2.0,
+) -> list[CurbRunPoint]:
+    """
+    Adaptive Douglas-Peucker simplification for a continuous sidewalk curb run.
+
+    Collapses redundant collinear samples on straight sidewalk sections while
+    preserving curved corners, lane-width tapers, and grade changes within
+    tight geometric tolerances (`tol_xy` for both inner and outer sidewalk
+    edges, `tol_z` for elevation, and `max_angle_deg` for curb normal rotation).
+    """
+    n = len(run)
+    if n <= 2:
+        return list(run)
+
+    # Precompute inner/outer 2D edge coordinates for fast deviation checks
+    in_xy = [(p.x + 0.5 * p.lane_width * p.inner_ux, p.y + 0.5 * p.lane_width * p.inner_uy) for p in run]
+    out_xy = [(p.x - 0.5 * p.lane_width * p.inner_ux, p.y - 0.5 * p.lane_width * p.inner_uy) for p in run]
+    cos_tol = math.cos(math.radians(max_angle_deg))
+    tol_xy2 = tol_xy * tol_xy
+
+    keep = [False] * n
+    keep[0] = True
+    keep[n - 1] = True
+
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a <= 1:
+            continue
+        pa, pb = run[a], run[b]
+        ds = pb.s - pa.s
+        inv_ds = (1.0 / ds) if ds > 1e-6 else 0.0
+
+        iax, iay = in_xy[a]
+        ibx, iby = in_xy[b]
+        oax, oay = out_xy[a]
+        obx, oby = out_xy[b]
+
+        max_err = -1.0
+        split_idx = -1
+
+        for k in range(a + 1, b):
+            pk = run[k]
+            t = (pk.s - pa.s) * inv_ds if inv_ds > 0.0 else (k - a) / (b - a)
+
+            # Inner curb edge deviation from linear interpolation
+            ex_in = in_xy[k][0] - (iax + t * (ibx - iax))
+            ey_in = in_xy[k][1] - (iay + t * (iby - iay))
+            d2_in = ex_in * ex_in + ey_in * ey_in
+
+            # Outer curb edge deviation (automatically catches width tapers)
+            ex_out = out_xy[k][0] - (oax + t * (obx - oax))
+            ey_out = out_xy[k][1] - (oay + t * (oby - oay))
+            d2_out = ex_out * ex_out + ey_out * ey_out
+
+            # Elevation deviation
+            dz = abs(pk.z - (pa.z + t * (pb.z - pa.z)))
+
+            # Normal rotation deviation
+            nx = pa.inner_ux + t * (pb.inner_ux - pa.inner_ux)
+            ny = pa.inner_uy + t * (pb.inner_uy - pa.inner_uy)
+            nlen = math.hypot(nx, ny)
+            ndot = ((pk.inner_ux * nx + pk.inner_uy * ny) / nlen) if nlen > 1e-6 else 1.0
+
+            exceeds = (d2_in > tol_xy2) or (d2_out > tol_xy2) or (dz > tol_z) or (ndot < cos_tol)
+            if exceeds:
+                # Normalized error metric for choosing the worst split vertex
+                err = max(
+                    math.sqrt(max(d2_in, d2_out)) / max(tol_xy, 1e-6),
+                    dz / max(tol_z, 1e-6),
+                    (1.0 - ndot) / max(1.0 - cos_tol, 1e-6),
+                )
+                if err > max_err:
+                    max_err = err
+                    split_idx = k
+
+        if split_idx != -1:
+            keep[split_idx] = True
+            stack.append((a, split_idx))
+            stack.append((split_idx, b))
+
+    return [run[i] for i in range(n) if keep[i]]
+
+
 def extract_sidewalk_curb_runs(
     carla_map: Any,
     xodr_xml_content: str,
@@ -168,11 +256,12 @@ def extract_sidewalk_curb_runs(
 
                     # Calculate unit vector towards inner adjacent lane (roadway center)
                     inner_lid = lid + 1 if lid < 0 else lid - 1
-                    wp_in = (
-                        carla_map.get_waypoint_xodr(rid, inner_lid, s)
-                        if inner_lid != 0
-                        else None
-                    )
+                    if inner_lid == 0:
+                        # Sidewalk borders the OpenDRIVE center line (e.g. one-way road with
+                        # left sidewalk at id=+1 and driving lanes at id=-1,-2,...):
+                        # look across lane 0 to the opposing lane id.
+                        inner_lid = -1 if lid > 0 else 1
+                    wp_in = carla_map.get_waypoint_xodr(rid, inner_lid, s)
 
                     if wp_in:
                         vx = wp_in.transform.location.x - loc.x
@@ -180,9 +269,12 @@ def extract_sidewalk_curb_runs(
                         vlen = math.hypot(vx, vy)
                         ux, uy = (vx / vlen, vy / vlen) if vlen > 0.0 else (0.0, 0.0)
                     else:
+                        # In CARLA RHT, wp.transform.rotation.yaw is already reversed 180 deg
+                        # for left lanes (lid > 0), so the roadway interior is always to the
+                        # left of wp's forward vector: (+sin(yaw), -cos(yaw)).
                         yaw = math.radians(wp.transform.rotation.yaw)
-                        ux = math.sin(yaw) if lid < 0 else -math.sin(yaw)
-                        uy = -math.cos(yaw) if lid < 0 else math.cos(yaw)
+                        ux = math.sin(yaw)
+                        uy = -math.cos(yaw)
 
                     # Check if sidewalk inner edge or gutter encroaches on any cycleway corridor
                     if cyc_corridors:
@@ -257,7 +349,79 @@ def build_sidewalk_curbs_geometry(
     inner_curbs_count = 0
     outer_curbs_count = 0
 
-    for run in runs:
+    def _append_oriented_quad(
+        q0: tuple[float, float, float],
+        q1: tuple[float, float, float],
+        q2: tuple[float, float, float],
+        q3: tuple[float, float, float],
+        norm: tuple[float, float, float],
+        uv_list: list[tuple[float, float]],
+    ) -> None:
+        """Appends a quad with UE left-handed CW winding matching `norm` (never back-face culled)."""
+        b_idx = len(all_verts)
+        all_verts.extend([q0, q1, q2, q3])
+        all_norms.extend([norm] * 4)
+        all_uvs.extend(uv_list)
+        # UE front-face normal for (q0, q1, q2) is Cross(q2 - q0, q1 - q0)
+        e1x, e1y, e1z = q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]
+        e2x, e2y, e2z = q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]
+        fx = e1y * e2z - e1z * e2y
+        fy = e1z * e2x - e1x * e2z
+        fz = e1x * e2y - e1y * e2x
+        dot = fx * norm[0] + fy * norm[1] + fz * norm[2]
+        if dot >= 0.0:
+            all_tris.append((b_idx, b_idx + 1, b_idx + 2))
+            all_tris.append((b_idx, b_idx + 2, b_idx + 3))
+        else:
+            all_tris.append((b_idx, b_idx + 2, b_idx + 1))
+            all_tris.append((b_idx, b_idx + 3, b_idx + 2))
+
+    def _append_oriented_strip(
+        edge_a: list[tuple[float, float, float]],
+        edge_b: list[tuple[float, float, float]],
+        norms: list[tuple[float, float, float]],
+        uv_a: list[tuple[float, float]],
+        uv_b: list[tuple[float, float]],
+    ) -> None:
+        """Appends a shared-vertex quad strip with per-quad UE CW winding matching `norms`."""
+        m = len(edge_a)
+        if m < 2:
+            return
+        base_idx = len(all_verts)
+        for i in range(m):
+            all_verts.append(edge_a[i])
+            all_verts.append(edge_b[i])
+            all_norms.append(norms[i])
+            all_norms.append(norms[i])
+            all_uvs.append(uv_a[i])
+            all_uvs.append(uv_b[i])
+
+        for i in range(m - 1):
+            i0 = base_idx + 2 * i      # a0
+            i1 = base_idx + 2 * i + 1  # b0
+            i2 = base_idx + 2 * i + 3  # b1
+            i3 = base_idx + 2 * i + 2  # a1
+            q0, q1, q2 = edge_a[i], edge_b[i], edge_b[i + 1]
+            # Midpoint normal of this quad
+            nx = norms[i][0] + norms[i + 1][0]
+            ny = norms[i][1] + norms[i + 1][1]
+            nz = norms[i][2] + norms[i + 1][2]
+            e1x, e1y, e1z = q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]
+            e2x, e2y, e2z = q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]
+            fx = e1y * e2z - e1z * e2y
+            fy = e1z * e2x - e1x * e2z
+            fz = e1x * e2y - e1y * e2x
+            if (fx * nx + fy * ny + fz * nz) >= 0.0:
+                all_tris.append((i0, i1, i2))
+                all_tris.append((i0, i2, i3))
+            else:
+                all_tris.append((i0, i2, i1))
+                all_tris.append((i0, i3, i2))
+
+    for raw_run in runs:
+        if len(raw_run) < 2:
+            continue
+        run = simplify_curb_run(raw_run)
         N = len(run)
         if N < 2:
             continue
@@ -265,132 +429,86 @@ def build_sidewalk_curbs_geometry(
         run_len = run[-1].s - run[0].s
         total_curb_length += run_len
 
+        up_norms = [(0.0, 0.0, 1.0)] * N
+
         # ---------------------------------------------------------------------
-        # 1. Inner Curb (Roadway / Cycleway facing)
+        # 1. Inner Curb (Roadway / Cycleway facing) — 5 shared-vertex strips
         # ---------------------------------------------------------------------
         if config.inner_curbs:
             inner_curbs_count += 1
-            for i in range(N - 1):
-                p0 = run[i]
-                p1 = run[i + 1]
+            p_gut_out: list[tuple[float, float, float]] = []
+            p_gut_drop: list[tuple[float, float, float]] = []
+            p_gut_in: list[tuple[float, float, float]] = []
+            p_cham_bot: list[tuple[float, float, float]] = []
+            p_cham_top: list[tuple[float, float, float]] = []
+            p_back_top: list[tuple[float, float, float]] = []
+            in_norms: list[tuple[float, float, float]] = []
+            cham_norms: list[tuple[float, float, float]] = []
+            u_vals: list[float] = []
 
-                in0_x = p0.x + 0.5 * p0.lane_width * p0.inner_ux
-                in0_y = p0.y + 0.5 * p0.lane_width * p0.inner_uy
-                in1_x = p1.x + 0.5 * p1.lane_width * p1.inner_ux
-                in1_y = p1.y + 0.5 * p1.lane_width * p1.inner_uy
+            for p in run:
+                in_x = p.x + 0.5 * p.lane_width * p.inner_ux
+                in_y = p.y + 0.5 * p.lane_width * p.inner_uy
+                zt = p.z + z_top_off
+                zg = p.z + z_gut_off
+                zb = p.z + z_bot_off
 
-                z_top0, z_top1 = p0.z + z_top_off, p1.z + z_top_off
-                z_gut0, z_gut1 = p0.z + z_gut_off, p1.z + z_gut_off
-                z_bot0, z_bot1 = p0.z + z_bot_off, p1.z + z_bot_off
+                p_gut_out.append((in_x + W_gutter * p.inner_ux, in_y + W_gutter * p.inner_uy, zg))
+                p_gut_drop.append((in_x + W_gutter * p.inner_ux, in_y + W_gutter * p.inner_uy, zb))
+                p_gut_in.append((in_x + 0.01 * p.inner_ux, in_y + 0.01 * p.inner_uy, zg))
+                p_cham_bot.append((in_x + 0.01 * p.inner_ux, in_y + 0.01 * p.inner_uy, zt - B))
+                p_cham_top.append((in_x - B * p.inner_ux, in_y - B * p.inner_uy, zt))
+                p_back_top.append((in_x - W_curb_top * p.inner_ux, in_y - W_curb_top * p.inner_uy, zt))
+                in_norms.append((p.inner_ux, p.inner_uy, 0.0))
+                cham_norms.append((p.inner_ux * 0.7071, p.inner_uy * 0.7071, 0.7071))
+                u_vals.append(p.s * 2.0)
 
-                # Face 1: Gutter Channel
-                p_gut_out0 = (in0_x + W_gutter * p0.inner_ux, in0_y + W_gutter * p0.inner_uy, z_gut0)
-                p_gut_in0 = (in0_x + 0.01 * p0.inner_ux, in0_y + 0.01 * p0.inner_uy, z_gut0)
-                p_gut_out1 = (in1_x + W_gutter * p1.inner_ux, in1_y + W_gutter * p1.inner_uy, z_gut1)
-                p_gut_in1 = (in1_x + 0.01 * p1.inner_ux, in1_y + 0.01 * p1.inner_uy, z_gut1)
-
-                base_idx = len(all_verts)
-                all_verts.extend([p_gut_out0, p_gut_in0, p_gut_in1, p_gut_out1])
-                all_norms.extend([(0.0, 0.0, 1.0)] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.5), (p1.s * 2.0, 0.5), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-
-                # Gutter Outer Submerged Drop (prevents any gaps on road side)
-                p_gut_drop0 = (in0_x + W_gutter * p0.inner_ux, in0_y + W_gutter * p0.inner_uy, z_bot0)
-                p_gut_drop1 = (in1_x + W_gutter * p1.inner_ux, in1_y + W_gutter * p1.inner_uy, z_bot1)
-                norm_drop = (0.5 * (p0.inner_ux + p1.inner_ux), 0.5 * (p0.inner_uy + p1.inner_uy), 0.0)
-                base_idx = len(all_verts)
-                all_verts.extend([p_gut_drop0, p_gut_out0, p_gut_out1, p_gut_drop1])
-                all_norms.extend([norm_drop] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.2), (p1.s * 2.0, 0.2), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-
-                # Face 2: Vertical Curb Face (rising from gutter to chamfer bottom)
-                p_curb_cham_bot0 = (in0_x + 0.01 * p0.inner_ux, in0_y + 0.01 * p0.inner_uy, z_top0 - B)
-                p_curb_cham_bot1 = (in1_x + 0.01 * p1.inner_ux, in1_y + 0.01 * p1.inner_uy, z_top1 - B)
-                norm_face = (0.5 * (p0.inner_ux + p1.inner_ux), 0.5 * (p0.inner_uy + p1.inner_uy), 0.0)
-                base_idx = len(all_verts)
-                all_verts.extend([p_gut_in0, p_curb_cham_bot0, p_curb_cham_bot1, p_gut_in1])
-                all_norms.extend([norm_face] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.8), (p1.s * 2.0, 0.8), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-
-                # Face 3: Beveled Chamfer (45 deg)
-                p_cham_top0 = (in0_x - B * p0.inner_ux, in0_y - B * p0.inner_uy, z_top0)
-                p_cham_top1 = (in1_x - B * p1.inner_ux, in1_y - B * p1.inner_uy, z_top1)
-                norm_cham = (
-                    0.5 * (p0.inner_ux + p1.inner_ux) * 0.707,
-                    0.5 * (p0.inner_uy + p1.inner_uy) * 0.707,
-                    0.707,
-                )
-                base_idx = len(all_verts)
-                all_verts.extend([p_curb_cham_bot0, p_cham_top0, p_cham_top1, p_curb_cham_bot1])
-                all_norms.extend([norm_cham] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.2), (p1.s * 2.0, 0.2), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-
-                # Face 4: Horizontal Top Stone Surface
-                p_back_top0 = (in0_x - W_curb_top * p0.inner_ux, in0_y - W_curb_top * p0.inner_uy, z_top0)
-                p_back_top1 = (in1_x - W_curb_top * p1.inner_ux, in1_y - W_curb_top * p1.inner_uy, z_top1)
-                norm_top = (0.0, 0.0, 1.0)
-                base_idx = len(all_verts)
-                all_verts.extend([p_cham_top0, p_back_top0, p_back_top1, p_cham_top1])
-                all_norms.extend([norm_top] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.5), (p1.s * 2.0, 0.5), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
+            uv0 = [(u, 0.0) for u in u_vals]
+            # Face 1: Gutter Channel
+            _append_oriented_strip(p_gut_out, p_gut_in, up_norms, uv0, [(u, 0.5) for u in u_vals])
+            # Gutter Outer Submerged Drop
+            _append_oriented_strip(p_gut_drop, p_gut_out, in_norms, uv0, [(u, 0.2) for u in u_vals])
+            # Face 2: Vertical Curb Face
+            _append_oriented_strip(p_gut_in, p_cham_bot, in_norms, uv0, [(u, 0.8) for u in u_vals])
+            # Face 3: Beveled Chamfer (45 deg)
+            _append_oriented_strip(p_cham_bot, p_cham_top, cham_norms, uv0, [(u, 0.2) for u in u_vals])
+            # Face 4: Horizontal Top Stone Surface
+            _append_oriented_strip(p_cham_top, p_back_top, up_norms, uv0, [(u, 0.5) for u in u_vals])
 
         # ---------------------------------------------------------------------
-        # 2. Outer Curb (Terrain / Lawn / Plaza facing)
+        # 2. Outer Curb (Terrain / Lawn / Plaza facing) — 2 shared-vertex strips
         # ---------------------------------------------------------------------
         if config.outer_curbs:
             outer_curbs_count += 1
-            for i in range(N - 1):
-                p0 = run[i]
-                p1 = run[i + 1]
-                vx0, vy0 = -p0.inner_ux, -p0.inner_uy
-                vx1, vy1 = -p1.inner_ux, -p1.inner_uy
+            p_out_bot: list[tuple[float, float, float]] = []
+            p_out_top: list[tuple[float, float, float]] = []
+            p_out_back: list[tuple[float, float, float]] = []
+            out_norms: list[tuple[float, float, float]] = []
+            u_vals_o: list[float] = []
 
-                out0_x = p0.x + 0.5 * p0.lane_width * vx0
-                out0_y = p0.y + 0.5 * p0.lane_width * vy0
-                out1_x = p1.x + 0.5 * p1.lane_width * vx1
-                out1_y = p1.y + 0.5 * p1.lane_width * vy1
+            for p in run:
+                vx, vy = -p.inner_ux, -p.inner_uy
+                out_x = p.x + 0.5 * p.lane_width * vx
+                out_y = p.y + 0.5 * p.lane_width * vy
+                zt = p.z + z_top_off
+                zb = p.z + z_bot_off
 
-                z_top0, z_top1 = p0.z + z_top_off, p1.z + z_top_off
-                z_bot0, z_bot1 = p0.z + z_bot_off, p1.z + z_bot_off
+                p_out_bot.append((out_x + 0.02 * vx, out_y + 0.02 * vy, zb))
+                p_out_top.append((out_x + 0.02 * vx, out_y + 0.02 * vy, zt))
+                p_out_back.append((out_x - W_outer * vx, out_y - W_outer * vy, zt))
+                out_norms.append((vx, vy, 0.0))
+                u_vals_o.append(p.s * 2.0)
 
-                # Vertical Skirt Dropping into Ground
-                p_out_bot0 = (out0_x + 0.02 * vx0, out0_y + 0.02 * vy0, z_bot0)
-                p_out_top0 = (out0_x + 0.02 * vx0, out0_y + 0.02 * vy0, z_top0)
-                p_out_top1 = (out1_x + 0.02 * vx1, out1_y + 0.02 * vy1, z_top1)
-                p_out_bot1 = (out1_x + 0.02 * vx1, out1_y + 0.02 * vy1, z_bot1)
-
-                norm_out = (0.5 * (vx0 + vx1), 0.5 * (vy0 + vy1), 0.0)
-                base_idx = len(all_verts)
-                all_verts.extend([p_out_bot0, p_out_top0, p_out_top1, p_out_bot1])
-                all_norms.extend([norm_out] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 1.0), (p1.s * 2.0, 1.0), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-
-                # Horizontal Outer Border
-                p_out_back0 = (out0_x - W_outer * vx0, out0_y - W_outer * vy0, z_top0)
-                p_out_back1 = (out1_x - W_outer * vx1, out1_y - W_outer * vy1, z_top1)
-                base_idx = len(all_verts)
-                all_verts.extend([p_out_top0, p_out_back0, p_out_back1, p_out_top1])
-                all_norms.extend([(0.0, 0.0, 1.0)] * 4)
-                all_uvs.extend([(p0.s * 2.0, 0.0), (p0.s * 2.0, 0.5), (p1.s * 2.0, 0.5), (p1.s * 2.0, 0.0)])
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
+            uv0_o = [(u, 0.0) for u in u_vals_o]
+            # Vertical Skirt Dropping into Ground
+            _append_oriented_strip(p_out_bot, p_out_top, out_norms, uv0_o, [(u, 1.0) for u in u_vals_o])
+            # Horizontal Outer Border
+            _append_oriented_strip(p_out_top, p_out_back, up_norms, uv0_o, [(u, 0.5) for u in u_vals_o])
 
         # ---------------------------------------------------------------------
         # 3. Transverse End Caps (Watertight run ends)
         # ---------------------------------------------------------------------
-        for endpoint, is_start in [(run[0], True), (run[-1], False)]:
+        for endpoint, neighbor, is_start in [(run[0], run[1], True), (run[-1], run[-2], False)]:
             xe, ye, ze, we = endpoint.x, endpoint.y, endpoint.z, endpoint.lane_width
             uxe, uye = endpoint.inner_ux, endpoint.inner_uy
             vxe, vye = -uxe, -uye
@@ -404,17 +522,16 @@ def build_sidewalk_curbs_geometry(
             p_out_top = (out_x + 0.02 * vxe, out_y + 0.02 * vye, z_te)
             p_out_bot = (out_x + 0.02 * vxe, out_y + 0.02 * vye, z_be)
 
-            norm_cap = (-uye, uxe, 0.0) if is_start else (uye, -uxe, 0.0)
-            base_idx = len(all_verts)
-            all_verts.extend([p_in_bot, p_in_top, p_out_top, p_out_bot])
-            all_norms.extend([norm_cap] * 4)
-            all_uvs.extend([(0.0, 0.0), (0.0, 1.0), (we, 1.0), (we, 0.0)])
-            if is_start:
-                all_tris.append((base_idx, base_idx + 1, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 3))
-            else:
-                all_tris.append((base_idx, base_idx + 3, base_idx + 2))
-                all_tris.append((base_idx, base_idx + 2, base_idx + 1))
+            # Outward longitudinal normal points away from neighbor
+            tx = xe - neighbor.x
+            ty = ye - neighbor.y
+            tlen = math.hypot(tx, ty)
+            norm_cap = (tx / tlen, ty / tlen, 0.0) if tlen > 1e-6 else ((-uye, uxe, 0.0) if is_start else (uye, -uxe, 0.0))
+            _append_oriented_quad(
+                p_in_bot, p_in_top, p_out_top, p_out_bot,
+                norm_cap,
+                [(0.0, 0.0), (0.0, 1.0), (we, 1.0), (we, 0.0)],
+            )
 
     metrics = {
         "sidewalk_runs": len(runs),
