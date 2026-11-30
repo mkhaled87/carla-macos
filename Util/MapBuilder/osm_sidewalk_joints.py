@@ -62,7 +62,7 @@ class SidewalkJointConfig:
     junction_gutter_pad_m: float = 0.38  # Pad junction lanes to match corridor gutter shoulder
     open_end_ext_m: float = 8.0          # Virtual exit corridor at unlinked road mouths
     min_arc_length_m: float = 0.40       # Ignore sub-40 cm micro-slivers
-    max_arc_length_m: float = 55.0       # Max continuous joint span around a single junction
+    max_arc_length_m: float = 68.0       # Max continuous joint span around a single wide plaza/junction
     sample_step_m: float = 0.50          # Output mesh sampling interval
     deck_elevation_m: float = 0.1518     # -0.6mm below LibCarla 0.1524m deck -> zero Z-fighting
     curb_elevation_m: float = 0.1542     # -0.8mm below osm_curbs 0.1550m curb -> zero Z-fighting
@@ -72,8 +72,9 @@ class SidewalkJointConfig:
     submerge_depth_m: float = 0.08       # Foundation skirt drop (-8 cm)
     min_sidewalk_width_m: float = 0.35   # Minimum clamped width on narrow islands/medians
     smooth_iters: int = 8                # Smooths staircase noise without pulling off tight asphalt corners
-    cluster_radius_m: float = 55.0       # Spatial clustering radius for local rasters
-    cluster_margin_m: float = 14.0       # Extra bbox padding around each cluster
+    cluster_radius_m: float = 60.0       # Spatial clustering radius for local rasters
+    cluster_margin_m: float = 22.0       # Extra bbox padding around each cluster
+    water_clearance_m: float = 0.45      # River/water setback margin so joints never overhang water
 
 
 @dataclass
@@ -505,6 +506,7 @@ def extract_sidewalk_joint_arcs(
     config: SidewalkJointConfig | None = None,
     cycleways: list[Any] | None = None,
     region_bbox: tuple[float, float, float, float] | None = None,
+    water_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
 ) -> tuple[list[SidewalkJointArc], dict[str, Any]]:
     """
     Computes continuous sidewalk joint arcs across all intersections, junctions,
@@ -550,6 +552,21 @@ def extract_sidewalk_joint_arcs(
         for gx in range(int(math.floor(bb[0] / cell_sz)), int(math.floor(bb[2] / cell_sz)) + 1):
             for gy in range(int(math.floor(bb[1] / cell_sz)), int(math.floor(bb[3] / cell_sz)) + 1):
                 sw_grid[(gx, gy)].append(idx)
+
+    water_polys_indexed: list[tuple[tuple[float, float, float, float], list[tuple[float, float]]]] = []
+    water_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    if water_polygons:
+        for poly in water_polygons:
+            if not poly or len(poly) < 3:
+                continue
+            xs_w = [float(p[0]) for p in poly]
+            ys_w = [float(p[1]) for p in poly]
+            bb_w = (min(xs_w), min(ys_w), max(xs_w), max(ys_w))
+            w_idx = len(water_polys_indexed)
+            water_polys_indexed.append((bb_w, [(float(p[0]), float(p[1])) for p in poly]))
+            for gx in range(int(math.floor(bb_w[0] / cell_sz)), int(math.floor(bb_w[2] / cell_sz)) + 1):
+                for gy in range(int(math.floor(bb_w[1] / cell_sz)), int(math.floor(bb_w[3] / cell_sz)) + 1):
+                    water_grid[(gx, gy)].append(w_idx)
 
     clusters = _cluster_endpoints(open_eps, radius_m=config.cluster_radius_m)
     res = config.res_m
@@ -609,6 +626,8 @@ def extract_sidewalk_joint_arcs(
         mask_asphalt = np.zeros((H, W), dtype=np.uint8)
         mask_drv_raw = np.zeros((H, W), dtype=np.uint8)
         mask_sw = np.zeros((H, W), dtype=np.uint8)
+        mask_vexit = np.zeros((H, W), dtype=np.uint8)
+        mask_water = np.zeros((H, W), dtype=np.uint8)
 
         # Gather overlapping ribbons from spatial grid
         gx0, gx1 = int(math.floor(x0 / cell_sz)), int(math.floor(x1 / cell_sz))
@@ -643,6 +662,7 @@ def extract_sidewalk_joint_arcs(
                         dtype=np.int32,
                     )
                     cv2.fillConvexPoly(mask_asphalt, poly, 1)
+                    cv2.fillConvexPoly(mask_vexit, poly, 1)
 
         seen_s: set[int] = set()
         for gx in range(gx0, gx1 + 1):
@@ -655,6 +675,34 @@ def extract_sidewalk_joint_arcs(
                     if bb[2] < x0 or bb[0] > x1 or bb[3] < y0 or bb[1] > y1:
                         continue
                     _fill_ribbon(mask_sw, strip, x0, y0)
+
+        if water_polys_indexed:
+            seen_w: set[int] = set()
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    for idx in water_grid.get((gx, gy), ()):
+                        if idx in seen_w:
+                            continue
+                        seen_w.add(idx)
+                        bb, poly_w = water_polys_indexed[idx]
+                        if bb[2] < x0 or bb[0] > x1 or bb[3] < y0 or bb[1] > y1:
+                            continue
+                        poly = np.array(
+                            [[int(round((px - x0) / res)), int(round((py - y0) / res))] for px, py in poly_w],
+                            dtype=np.int32,
+                        )
+                        cv2.fillPoly(mask_water, [poly], 1)
+            if mask_water.any() and config.water_clearance_m > 0.0:
+                w_rad = max(1, int(round(config.water_clearance_m / res)))
+                w_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * w_rad + 1, 2 * w_rad + 1))
+                mask_water = cv2.dilate(mask_water, w_k)
+
+        # Dilate virtual-exit mask slightly so contour walks hugging a phantom dead-end
+        # exit corridor (e.g. riverside dead-end stubs or disconnected arms) are cleanly
+        # detected and rejected instead of generating 20-40 m hanging U-turn peninsulas.
+        if mask_vexit.any():
+            ve_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            mask_vexit = cv2.dilate(mask_vexit, ve_k)
 
         # Seal sub-35cm numerical cracks between adjacent lanes
         mask_asphalt = cv2.morphologyEx(mask_asphalt, cv2.MORPH_CLOSE, close_k)
@@ -814,6 +862,19 @@ def extract_sidewalk_joint_arcs(
                     rejected_stats["too_long"] += 1
                     continue
 
+                # Reject arcs that trace around a phantom virtual-exit dead-end corridor
+                # (eliminates 20-40 m hanging U-turn peninsulas at riverside stubs & disconnected arms).
+                if len(raw_arc) >= 3 and mask_vexit.any():
+                    ve_hits = 0
+                    for px, py in raw_arc[1:-1]:
+                        ix = int(round((px - x0) / res))
+                        iy = int(round((py - y0) / res))
+                        if 0 <= ix < W and 0 <= iy < H and mask_vexit[iy, ix] > 0:
+                            ve_hits += 1
+                    if ve_hits >= 4 or (ve_hits / max(len(raw_arc) - 2, 1)) >= 0.15:
+                        rejected_stats["virtual_exit_loop"] += 1
+                        continue
+
                 # Reject arcs that walk along an ALREADY existing corridor sidewalk
                 if len(raw_arc) >= 3:
                     sw_overlap = 0
@@ -842,17 +903,77 @@ def extract_sidewalk_joint_arcs(
                 b_in_drv = 0 <= ix_b < W and 0 <= iy_b < H and mask_drv_core[iy_b, ix_b] > 0
                 end_c = raw_arc[-1] if b_in_drv else (ep_b.cx, ep_b.cy)
 
-                trimmed = [
-                    p for p in raw_arc
-                    if math.hypot(p[0] - start_c[0], p[1] - start_c[1]) > 0.45
-                    and math.hypot(p[0] - end_c[0], p[1] - end_c[1]) > 0.45
-                ]
-                curb_raw = [start_c] + trimmed + [end_c]
-                curb_dense = _resample_polyline(curb_raw, step=config.sample_step_m)
-                curb_smooth = _smooth_and_clamp_curb(
-                    curb_dense, mask_asphalt, x0, y0, res, iters=config.smooth_iters
-                )
-                curb_final = _resample_polyline(curb_smooth, step=config.sample_step_m)
+                # Detect collinear stepped corridor transitions where a 2-4 m missing-sidewalk sliver
+                # creates a deep rectangular notch in mask_asphalt (e.g., Unter den Linden Road 1445/1406).
+                # Replace the >120 deg / >1.35x detour inward hairpin with a direct cubic Hermite S-step!
+                chord_len = math.hypot(end_c[0] - start_c[0], end_c[1] - start_c[1])
+                n_dot_eps = ep_a.nx * ep_b.nx + ep_a.ny * ep_b.ny
+                raw_turn_deg = 0.0
+                for ti in range(1, len(raw_arc) - 1):
+                    v1x = raw_arc[ti][0] - raw_arc[ti - 1][0]
+                    v1y = raw_arc[ti][1] - raw_arc[ti - 1][1]
+                    v2x = raw_arc[ti + 1][0] - raw_arc[ti][0]
+                    v2y = raw_arc[ti + 1][1] - raw_arc[ti][1]
+                    l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                    if l1 > 1e-4 and l2 > 1e-4:
+                        dt = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                        raw_turn_deg += math.degrees(math.acos(dt))
+
+                detour_ratio = arc_len / max(chord_len, 0.1)
+                used_direct_s_step = False
+                if (
+                    n_dot_eps > 0.85
+                    and 0.4 <= chord_len <= 12.0
+                    and (detour_ratio > 1.35 or raw_turn_deg > 120.0)
+                ):
+                    # Direct cubic Hermite S-curve from start_c (tangent ep_a.t) to end_c (tangent -ep_b.t)
+                    n_h = max(6, int(math.ceil(chord_len / max(config.sample_step_m, 0.25))))
+                    t_mag = 0.45 * chord_len
+                    m0x, m0y = ep_a.tx * t_mag, ep_a.ty * t_mag
+                    m1x, m1y = -ep_b.tx * t_mag, -ep_b.ty * t_mag
+                    s_curve: list[tuple[float, float]] = []
+                    for hi in range(n_h + 1):
+                        u = hi / n_h
+                        u2 = u * u
+                        u3 = u2 * u
+                        h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+                        h10 = u3 - 2.0 * u2 + u
+                        h01 = -2.0 * u3 + 3.0 * u2
+                        h11 = u3 - u2
+                        s_curve.append((
+                            h00 * start_c[0] + h10 * m0x + h01 * end_c[0] + h11 * m1x,
+                            h00 * start_c[1] + h10 * m0y + h01 * end_c[1] + h11 * m1y,
+                        ))
+                    curb_final = _resample_polyline(s_curve, step=config.sample_step_m)
+                    used_direct_s_step = True
+                elif detour_ratio > 2.6 and raw_turn_deg > 240.0:
+                    # Reject pathological U-turn hairpin loops
+                    rejected_stats["hairpin_loop"] += 1
+                    continue
+                else:
+                    trimmed = [
+                        p for p in raw_arc
+                        if math.hypot(p[0] - start_c[0], p[1] - start_c[1]) > 0.45
+                        and math.hypot(p[0] - end_c[0], p[1] - end_c[1]) > 0.45
+                    ]
+                    curb_raw = [start_c] + trimmed + [end_c]
+                    curb_dense = _resample_polyline(curb_raw, step=config.sample_step_m)
+                    curb_smooth = _smooth_and_clamp_curb(
+                        curb_dense, mask_asphalt, x0, y0, res, iters=config.smooth_iters
+                    )
+                    curb_final = _resample_polyline(curb_smooth, step=config.sample_step_m)
+
+                # Reject joints whose curb walks over water polygons
+                if mask_water.any() and len(curb_final) >= 2:
+                    w_hits = 0
+                    for px, py in curb_final:
+                        ix = int(round((px - x0) / res))
+                        iy = int(round((py - y0) / res))
+                        if 0 <= ix < W and 0 <= iy < H and mask_water[iy, ix] > 0:
+                            w_hits += 1
+                    if (w_hits / len(curb_final)) >= 0.15:
+                        rejected_stats["over_water"] += 1
+                        continue
 
                 # Hard driving-lane safety gate: NEVER allow any interior curb vertex inside driving core
                 hits_drv = False
@@ -933,24 +1054,58 @@ def extract_sidewalk_joint_arcs(
                             if d_hit_b < w_safe:
                                 w_safe = d_hit_b
 
-                    # Step outward in 0.15 m increments; stop before hitting opposing asphalt or existing sidewalk
+                    # Step outward in 0.15 m increments; stop before hitting opposing asphalt,
+                    # existing sidewalk, or river/water polygons (global water clipping)
                     steps_r = int(math.ceil(w_safe / res))
-                    for sr in range(2, steps_r + 1):
+                    for sr in range(1, steps_r + 1):
                         dist_r = min(w_safe, sr * res)
                         qx = cx_i + dist_r * out_x
                         qy = cy_i + dist_r * out_y
                         ix = int(round((qx - x0) / res))
                         iy = int(round((qy - y0) / res))
                         if 0 <= ix < W and 0 <= iy < H:
-                            if mask_asphalt[iy, ix] > 0:
+                            if mask_water[iy, ix] > 0:
+                                w_safe = max(0.05, dist_r - res)
+                                break
+                            if sr >= 2 and mask_asphalt[iy, ix] > 0:
                                 w_safe = max(config.min_sidewalk_width_m, dist_r - 0.25)
                                 break
-                            if mask_sw[iy, ix] > 0:
+                            if sr >= 2 and mask_sw[iy, ix] > 0:
                                 w_safe = max(0.15, dist_r - res)
                                 break
                     outer_pts.append((cx_i + w_safe * out_x, cy_i + w_safe * out_y))
 
                 outer_pts = _remove_outer_bowties(curb_final, outer_pts)
+
+                # Clamp endpoint outer vertices too if they would fall inside water
+                if mask_water.any():
+                    for oi in range(len(outer_pts)):
+                        opx, opy = outer_pts[oi]
+                        ix = int(round((opx - x0) / res))
+                        iy = int(round((opy - y0) / res))
+                        if 0 <= ix < W and 0 <= iy < H and mask_water[iy, ix] > 0:
+                            cpx, cpy = curb_final[oi]
+                            dx_o, dy_o = opx - cpx, opy - cpy
+                            d_len = math.hypot(dx_o, dy_o)
+                            if d_len > 1e-4:
+                                ux, uy = dx_o / d_len, dy_o / d_len
+                                safe_d = 0.0
+                                for step_k in range(1, int(math.ceil(d_len / res)) + 1):
+                                    td = min(d_len, step_k * res)
+                                    tix = int(round((cpx + td * ux - x0) / res))
+                                    tiy = int(round((cpy + td * uy - y0) / res))
+                                    if 0 <= tix < W and 0 <= tiy < H and mask_water[tiy, tix] > 0:
+                                        break
+                                    safe_d = td
+                                outer_pts[oi] = (cpx + safe_d * ux, cpy + safe_d * uy)
+                    # Reject degenerate water-pinched slivers
+                    avg_w = sum(
+                        math.hypot(outer_pts[i][0] - curb_final[i][0], outer_pts[i][1] - curb_final[i][1])
+                        for i in range(len(curb_final))
+                    ) / max(len(curb_final), 1)
+                    if avg_w < 0.20:
+                        rejected_stats["over_water"] += 1
+                        continue
 
                 # Verify outer edge also stays completely off driving lane cores
                 outer_hits_drv = False
@@ -1085,18 +1240,28 @@ def _simplify_joint_arc(
 def build_sidewalk_joints_geometry(
     arcs: Sequence[SidewalkJointArc],
     config: SidewalkJointConfig | None = None,
+    split_curbs: bool = True,
 ) -> dict[str, Any]:
     """
     Builds watertight UE CW-wound 3D meshes for sidewalk joint decks + inner curbs + skirts.
     Uses adaptive arc simplification and shared-vertex quad strips for compact geometry.
+
+    When ``split_curbs=True`` (default), returns top deck + outer skirt in the top-level
+    ``vertices/triangles/normals/uvs`` (for ``MI_Sidewalk_Apartment``) and the beveled inner
+    curb + drainage gutter in ``curbs`` (for ``MI_Curb_01``), matching corridor sidewalks 1:1.
     """
     if config is None:
         config = SidewalkJointConfig()
 
-    all_verts: list[tuple[float, float, float]] = []
-    all_tris: list[tuple[int, int, int]] = []
-    all_norms: list[tuple[float, float, float]] = []
-    all_uvs: list[tuple[float, float]] = []
+    deck_verts: list[tuple[float, float, float]] = []
+    deck_tris: list[tuple[int, int, int]] = []
+    deck_norms: list[tuple[float, float, float]] = []
+    deck_uvs: list[tuple[float, float]] = []
+
+    curb_verts: list[tuple[float, float, float]] = []
+    curb_tris: list[tuple[int, int, int]] = []
+    curb_norms: list[tuple[float, float, float]] = []
+    curb_uvs: list[tuple[float, float]] = []
 
     z_deck = config.deck_elevation_m
     z_curb = config.curb_elevation_m
@@ -1106,12 +1271,14 @@ def build_sidewalk_joints_geometry(
     W_gut = config.gutter_width_m
 
     def _emit_oriented_tri_idx(
+        v_buf: list[tuple[float, float, float]],
+        t_buf: list[tuple[int, int, int]],
         ia: int,
         ib: int,
         ic: int,
         norm: tuple[float, float, float],
     ) -> None:
-        a, b, c = all_verts[ia], all_verts[ib], all_verts[ic]
+        a, b, c = v_buf[ia], v_buf[ib], v_buf[ic]
         # UE CW front-face normal for (a, b, c) is Cross(c - a, b - a)
         e1x, e1y, e1z = c[0] - a[0], c[1] - a[1], c[2] - a[2]
         e2x, e2y, e2z = b[0] - a[0], b[1] - a[1], b[2] - a[2]
@@ -1121,11 +1288,15 @@ def build_sidewalk_joints_geometry(
         if (fx * fx + fy * fy + fz * fz) < 1e-10:
             return
         if (fx * norm[0] + fy * norm[1] + fz * norm[2]) >= 0.0:
-            all_tris.append((ia, ib, ic))
+            t_buf.append((ia, ib, ic))
         else:
-            all_tris.append((ia, ic, ib))
+            t_buf.append((ia, ic, ib))
 
     def _append_oriented_strip(
+        v_buf: list[tuple[float, float, float]],
+        t_buf: list[tuple[int, int, int]],
+        n_buf: list[tuple[float, float, float]],
+        uv_buf: list[tuple[float, float]],
         edge_a: list[tuple[float, float, float]],
         edge_b: list[tuple[float, float, float]],
         norms: list[tuple[float, float, float]],
@@ -1135,14 +1306,14 @@ def build_sidewalk_joints_geometry(
         m = len(edge_a)
         if m < 2:
             return
-        base_idx = len(all_verts)
+        base_idx = len(v_buf)
         for i in range(m):
-            all_verts.append(edge_a[i])
-            all_verts.append(edge_b[i])
-            all_norms.append(norms[i])
-            all_norms.append(norms[i])
-            all_uvs.append(uv_a[i])
-            all_uvs.append(uv_b[i])
+            v_buf.append(edge_a[i])
+            v_buf.append(edge_b[i])
+            n_buf.append(norms[i])
+            n_buf.append(norms[i])
+            uv_buf.append(uv_a[i])
+            uv_buf.append(uv_b[i])
         for i in range(m - 1):
             i0 = base_idx + 2 * i      # a0
             i1 = base_idx + 2 * i + 1  # b0
@@ -1154,8 +1325,14 @@ def build_sidewalk_joints_geometry(
                 norms[i][2] + norms[i + 1][2],
             )
             # Independently orient each triangle so pinched corners never flip!
-            _emit_oriented_tri_idx(i0, i1, i2, n_mid)
-            _emit_oriented_tri_idx(i0, i2, i3, n_mid)
+            _emit_oriented_tri_idx(v_buf, t_buf, i0, i1, i2, n_mid)
+            _emit_oriented_tri_idx(v_buf, t_buf, i0, i2, i3, n_mid)
+
+    # Target buffers for curb strips (separate layer when split_curbs=True)
+    cv_buf = curb_verts if split_curbs else deck_verts
+    ct_buf = curb_tris if split_curbs else deck_tris
+    cn_buf = curb_norms if split_curbs else deck_norms
+    cuv_buf = curb_uvs if split_curbs else deck_uvs
 
     for raw_arc in arcs:
         if len(raw_arc.curb_pts) < 2:
@@ -1204,47 +1381,59 @@ def build_sidewalk_joints_geometry(
             widths.append(math.hypot(ox - cx, oy - cy))
 
         up_norms = [(0.0, 0.0, 1.0)] * m
-        # 1. Walkable Top Sidewalk Deck
+        # 1. Walkable Top Sidewalk Deck (MI_Sidewalk_Apartment tiled pavement)
         _append_oriented_strip(
+            deck_verts, deck_tris, deck_norms, deck_uvs,
             ct_pts, ot_pts, up_norms,
             [(s * 0.5, 0.0) for s in s_vals],
             [(s_vals[i] * 0.5, widths[i] * 0.5) for i in range(m)],
         )
-        # 2. Inner 45-degree Curb Chamfer
+        # 2. Inner 45-degree Curb Chamfer (MI_Curb_01 granite curb)
         _append_oriented_strip(
+            cv_buf, ct_buf, cn_buf, cuv_buf,
             cb_pts, ct_pts, cham_norms,
             [(s * 2.0, 0.0) for s in s_vals],
             [(s * 2.0, 0.2) for s in s_vals],
         )
         # 3. Inner Vertical Curb Face
         _append_oriented_strip(
+            cv_buf, ct_buf, cn_buf, cuv_buf,
             gi_pts, cb_pts, in_norms,
             [(s * 2.0, 0.0) for s in s_vals],
             [(s * 2.0, 0.8) for s in s_vals],
         )
         # 4. Inner Gutter Channel + Submerged Drop
         _append_oriented_strip(
+            cv_buf, ct_buf, cn_buf, cuv_buf,
             go_pts, gi_pts, up_norms,
             [(s * 2.0, 0.0) for s in s_vals],
             [(s * 2.0, 0.5) for s in s_vals],
         )
         _append_oriented_strip(
+            cv_buf, ct_buf, cn_buf, cuv_buf,
             gd_pts, go_pts, in_norms,
             [(s * 2.0, 0.0) for s in s_vals],
             [(s * 2.0, 0.2) for s in s_vals],
         )
-        # 5. Outer Vertical Skirt Drop
+        # 5. Outer Vertical Skirt Drop (sidewalk outer foundation skirt)
         _append_oriented_strip(
+            deck_verts, deck_tris, deck_norms, deck_uvs,
             ob_pts, ot_pts, out_norms,
             [(s * 1.0, 0.0) for s in s_vals],
             [(s * 1.0, 0.5) for s in s_vals],
         )
 
     return {
-        "vertices": all_verts,
-        "triangles": all_tris,
-        "normals": all_norms,
-        "uvs": all_uvs,
+        "vertices": deck_verts,
+        "triangles": deck_tris,
+        "normals": deck_norms,
+        "uvs": deck_uvs,
+        "curbs": {
+            "vertices": curb_verts,
+            "triangles": curb_tris,
+            "normals": curb_norms,
+            "uvs": curb_uvs,
+        },
     }
 
 
@@ -1254,6 +1443,8 @@ def generate_sidewalk_joints_mesh(
     output_cmesh_path: Path | None = None,
     config: SidewalkJointConfig | None = None,
     cycleways: list[Any] | None = None,
+    water_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
+    output_curbs_cmesh_path: Path | None = None,
 ) -> dict[str, Any]:
     """End-to-end sidewalk joint extractor, 3D mesh builder, and optional .cmesh writer."""
     if config is None:
@@ -1263,8 +1454,9 @@ def generate_sidewalk_joints_mesh(
         xodr_xml_content=xodr_xml_content,
         config=config,
         cycleways=cycleways,
+        water_polygons=water_polygons,
     )
-    geom = build_sidewalk_joints_geometry(arcs, config=config)
+    geom = build_sidewalk_joints_geometry(arcs, config=config, split_curbs=True)
     geom["arcs"] = arcs
     geom["metrics"] = metrics
 
@@ -1276,6 +1468,17 @@ def generate_sidewalk_joints_mesh(
             triangles=geom["triangles"],
             normals=geom["normals"],
             uvs=geom["uvs"],
+        )
+
+    curbs_g = geom.get("curbs")
+    if output_curbs_cmesh_path is not None and write_cmesh_file is not None and curbs_g and curbs_g["vertices"]:
+        output_curbs_cmesh_path.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(
+            output_curbs_cmesh_path,
+            vertices=curbs_g["vertices"],
+            triangles=curbs_g["triangles"],
+            normals=curbs_g["normals"],
+            uvs=curbs_g["uvs"],
         )
 
     return geom

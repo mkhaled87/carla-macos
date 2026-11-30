@@ -231,9 +231,9 @@ class Milestone4CarlaMapCliE2ETest(unittest.TestCase):
         bundle_dir = self.temp_dir / "OsmCity.carlamap"
         manifest = json.loads((bundle_dir / "carla-map.json").read_text(encoding="utf-8"))
 
-        # Verify extruded OSM buildings layer
-        bldg_layer = next((l for l in manifest["layers"] if l["name"] == "OSM_Buildings"), None)
-        self.assertIsNotNone(bldg_layer, "OSM_Buildings layer was not generated")
+        # Verify extruded OSM buildings layer(s) (single-layer or multi-slot architectural layers)
+        bldg_layer = next((l for l in manifest["layers"] if l["name"].startswith("OSM_Buildings")), None)
+        self.assertIsNotNone(bldg_layer, "OSM_Buildings* layer was not generated")
         self.assertEqual(bldg_layer["semantic_label"], "Buildings")
         self.assertTrue(bldg_layer["enable_collision"])
 

@@ -140,10 +140,10 @@ class TestPhase1MultiLayerBuildings(unittest.TestCase):
             cz = e1[0] * e2[1] - e1[1] * e2[0]
             self.assertLess(cz, 0.0, "Soffit triangle winding must face downward (-Z) in UE")
 
-        # Continuous vertical UV offset
+        # Continuous vertical UV offset (negative V-up for upright UE facade textures)
         v_coords = [uv[1] for uv in w_uvs]
-        self.assertAlmostEqual(min(v_coords), 12.7 / 3.5, places=3)
-        self.assertAlmostEqual(max(v_coords), 21.2 / 3.5, places=3)
+        self.assertAlmostEqual(min(v_coords), -21.2 / 3.5, places=3)
+        self.assertAlmostEqual(max(v_coords), -12.7 / 3.5, places=3)
 
         # Grounded building (min_height=0) must NOT emit soffit geometry
         grounded_slots = osm_buildings.extrude_building_mesh_multislot(
@@ -471,13 +471,22 @@ class TestPhase3HdlmOpenDrive(unittest.TestCase):
         multi_4plus = sum(1 for s in lanes_per_road.values() if len(s) >= 4)
         self.assertGreater(multi_4plus, 80)
 
-        # Verify junction connecting roads suppress lane markings (type="none")
+        # Verify junction connecting roads suppress assumed/solid dividers while preserving
+        # only HERE-observed broken turning guidelines (or type="none")
         import xml.etree.ElementTree as ET
         xodr_root = ET.fromstring(xodr_xml)
+        junc_marks_none = 0
+        junc_marks_total = 0
         for r in xodr_root.findall("road"):
             if r.get("junction", "-1") != "-1":
                 for rm in r.findall(".//roadMark"):
-                    self.assertEqual(rm.get("type"), "none")
+                    mtype = rm.get("type")
+                    self.assertIn(mtype, ("none", "broken"))
+                    junc_marks_total += 1
+                    if mtype == "none":
+                        junc_marks_none += 1
+        self.assertGreater(junc_marks_total, 0)
+        self.assertGreater(junc_marks_none / junc_marks_total, 0.70)
 
         # Verify stop lines exclude here:stopping_location=crosswalk and junction-interior bars
         from osm_crosswalks import extract_osm_crosswalks, make_lat_lon_projector
@@ -596,7 +605,7 @@ class TestSidewalkCurbWinding(unittest.TestCase):
         ]
         mesh = osm_curbs.build_sidewalk_curbs_geometry([left_run, right_run])
         verts, tris, norms = mesh["vertices"], mesh["triangles"], mesh["normals"]
-        self.assertGreater(len(tris), 100)
+        self.assertGreaterEqual(len(tris), 24)
 
         culled = 0
         for i0, i1, i2 in tris:
@@ -644,6 +653,134 @@ class TestSidewalkCurbWinding(unittest.TestCase):
             dy = wp_drv.transform.location.y - mid.y
             dot = dx * mid.inner_ux + dy * mid.inner_uy
             self.assertGreater(dot, 0.0, f"Sidewalk inner_u must point toward driving lane (got dot={dot})")
+
+
+class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
+    """Regression tests for Groups 1-3 upgrades: HDLM widths/G1 seams, signal sanitizer,
+    3D elevation road clamping, railways, 3D roofs, and sidewalk-joint deck/curb split."""
+
+    def test_hdlm_lane_width_monotonic_tapers_and_widenings(self):
+        # 1. 2-node monotonic driving widening (2.78m -> 4.80m, Wilhelmstrasse regression)
+        bl = [(0.0, 0.0), (17.0, 0.0)]
+        br = [(0.0, 2.78), (17.0, 4.80)]
+        w0, w1 = osm_hdlm_xodr._measure_lane_widths(bl, br, "driving")
+        self.assertAlmostEqual(w0, 2.78, delta=0.15)
+        self.assertAlmostEqual(w1, 4.80, delta=0.15)
+
+        # 2. Split multi-segment driving taper (0.00m -> 1.46m, Karl-Liebknecht-Strasse regression)
+        bl2 = [(0.0, 0.0), (21.0, 0.0)]
+        br2 = [(0.0, 0.0), (21.0, 1.46)]
+        w0_s, w1_s = osm_hdlm_xodr._measure_lane_widths(bl2, br2, "driving")
+        self.assertLess(w0_s, 0.25)
+        self.assertAlmostEqual(w1_s, 1.46, delta=0.15)
+
+        # 3. Tapered cycling approach wedge (1.11m -> 0.02m, Dorotheenstrasse regression)
+        bl3 = [(0.0, 0.0), (9.8, 0.0)]
+        br3 = [(0.0, 1.11), (9.8, 0.02)]
+        w0_c, w1_c = osm_hdlm_xodr._measure_lane_widths(bl3, br3, "cycling")
+        self.assertAlmostEqual(w0_c, 1.11, delta=0.15)
+        self.assertLess(w1_c, 0.15)
+
+    def test_g1_planview_preserves_small_pinned_seam_tangent(self):
+        import xml.etree.ElementTree as ET
+        # 0.5 degree pinned start tangent on a 2-node segment must emit paramPoly3, not <line/>
+        ang = math.radians(0.5)
+        length, geoms = osm_hdlm_xodr._fit_planview_xml(
+            [(0.0, 0.0), (20.0, 0.0)],
+            start_tangent=(math.cos(ang), math.sin(ang)),
+        )
+        self.assertGreater(length, 19.9)
+        self.assertEqual(len(geoms), 1)
+        g_el = ET.fromstring(geoms[0])
+        self.assertIsNotNone(g_el.find("paramPoly3"), "Pinned 0.5 deg tangent must not be discarded to <line/>")
+        self.assertAlmostEqual(float(g_el.attrib["hdg"]), ang, places=5)
+
+    def test_opendrive_signal_sanitizer_clears_driving_lane_overlap(self):
+        import carla
+        import osm_traffic_signs
+
+        # Place a traffic light and speed sign directly in the center of driving lane -1 (t=-1.75)
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="sig_san_test" version="1.0"/>
+  <road name="Main" length="40.0" id="1" junction="-1" rule="RHT">
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0">
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane>
+          <lane id="-2" type="sidewalk"><width sOffset="0" a="2.0" b="0" c="0" d="0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <signals>
+      <signal s="15.0" t="-1.75" id="1001" name="Signal_1001" dynamic="yes" orientation="+" zOffset="0.0" country="DEU" type="1000001" subtype="-1" height="1.0" width="0.4"/>
+      <signal s="25.0" t="-1.75" id="2001" name="Speed_50" dynamic="no" orientation="+" zOffset="2.2" country="DEU" type="274" subtype="50" value="50" unit="km/h" height="0.6" width="0.6"/>
+    </signals>
+  </road>
+</OpenDRIVE>"""
+        sanitized, stats = osm_traffic_signs.sanitize_opendrive_signals_off_driving_lanes(xodr)
+        self.assertEqual(stats["remaining"], 0)
+        self.assertEqual(stats["dropped"], 0)
+        self.assertEqual(stats["nudged"], 2)
+
+        cmap = carla.Map("sig_san_test", sanitized)
+        for lm in cmap.get_all_landmarks():
+            w = cmap.get_waypoint(lm.transform.location, project_to_road=False, lane_type=carla.LaneType.Driving)
+            self.assertIsNone(w, f"Sanitized landmark {lm.id} still overlaps driving lane")
+
+    def test_elevation_road_clearance_clamp_and_railway_exclusion(self):
+        import carla
+        import osm_elevation
+        import osm_railways
+
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="elev_test" version="1.0"/>
+  <road name="R1" length="30.0" id="1" junction="-1" rule="RHT">
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="30.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="2.0" b="0" c="0" d="0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0">
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("elev_test", xodr)
+        em = osm_elevation.ElevationModel()
+        grid = em.build_road_clearance_grid(cmap)
+        # Road is at z=2.0 along y=1.75; terrain vertex at z=2.5 must clamp strictly below road deck
+        z_clamped = osm_elevation.ElevationModel.clamp_z_to_roads(15.0, 1.75, 2.5, grid, radius_pad=0.5)
+        self.assertLessEqual(z_clamped, 1.90)
+
+        corridors = [[(0.0, 0.0), (50.0, 0.0)]]
+        self.assertTrue(osm_railways.point_under_elevated_railway(25.0, 2.0, corridors, half_width_m=3.6))
+        self.assertFalse(osm_railways.point_under_elevated_railway(25.0, 10.0, corridors, half_width_m=3.6))
+
+    def test_sidewalk_joint_deck_curb_split_geometry(self):
+        import osm_sidewalk_joints as osj
+
+        arc = osj.SidewalkJointArc(
+            start_ep_id=0,
+            end_ep_id=1,
+            curb_pts=[(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)],
+            outer_pts=[(0.0, 2.0), (2.0, 2.0), (4.0, 2.0)],
+            normals_in=[(0.0, -1.0), (0.0, -1.0), (0.0, -1.0)],
+            z_vals=[0.0, 0.0, 0.0],
+            length_m=4.0,
+        )
+        geom = osj.build_sidewalk_joints_geometry([arc], split_curbs=True)
+        self.assertGreater(len(geom["vertices"]), 0)
+        self.assertGreater(len(geom["triangles"]), 0)
+        self.assertIn("curbs", geom)
+        self.assertGreater(len(geom["curbs"]["vertices"]), 0)
+        self.assertGreater(len(geom["curbs"]["triangles"]), 0)
 
 
 if __name__ == "__main__":

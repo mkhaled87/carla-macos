@@ -1183,7 +1183,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     t_entry["material_params"] = dict(t_layer["material_params"])
                 layers.append(t_entry)
 
-                if cat_name in ("plaza", "walkways", "unpaved_walkways", "grass", "subbase"):
+                if cat_name in ("plaza", "walkways", "unpaved_walkways", "grass"):
                     mat_tag = "sidewalk" if cat_name in ("plaza", "walkways", "unpaved_walkways") else "grass"
                     walkable_surfaces.append((t_verts, t_tris, mat_tag))
 
@@ -1792,7 +1792,6 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "material_preset": curb_mat,
                     "enable_collision": False,
                 })
-                walkable_surfaces.append((curb_geom["vertices"], curb_geom["triangles"]))
 
                 placements_dir = bundle_dir / "Placements"
                 placements_dir.mkdir(parents=True, exist_ok=True)
@@ -1806,6 +1805,92 @@ def cmd_build(args: argparse.Namespace) -> int:
                 print(f"[carla-map] Generated {tot_c_runs} 3D sidewalk curb sections ({tot_c_len:.1f}m total, {len(curb_geom['vertices'])} verts).")
         except Exception as exc:
             print(f"[carla-map] Warning: Sidewalk curbs processing notice: {exc}")
+
+    # -------------------------------------------------------------------------
+    # 5.6b Continuous Sidewalk Joints (Deck + Curb) & Junction Asphalt Fill
+    # -------------------------------------------------------------------------
+    osm_joints_cfg = recipe_dict.get("osm_sidewalk_joints", {"enabled": True})
+    if osm_joints_cfg.get("enabled", True) and carla_map is not None:
+        try:
+            try:
+                from Util.MapBuilder.osm_sidewalk_joints import (
+                    SidewalkJointConfig,
+                    generate_junction_fill_mesh,
+                    generate_sidewalk_joints_mesh,
+                )
+            except ImportError:
+                from osm_sidewalk_joints import (  # type: ignore
+                    SidewalkJointConfig,
+                    generate_junction_fill_mesh,
+                    generate_sidewalk_joints_mesh,
+                )
+
+            water_polys_xy: list[list[tuple[float, float]]] = []
+            if osm_path:
+                try:
+                    t_polys_for_sw = extract_osm_terrain_polygons(osm_path)
+                    for tp in t_polys_for_sw:
+                        if getattr(tp, "category", "") == "water" and len(tp.outer_nodes) >= 3:
+                            water_polys_xy.append([project_lat_lon(la, lo)[:2] for la, lo in tp.outer_nodes])
+                except Exception:
+                    pass
+
+            sj_cfg = SidewalkJointConfig()
+            sj_deck_path = bundle_dir / "Meshes" / "osm_sidewalk_joints.cmesh"
+            sj_curb_path = bundle_dir / "Meshes" / "osm_sidewalk_joint_curbs.cmesh"
+            sj_curb_mat = osm_curbs_cfg.get(
+                "material_preset", "/Game/Carla/Static/SideWalk/Curbs/MI_Curb_01.MI_Curb_01"
+            )
+            sj_res = generate_sidewalk_joints_mesh(
+                carla_map=carla_map,
+                xodr_xml_content=xodr_xml_content,
+                output_cmesh_path=sj_deck_path,
+                output_curbs_cmesh_path=sj_curb_path,
+                config=sj_cfg,
+                cycleways=cycleways if "cycleways" in locals() and cycleways else None,
+                water_polygons=water_polys_xy or None,
+            )
+            if sj_res and sj_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Sidewalk_Joints",
+                    "mesh_file": "Meshes/osm_sidewalk_joints.cmesh",
+                    "semantic_label": "Sidewalks",
+                    "material_preset": "sidewalk",
+                    "enable_collision": True,
+                })
+                walkable_surfaces.append((sj_res["vertices"], sj_res["triangles"], "sidewalk"))
+                sj_curbs = sj_res.get("curbs")
+                if sj_curbs and sj_curbs["vertices"]:
+                    layers.append({
+                        "name": "OSM_Sidewalk_Joint_Curbs",
+                        "mesh_file": "Meshes/osm_sidewalk_joint_curbs.cmesh",
+                        "semantic_label": "Sidewalks",
+                        "material_preset": sj_curb_mat,
+                        "enable_collision": False,
+                    })
+                sjm = sj_res.get("metrics", {})
+                print(
+                    f"[carla-map] Generated {sjm.get('joints', 0)} sidewalk joints "
+                    f"({sjm.get('total_joint_length_m', 0.0):.1f}m, {len(sj_res['vertices'])} deck verts)."
+                )
+
+            jf_path = bundle_dir / "Meshes" / "osm_junction_fill.cmesh"
+            jf_res = generate_junction_fill_mesh(
+                carla_map=carla_map,
+                xodr_xml_content=xodr_xml_content,
+                output_cmesh_path=jf_path,
+            )
+            if jf_res and jf_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Junction_Fill",
+                    "mesh_file": "Meshes/osm_junction_fill.cmesh",
+                    "semantic_label": "Roads",
+                    "material_preset": "road",
+                    "enable_collision": False,
+                })
+                walkable_surfaces.append((jf_res["vertices"], jf_res["triangles"], "road"))
+        except Exception as exc:
+            print(f"[carla-map] Warning: Sidewalk joints / junction fill notice: {exc}")
 
     # -------------------------------------------------------------------------
     # 5.7 Municipal Utilities, Fire Hydrants & Surface Covers (from OSM)
@@ -2291,7 +2376,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     # 8.5 Painted Lane Turn Arrows (from HERE HDLM turn:direction / OSM turn:lanes)
     # -------------------------------------------------------------------------
     osm_turn_arrows_cfg = recipe_dict.get("osm_turn_arrows", {"enabled": True})
-    if osm_path_resolved and osm_turn_arrows_cfg.get("enabled", True):
+    if osm_path and osm_turn_arrows_cfg.get("enabled", True):
         try:
             try:
                 from Util.MapBuilder.osm_road_markings import TurnArrowConfig, generate_turn_arrows_mesh
@@ -2305,7 +2390,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
             ta_cmesh_path = bundle_dir / "Meshes" / "osm_turn_arrows.cmesh"
             ta_geom = generate_turn_arrows_mesh(
-                osm_path=osm_path_resolved,
+                osm_path=osm_path,
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
                 output_cmesh_path=ta_cmesh_path,
@@ -2357,7 +2442,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             bl_res = generate_bike_lanes_meshes(
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
-                osm_path=osm_path_resolved,
+                osm_path=osm_path,
                 output_surface_cmesh_path=bl_surf_path,
                 output_stencils_cmesh_path=bl_st_path,
                 config=bl_cfg,
@@ -2397,7 +2482,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     # 8.7 Dedicated Bus Lanes ("BUS" Stencils + Breitstrich Divider)
     # -------------------------------------------------------------------------
     osm_bus_cfg = recipe_dict.get("osm_bus_lanes", {"enabled": True})
-    if osm_path_resolved and osm_bus_cfg.get("enabled", True):
+    if osm_path and osm_bus_cfg.get("enabled", True):
         try:
             try:
                 from Util.MapBuilder.osm_road_markings import BusLaneConfig, generate_bus_lanes_mesh
@@ -2407,7 +2492,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             bus_cfg = BusLaneConfig()
             bus_cmesh_path = bundle_dir / "Meshes" / "osm_bus_lane_markings.cmesh"
             bus_res = generate_bus_lanes_mesh(
-                osm_path=osm_path_resolved,
+                osm_path=osm_path,
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
                 output_cmesh_path=bus_cmesh_path,
@@ -2434,7 +2519,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     # 8.8 Non-Driving Gore & Hatched Island Markings (StVO Zeichen 298)
     # -------------------------------------------------------------------------
     osm_gore_cfg = recipe_dict.get("osm_gore_markings", {"enabled": True})
-    if osm_path_resolved and osm_gore_cfg.get("enabled", True):
+    if osm_path and osm_gore_cfg.get("enabled", True):
         try:
             try:
                 from Util.MapBuilder.osm_road_markings import GoreMarkingConfig, generate_gore_markings_mesh
@@ -2444,7 +2529,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             gore_cfg = GoreMarkingConfig()
             gore_cmesh_path = bundle_dir / "Meshes" / "osm_gore_markings.cmesh"
             gore_res = generate_gore_markings_mesh(
-                osm_path=osm_path_resolved,
+                osm_path=osm_path,
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
                 output_cmesh_path=gore_cmesh_path,
@@ -2488,7 +2573,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             med_res = generate_divided_medians_mesh(
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
-                osm_path=osm_path_resolved,
+                osm_path=osm_path,
                 output_cmesh_path=med_cmesh_path,
                 config=med_cfg,
             )
@@ -2527,10 +2612,92 @@ def cmd_build(args: argparse.Namespace) -> int:
     placements = list(recipe_dict.get("placements", []))
     if building_placements:
         placements.extend(building_placements)
+
+    prop_placements: list[dict[str, Any]] = []
     if vegetation_placements:
-        placements.extend(vegetation_placements)
+        prop_placements.extend(vegetation_placements)
     if utility_placements:
-        placements.extend(utility_placements)
+        prop_placements.extend(utility_placements)
+    if street_lamps:
+        try:
+            from Util.MapBuilder.osm_lighting import generate_lighting_hism_placements
+        except ImportError:
+            from osm_lighting import generate_lighting_hism_placements  # type: ignore
+        prop_placements.extend(generate_lighting_hism_placements(street_lamps))
+    if clutter_items:
+        try:
+            from Util.MapBuilder.osm_clutter import generate_clutter_hism_placements
+        except ImportError:
+            from osm_clutter import generate_clutter_hism_placements  # type: ignore
+        prop_placements.extend(generate_clutter_hism_placements(clutter_items))
+
+    # Universal 3D elevation-snap + strict roadway-clearance & elevated-railway guard
+    # for all HISM urban props (trees, streetlights, street furniture, hydrants).
+    if prop_placements and carla_map is not None:
+        _roadway_mask = (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Restricted
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Stop
+        )
+        _elev_rail_for_props = (
+            extract_elevated_railway_corridors(osm_path, lambda la, lo: project_lat_lon(la, lo)[:2])
+            if osm_path
+            else []
+        )
+        _filtered_props = 0
+        for grp in prop_placements:
+            ap = grp.get("asset_path", "")
+            is_veg_grp = "/Vegetation/" in ap
+            rad_chk = 0.35 if is_veg_grp else 0.25
+            rail_hw = 4.5 if is_veg_grp else 3.6
+            clean_tfs: list[dict[str, Any]] = []
+            for tf in grp.get("transforms", []):
+                loc = tf.get("location")
+                if not loc or len(loc) < 3:
+                    continue
+                px, py = float(loc[0]), float(loc[1])
+                if any(
+                    carla_map.get_waypoint(
+                        carla.Location(x=px + dx, y=py + dy, z=0.0),
+                        project_to_road=False,
+                        lane_type=_roadway_mask,
+                    ) is not None
+                    for dx, dy in ((0.0, 0.0), (rad_chk, 0.0), (-rad_chk, 0.0), (0.0, rad_chk), (0.0, -rad_chk))
+                ):
+                    _filtered_props += 1
+                    continue
+                if _elev_rail_for_props and point_under_elevated_railway(px, py, _elev_rail_for_props, half_width_m=rail_hw):
+                    _filtered_props += 1
+                    continue
+                wp_sw = carla_map.get_waypoint(
+                    carla.Location(x=px, y=py, z=0.0),
+                    project_to_road=False,
+                    lane_type=carla.LaneType.Sidewalk,
+                )
+                if wp_sw is not None:
+                    z_snap = float(wp_sw.transform.location.z) + 0.152
+                else:
+                    wp_near = carla_map.get_waypoint(
+                        carla.Location(x=px, y=py, z=0.0),
+                        project_to_road=True,
+                        lane_type=carla.LaneType.Any,
+                    )
+                    if wp_near is not None and math.hypot(px - wp_near.transform.location.x, py - wp_near.transform.location.y) <= 10.0:
+                        z_snap = float(wp_near.transform.location.z) + (0.15 if "Sidewalk" in str(wp_near.lane_type) else 0.0)
+                    elif elevation_model is not None and elevation_model.has_elevation:
+                        z_snap = float(elevation_model.sample_ground_z(px, py))
+                    else:
+                        z_snap = float(loc[2])
+                tf["location"] = [round(px, 3), round(py, 3), round(z_snap, 3)]
+                clean_tfs.append(tf)
+            grp["transforms"] = clean_tfs
+        if _filtered_props:
+            print(f"[carla-map] Filtered {_filtered_props} prop placements encroaching roadways/elevated viaducts.")
+    placements.extend([g for g in prop_placements if g.get("transforms")])
 
     # -------------------------------------------------------------------------
     # 10. Generate carla-map.json Manifest

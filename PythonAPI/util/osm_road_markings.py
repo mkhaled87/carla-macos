@@ -1051,14 +1051,39 @@ def generate_bike_lanes_meshes(
 
     bike_polys = _build_local_bike_stencil_polygons()
     root = ET.fromstring(xodr_xml)
+
+    # Pre-index junction roadway heights so junction bike lanes (Radfurten) never get buried
+    # underneath an overlapping crossing road's asphalt mesh on sloped intersections (typically
+    # 1-6 cm higher at the crossing point). Bounded to |dz| <= 0.50 m so grade-separated
+    # overpasses above a junction are never pulled into the max.
+    junc_z_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+    for wp_j in carla_map.generate_waypoints(1.5):
+        if wp_j.is_junction:
+            jl = wp_j.transform.location
+            jhw = max(1.5, 0.5 * float(wp_j.lane_width) + 0.6)
+            junc_z_grid[(int(math.floor(jl.x / 4.0)), int(math.floor(jl.y / 4.0)))].append(
+                (jl.x, jl.y, jl.z, jhw)
+            )
+
+    def _max_junction_asphalt_z(px: float, py: float, base_z: float) -> float:
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        best_z = base_z
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for jx, jy, jz, jhw in junc_z_grid.get((ix, iy), ()):
+                    if jz > best_z and (jz - base_z) <= 0.50:
+                        if (px - jx) ** 2 + (py - jy) ** 2 <= jhw * jhw:
+                            best_z = jz
+        return best_z
+
     corridor_lanes = 0
     total_len_m = 0.0
     stencils_count = 0
 
+    junction_lanes = 0
     for road in root.findall("road"):
         rid = int(road.get("id", "0"))
-        if int(road.get("junction", "-1")) != -1:
-            continue
+        is_junction = int(road.get("junction", "-1")) != -1
         length = float(road.get("length", "0.0"))
         if length < 1.5:
             continue
@@ -1066,32 +1091,42 @@ def generate_bike_lanes_meshes(
         if ls is None:
             continue
 
+        step_m = min(config.sample_step_m, 0.5) if is_junction else config.sample_step_m
+        # Tiny deterministic Z separation (<= 1.6 mm) on junction bike lanes prevents
+        # Z-fighting where turning and straight-through red Radfurten cross inside a junction,
+        # while staying strictly above asphalt (0.000 m) and below crosswalks (0.015 m).
+        z_bias = (0.0004 * (rid % 5)) if is_junction else 0.0
+
         for lane in ls.findall(".//lane"):
             if lane.get("type") != "biking":
                 continue
             lid = int(lane.get("id", "0"))
-            n_steps = max(2, int(math.ceil(length / max(config.sample_step_m, 0.25))))
+            n_steps = max(2, int(math.ceil(length / max(step_m, 0.25))))
             stations: list[tuple[float, float, float, float, float, float]] = []
             for i in range(n_steps + 1):
                 s = min(float(i) * (length / n_steps), length)
-                s_q = min(max(s, 0.02), max(0.02, length - 0.02))
+                s_q = min(max(s, 0.001), max(0.001, length - 0.001))
                 wp = carla_map.get_waypoint_xodr(rid, lid, s_q)
-                if wp is None or wp.lane_width < 0.50:
+                if wp is None or wp.lane_width < 0.12:
                     continue
                 loc = wp.transform.location
                 rad = math.radians(wp.transform.rotation.yaw)
                 rx, ry = -math.sin(rad), math.cos(rad)
-                hw = max(0.20, 0.5 * wp.lane_width - config.edge_inset_m)
+                hw = max(0.02, 0.5 * wp.lane_width - config.edge_inset_m)
+                z_base = _max_junction_asphalt_z(loc.x, loc.y, loc.z) if is_junction else loc.z
                 stations.append((
                     loc.x - hw * rx, loc.y - hw * ry,
                     loc.x + hw * rx, loc.y + hw * ry,
-                    loc.z + config.surface_z_offset_m,
+                    z_base + config.surface_z_offset_m + z_bias,
                     s,
                 ))
 
             if len(stations) < 2:
                 continue
-            corridor_lanes += 1
+            if is_junction:
+                junction_lanes += 1
+            else:
+                corridor_lanes += 1
             total_len_m += length
 
             # 1. Simplified shared-vertex tinted surface strip
@@ -1118,8 +1153,8 @@ def generate_bike_lanes_meshes(
                     surf_t.append((i0, i2, i1))
                     surf_t.append((i0, i3, i2))
 
-            # 2. Periodic StVO white bicycle stencils along corridor
-            if length < config.min_lane_length_m:
+            # 2. Periodic StVO white bicycle stencils along corridor (skip inside junctions)
+            if is_junction or length < config.min_lane_length_m:
                 continue
             # Place first stencil ~6m into the segment (or midpoint if short), then every spacing_m
             if length < 16.0:
@@ -1172,6 +1207,7 @@ def generate_bike_lanes_meshes(
         "stencils": stencils_geom,
         "metrics": {
             "corridor_lanes": corridor_lanes,
+            "junction_lanes": junction_lanes,
             "total_length_m": round(total_len_m, 1),
             "stencils_count": stencils_count,
             "surface_verts": len(surf_v),

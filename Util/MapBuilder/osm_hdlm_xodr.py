@@ -415,34 +415,84 @@ def _clamp_lane_width(raw_w: float | None, lane_type: str) -> float:
     return max(lo, min(hi, raw_w))
 
 
+def _polyline_arc_midpoint(pts: Sequence[tuple[float, float]]) -> tuple[float, float]:
+    """Returns the geometric midpoint at 50% arc length along a polyline (handles 2-node lines accurately)."""
+    if len(pts) == 1:
+        return pts[0]
+    if len(pts) == 2:
+        return (0.5 * (pts[0][0] + pts[1][0]), 0.5 * (pts[0][1] + pts[1][1]))
+    total = sum(
+        math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        for i in range(len(pts) - 1)
+    )
+    if total < 1e-6:
+        return pts[0]
+    half = 0.5 * total
+    acc = 0.0
+    for i in range(len(pts) - 1):
+        seg = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        if acc + seg >= half:
+            t = (half - acc) / max(seg, 1e-8)
+            return (
+                pts[i][0] + t * (pts[i + 1][0] - pts[i][0]),
+                pts[i][1] + t * (pts[i + 1][1] - pts[i][1]),
+            )
+        acc += seg
+    return pts[-1]
+
+
 def _measure_lane_widths(
     bnd_left: Sequence[tuple[float, float]] | None,
     bnd_right: Sequence[tuple[float, float]] | None,
     lane_type: str,
 ) -> tuple[float, float]:
     """Computes (width_start, width_end) between left and right boundary polylines,
-    preserving genuine monotonic HERE merge/diverge tapers while clamping noisy spikes."""
+    preserving genuine monotonic HERE merge/diverge tapers and widenings while clamping noisy spikes."""
     if not bnd_left or not bnd_right or len(bnd_left) < 2 or len(bnd_right) < 2:
         w = _clamp_lane_width(None, lane_type)
         return w, w
     w0 = _point_to_polyline_dist(bnd_left[0], bnd_right)
     w1 = _point_to_polyline_dist(bnd_left[-1], bnd_right)
-    wm_raw = _point_to_polyline_dist(bnd_left[len(bnd_left) // 2], bnd_right)
+    wm_raw = _point_to_polyline_dist(_polyline_arc_midpoint(bnd_left), bnd_right)
 
-    # Preserve genuine monotonic tapers in HERE HDLM (e.g., 0.1m -> 3.5m merge/diverge ramps)
-    if (
-        lane_type in DRIVABLE_HD_LANE_TYPES
-        and math.isfinite(w0) and math.isfinite(w1) and math.isfinite(wm_raw)
-        and min(w0, w1) < 2.2
-        and 2.2 <= max(w0, w1) <= 5.5
-        and (min(w0, w1) - 0.35) <= wm_raw <= (max(w0, w1) + 0.45)
-    ):
-        return (max(0.05, min(5.2, w0)), max(0.05, min(5.2, w1)))
+    is_monotonic = (
+        math.isfinite(w0)
+        and math.isfinite(w1)
+        and math.isfinite(wm_raw)
+        and (min(w0, w1) - 0.40) <= wm_raw <= (max(w0, w1) + 0.45)
+    )
 
-    # Guard against wild non-monotonic end glitches
+    # Preserve genuine monotonic tapers in HERE HDLM — including multi-segment split tapers
+    # (e.g., 0.0m -> 1.46m in LG A followed by 1.46m -> 3.01m in LG B, as on Karl-Liebknecht-Straße),
+    # 0.02m -> 1.5m tapered bike-lane approach pockets, and tapered shoulder/gore wedges.
+    if is_monotonic:
+        if (
+            lane_type in DRIVABLE_HD_LANE_TYPES
+            and min(w0, w1) < 2.2
+            and abs(w1 - w0) >= 0.40
+            and 0.50 <= max(w0, w1) <= 5.5
+        ):
+            return (max(0.05, min(5.2, w0)), max(0.05, min(5.2, w1)))
+        if (
+            lane_type == "cycling"
+            and min(w0, w1) < 1.0
+            and abs(w1 - w0) >= 0.30
+            and 0.40 <= max(w0, w1) <= 3.5
+        ):
+            return (max(0.02, min(3.0, w0)), max(0.02, min(3.0, w1)))
+        if (
+            lane_type not in DRIVABLE_HD_LANE_TYPES
+            and lane_type != "cycling"
+            and min(w0, w1) < 1.0
+            and abs(w1 - w0) >= 0.30
+            and 0.40 <= max(w0, w1) <= 4.5
+        ):
+            return (max(0.02, min(4.0, w0)), max(0.02, min(4.0, w1)))
+
+    # Guard against wild non-monotonic end glitches while preserving smooth monotonic widenings
     w0_c = _clamp_lane_width(w0, lane_type)
     w1_c = _clamp_lane_width(w1, lane_type)
-    if abs(w1_c - w0_c) > 2.0:
+    if abs(w1_c - w0_c) > 2.0 and (not is_monotonic or abs(w1_c - w0_c) > 3.5):
         wm = _clamp_lane_width(wm_raw, lane_type)
         return wm, wm
     return w0_c, w1_c
@@ -557,8 +607,10 @@ def _fit_planview_xml(
         d_start = abs(_wrap(hdg0 - chord_hdg))
         d_end = abs(_wrap(hdg1 - chord_hdg))
 
-        # Nearly straight or sharp corner (> 60 deg kink): emit clean <line/>
-        if (d_start < 0.015 and d_end < 0.015) or d_start > 1.05 or d_end > 1.05:
+        # Truly collinear (< 0.03 deg = < 5 mm at 10 m offset) or sharp corner (> 60 deg kink):
+        # emit <line/>. Keeping the straightness threshold tight (0.0005 rad instead of 0.015 rad)
+        # prevents discarding pinned G1 seam tangents and eliminates wedge cracks across lanes/sidewalks.
+        if (d_start < 0.0005 and d_end < 0.0005) or d_start > 1.05 or d_end > 1.05:
             geom_xml.append(
                 f'            <geometry s="{s_cum:.6f}" x="{x0:.6f}" y="{y0:.6f}" '
                 f'hdg="{chord_hdg:.8f}" length="{chord:.6f}"><line /></geometry>'
@@ -1308,6 +1360,51 @@ def convert_hdlm_osm_to_xodr(
             skipped_nondriving += 1
             continue
 
+        # Preserve physical lateral offsets when HERE HDLM skips an unlisted boundary
+        # between adjacent lanes (e.g., lane_2 ends at bnd_3 and lane_3 starts at bnd_4,
+        # leaving a 2-4m median/gore/turn-pocket gap). Without an explicit spacer lane,
+        # all outer driving and cycling lanes shift inward by the missing gap width.
+        if len(lane_specs) >= 2:
+            expanded_specs: list[_HdLaneSpec] = []
+            for idx_s, spec in enumerate(lane_specs):
+                expanded_specs.append(spec)
+                if idx_s + 1 < len(lane_specs):
+                    nxt = lane_specs[idx_s + 1]
+                    br_id = spec.boundary_right
+                    bl_id = nxt.boundary_left
+                    if br_id and bl_id and br_id != bl_id and br_id in bnds_enu and bl_id in bnds_enu:
+                        p_br = bnds_enu[br_id][0]
+                        p_bl = bnds_enu[bl_id][0]
+                        if len(p_br) >= 2 and len(p_bl) >= 2:
+                            gw0 = _point_to_polyline_dist(p_br[0], p_bl)
+                            gw1 = _point_to_polyline_dist(p_br[-1], p_bl)
+                            if math.isfinite(gw0) and math.isfinite(gw1) and 0.25 < max(gw0, gw1) <= 8.0:
+                                expanded_specs.append(_HdLaneSpec(
+                                    osm_way_id=f"{lgid}_gap_{br_id}_{bl_id}",
+                                    lane_index=spec.lane_index,
+                                    lane_type="boundary_gap",
+                                    odr_type="shoulder",
+                                    direction="none",
+                                    boundary_left=br_id,
+                                    boundary_right=bl_id,
+                                    successors=[],
+                                    maxspeed_kph=None,
+                                    turn_direction="",
+                                    pts_enu=[],
+                                    width_start=max(0.02, min(8.0, gw0)),
+                                    width_end=max(0.02, min(8.0, gw1)),
+                                ))
+            if len(expanded_specs) != len(lane_specs):
+                lane_specs = expanded_specs
+                bwd_indices = [
+                    idx_s for idx_s, s in enumerate(lane_specs)
+                    if s.odr_type == "driving" and s.direction == "backward"
+                ]
+                fwd_indices = [
+                    idx_s for idx_s, s in enumerate(lane_specs)
+                    if s.odr_type == "driving" and s.direction == "forward"
+                ]
+
         # Determine reference line & left/right lane split (ZERO <laneOffset> needed!)
         left_lanes: list[_HdLaneSpec] = []
         right_lanes: list[_HdLaneSpec] = []
@@ -1821,6 +1918,49 @@ def convert_hdlm_osm_to_xodr(
             if not rspec.right_lanes or rspec.right_lanes[-1].odr_type != "sidewalk":
                 rspec.add_right_sidewalk = True
 
+    # 6a-bis. Promote mis-tagged `non_driving` junction connectors that directly link
+    # a `cycling` (`biking`) lane at BOTH ends (e.g., HERE HDLM junction corner turns
+    # where the turn connector between two bike lanes was labelled `non_driving`).
+    bike_end_grid: dict[tuple[int, int], list[tuple[float, float, int]]] = defaultdict(list)
+    for rid_b, rspec_b in roads.items():
+        for ln_b in rspec_b.left_lanes + rspec_b.right_lanes:
+            if ln_b.odr_type == "biking" and len(ln_b.pts_enu) >= 2:
+                for ep in (ln_b.pts_enu[0], ln_b.pts_enu[-1]):
+                    bike_end_grid[(int(math.floor(ep[0] / 5.0)), int(math.floor(ep[1] / 5.0)))].append(
+                        (ep[0], ep[1], rid_b)
+                    )
+
+    def _touches_other_bike_lane(pt: tuple[float, float], self_rid: int, tol_m: float = 0.85) -> bool:
+        gx, gy = int(math.floor(pt[0] / 5.0)), int(math.floor(pt[1] / 5.0))
+        tol2 = tol_m * tol_m
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for bx, by, brid in bike_end_grid.get((ix, iy), ()):
+                    if brid != self_rid and (pt[0] - bx) ** 2 + (pt[1] - by) ** 2 <= tol2:
+                        return True
+        return False
+
+    promoted_junc_bike = 0
+    for rid_j, rspec_j in roads.items():
+        if rspec_j.junction_id == -1:
+            continue
+        for ln_j in rspec_j.left_lanes + rspec_j.right_lanes:
+            if ln_j.lane_type == "boundary_gap":
+                ln_j.odr_type = "none"
+                ln_j.outer_marking = "none"
+                continue
+            if (
+                ln_j.lane_type == "non_driving"
+                and ln_j.odr_type == "shoulder"
+                and len(ln_j.pts_enu) >= 2
+                and 0.50 <= max(ln_j.width_start, ln_j.width_end) <= 3.0
+                and _touches_other_bike_lane(ln_j.pts_enu[0], rid_j)
+                and _touches_other_bike_lane(ln_j.pts_enu[-1], rid_j)
+            ):
+                ln_j.lane_type = "cycling"
+                ln_j.odr_type = "biking"
+                promoted_junc_bike += 1
+
     # 6b. G1 Corridor-Seam Tangent Alignment + Category 1b & Category 3 Lane Tapers & Harmonization
     # Eliminates triangular hairline cracks at curved<->straight corridor seams, adds smooth
     # cubic S-curve tapers on abrupt corridor lane drops/starts, and harmonizes head-on
@@ -1855,33 +1995,32 @@ def convert_hdlm_osm_to_xodr(
                 continue
             corridor_pairs_seen.add(pair_key)
 
-            # (i) G1 endpoint tangent alignment (prevents triangular hairline seam cracks)
+            # (i) G1 endpoint tangent alignment (prevents triangular hairline seam cracks).
+            # Two linked corridor roads can have an exact 0 mm lane-to-lane seam while their
+            # OpenDRIVE reference lines are laterally shifted by 1-4 m whenever a leftmost lane
+            # or non-driving shoulder starts/ends at the seam (e.g., Unter den Linden). Check
+            # longitudinal gap (<= 0.60 m) and lateral shift (<= 4.5 m) rather than radial 0.40 m!
             pa = ra.ref_pts[0] if end_a == "start" else ra.ref_pts[-1]
             pb = rb.ref_pts[0] if end_b == "start" else rb.ref_pts[-1]
-            if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) <= 0.40:
-                # Tangent pointing ALONG each road's own +s direction at the touching end
-                ta_s = _unit_dir(ra.ref_pts[0], ra.ref_pts[1]) if end_a == "start" else _unit_dir(ra.ref_pts[-2], ra.ref_pts[-1])
-                tb_s = _unit_dir(rb.ref_pts[0], rb.ref_pts[1]) if end_b == "start" else _unit_dir(rb.ref_pts[-2], rb.ref_pts[-1])
+            ta_s = _unit_dir(ra.ref_pts[0], ra.ref_pts[1]) if end_a == "start" else _unit_dir(ra.ref_pts[-2], ra.ref_pts[-1])
+            tb_s = _unit_dir(rb.ref_pts[0], rb.ref_pts[1]) if end_b == "start" else _unit_dir(rb.ref_pts[-2], rb.ref_pts[-1])
+            dx_ab, dy_ab = pb[0] - pa[0], pb[1] - pa[1]
+            long_gap = abs(dx_ab * ta_s[0] + dy_ab * ta_s[1])
+            lat_shift = abs(-dx_ab * ta_s[1] + dy_ab * ta_s[0])
+            if long_gap <= 0.60 and lat_shift <= 4.50:
                 # Expected alignment: same sign if start<->end, opposite sign if start<->start or end<->end
                 sign_rel = 1.0 if end_a != end_b else -1.0
                 tb_in_a = (sign_rel * tb_s[0], sign_rel * tb_s[1])
                 dot_t = max(-1.0, min(1.0, ta_s[0] * tb_in_a[0] + ta_s[1] * tb_in_a[1]))
                 ang_deg = math.degrees(math.acos(dot_t))
-                if 0.4 < ang_deg <= 20.0:
-                    a_curved = len(ra.ref_pts) >= 3
-                    b_curved = len(rb.ref_pts) >= 3
-                    if a_curved and not b_curved:
-                        slot = seam_tangents.setdefault(rid_a, [None, None])
-                        slot[0 if end_a == "start" else 1] = tb_in_a
-                    elif b_curved and not a_curved:
-                        slot = seam_tangents.setdefault(rid_b, [None, None])
-                        slot[0 if end_b == "start" else 1] = (sign_rel * ta_s[0], sign_rel * ta_s[1])
-                    elif a_curved and b_curved:
-                        avg_a = _unit_dir((0.0, 0.0), (ta_s[0] + tb_in_a[0], ta_s[1] + tb_in_a[1]))
-                        slot_a = seam_tangents.setdefault(rid_a, [None, None])
-                        slot_a[0 if end_a == "start" else 1] = avg_a
-                        slot_b = seam_tangents.setdefault(rid_b, [None, None])
-                        slot_b[0 if end_b == "start" else 1] = (sign_rel * avg_a[0], sign_rel * avg_a[1])
+                if 0.03 < ang_deg <= 25.0:
+                    # Align BOTH meeting roads (whether 2-node straight or multi-node curved)
+                    # to their shared unit bisector tangent for exact 0.000 deg G1 continuity.
+                    avg_a = _unit_dir((0.0, 0.0), (ta_s[0] + tb_in_a[0], ta_s[1] + tb_in_a[1]))
+                    slot_a = seam_tangents.setdefault(rid_a, [None, None])
+                    slot_a[0 if end_a == "start" else 1] = avg_a
+                    slot_b = seam_tangents.setdefault(rid_b, [None, None])
+                    slot_b[0 if end_b == "start" else 1] = (sign_rel * avg_a[0], sign_rel * avg_a[1])
 
             # (ii) Category 1b & Category 3: Smooth cubic S-curve tapers & dead-end opposing-lane harmonization
             # When end_a != end_b (start<->end), road A's left matches B's left and A's right matches B's right.
@@ -1899,14 +2038,41 @@ def convert_hdlm_osm_to_xodr(
                     oth_lanes = r_oth.left_lanes if oth_side == "left" else r_oth.right_lanes
                     cur_drv = [ln for ln in cur_lanes if ln.odr_type == "driving"]
                     oth_drv = [ln for ln in oth_lanes if ln.odr_type == "driving"]
-                    if len(cur_drv) <= len(oth_drv):
+                    # Only count lanes that are actually open/wide (>0.6m) at this seam; lanes
+                    # that ALREADY tapered smoothly to ~0.05m in HERE HDLM (e.g., Wilhelmstraße
+                    # merge/diverge wedges) must NOT trigger a second taper on the continuing lane!
+                    active_cur_drv = [
+                        ln for ln in cur_drv
+                        if (ln.width_start if cur_end == "start" else ln.width_end) > 0.6
+                    ]
+                    active_oth_drv = [
+                        ln for ln in oth_drv
+                        if (ln.width_start if oth_end == "start" else ln.width_end) > 0.6
+                    ]
+                    if len(active_cur_drv) <= len(active_oth_drv):
                         continue
 
-                    # Excess driving lanes on `cur_side` of `r_cur` that drop at `cur_end`
-                    excess_count = len(cur_drv) - len(oth_drv)
-                    excess_lanes = cur_drv[-excess_count:]  # outermost driving lanes
-                    is_true_2way_to_1way = (len(oth_drv) == 0) and bool(r_cur.left_lanes and r_cur.right_lanes)
+                    # Excess active driving lanes on `cur_side` of `r_cur` that drop at `cur_end`
+                    excess_count = len(active_cur_drv) - len(active_oth_drv)
+                    excess_lanes = active_cur_drv[-excess_count:]  # outermost active driving lanes
+                    is_true_2way_to_1way = (len(active_oth_drv) == 0) and bool(r_cur.left_lanes and r_cur.right_lanes)
                     taper_len = min(15.0, max(4.0, 0.45 * r_cur.length))
+
+                    # Guard Category 1b against lane-type transitions (e.g., driving -> biking/shoulder
+                    # at the SAME total carriageway width, like Unter den Linden LG 71154401435 -> 71181901435):
+                    # only taper when total carriageway width genuinely narrows by > 1.2 m AND the
+                    # lane has no live continuation link across the seam.
+                    cur_tot_w = sum(
+                        (ln.width_start if cur_end == "start" else ln.width_end)
+                        for ln in cur_lanes
+                        if ln.odr_type != "sidewalk"
+                    )
+                    oth_tot_w = sum(
+                        (ln.width_start if oth_end == "start" else ln.width_end)
+                        for ln in oth_lanes
+                        if ln.odr_type != "sidewalk"
+                    )
+                    cur_lmap = r_cur.lane_pred_links if cur_end == "start" else r_cur.lane_succ_links
 
                     for ln in excess_lanes:
                         w_at_end = ln.width_start if cur_end == "start" else ln.width_end
@@ -1939,14 +2105,19 @@ def convert_hdlm_osm_to_xodr(
                                     if orspec_k.succ_element and orspec_k.succ_element[0] == "road" and orspec_k.succ_element[1] == r_cur.road_id:
                                         for k_l in [k for k, v in orspec_k.lane_succ_links.items() if v == ln.odr_lane_id]:
                                             del orspec_k.lane_succ_links[k_l]
-                            if w_at_end > 1.0:
-                                if cur_end == "start":
-                                    ln.taper_start_len = max(ln.taper_start_len, taper_len)
-                                else:
-                                    ln.taper_end_len = max(ln.taper_end_len, taper_len)
+                                # Only taper the converted dead-end shoulder bay; NEVER crush a live outgoing lane!
+                                if w_at_end > 1.0:
+                                    if cur_end == "start":
+                                        ln.taper_start_len = max(ln.taper_start_len, taper_len)
+                                    else:
+                                        ln.taper_end_len = max(ln.taper_end_len, taper_len)
                         else:
                             # Category 1b: Same-direction abrupt lane drop (e.g. 3->2, 2->1)
-                            if w_at_end > 1.2:
+                            if (
+                                w_at_end > 1.2
+                                and (cur_tot_w - oth_tot_w) > 1.2
+                                and ln.odr_lane_id not in cur_lmap
+                            ):
                                 if cur_end == "start":
                                     ln.taper_start_len = max(ln.taper_start_len, taper_len)
                                 else:
