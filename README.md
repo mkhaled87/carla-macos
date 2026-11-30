@@ -203,6 +203,9 @@ cmake --build Build
 cmake --build Build --target carla-python-api-install
 ```
 
+> [!NOTE]
+> `carla-python-api-install` targets the active `python3` in `PATH` (for example an activated virtual/conda environment), and falls back to CMake's configured `Python3_EXECUTABLE` (e.g., Homebrew `python@3.10` on macOS) when no virtual/conda environment is active. On macOS, you can also prepend `/opt/homebrew/opt/python@3.10/libexec/bin` to `PATH` so `python3` resolves to Python 3.10 directly.
+
 #### Launch the Unreal Editor
 
 ```sh

@@ -16,7 +16,7 @@ fi
 
 options=$(\
     getopt \
-    -o "i,p,l,pyroot:" \
+    -o "ipl" \
     --long "interactive,skip-prerequisites,launch,python-root:" \
     -n 'CarlaSetup.sh' -- "$@")
 
@@ -35,7 +35,7 @@ while true; do
             launch=1
             shift
             ;;
-        -pyroot|--python-root)
+        --python-root)
             python_root=$2
             shift 2
             ;;
@@ -44,12 +44,58 @@ while true; do
             break
             ;;
         *)
+            shift
             ;;
     esac
 done
 
+is_macos=0
+if [[ "$OSTYPE" == "darwin"* ]] || [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    is_macos=1
+fi
+
+# Resolve the target Python interpreter and its bin directory once so
+# prerequisites, UE patching, CMake configure, and carla-python-api-install
+# all target the exact same Python version.
+python_path=python3
+python_bin_dir=
+if [ -n "$python_root" ]; then
+    python_root="${python_root%/}"
+    if [ -f "$python_root" ] && [ -x "$python_root" ]; then
+        python_path="$python_root"
+        python_root="$(dirname "$python_path")"
+    elif [ -x "${python_root}/python3" ]; then
+        python_path="${python_root}/python3"
+        python_bin_dir="${python_root}"
+    elif [ -x "${python_root}/bin/python3" ]; then
+        python_path="${python_root}/bin/python3"
+        python_bin_dir="${python_root}/bin"
+    else
+        python_path="${python_root}/python3"
+        python_bin_dir="${python_root}"
+    fi
+elif [ $is_macos -eq 1 ]; then
+    brew_py310_prefix=""
+    if command -v brew >/dev/null 2>&1; then
+        brew_py310_prefix="$(brew --prefix python@3.10 2>/dev/null || true)"
+    fi
+    if [ -z "$brew_py310_prefix" ] && [ -d "/opt/homebrew/opt/python@3.10" ]; then
+        brew_py310_prefix="/opt/homebrew/opt/python@3.10"
+    elif [ -z "$brew_py310_prefix" ] && [ -d "/usr/local/opt/python@3.10" ]; then
+        brew_py310_prefix="/usr/local/opt/python@3.10"
+    fi
+    if [ -n "$brew_py310_prefix" ] && [ -x "${brew_py310_prefix}/libexec/bin/python3" ]; then
+        python_bin_dir="${brew_py310_prefix}/libexec/bin"
+        python_path="${python_bin_dir}/python3"
+    elif [ -x "/opt/homebrew/bin/python3.10" ]; then
+        python_path="/opt/homebrew/bin/python3.10"
+    elif [ -x "/usr/local/bin/python3.10" ]; then
+        python_path="/usr/local/bin/python3.10"
+    fi
+fi
+
 # Check if root is asking for a password:
-if [[ "$OSTYPE" != "darwin"* ]] && [ "$(uname -s 2>/dev/null)" != "Darwin" ]; then
+if [ $is_macos -eq 0 ]; then
     if [ -z "$EUID" ]; then
         EUID=$(id -u)
     fi
@@ -75,24 +121,18 @@ fi
 
 # -- PREREQUISITES INSTALL STEP --
 if [ $skip_prerequisites -eq 0 ]; then
-    python_path=python3
-    if [ "$python_root" != "" ]; then
-        python_path=${python_root}/python3
-    elif [ -x "/opt/homebrew/bin/python3.10" ]; then
-        python_path="/opt/homebrew/bin/python3.10"
-    fi
-    if [[ "$OSTYPE" == "darwin"* ]] || [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
-        echo "macOS detected: verifying prerequisites..."
+    if [ $is_macos -eq 1 ]; then
+        echo "macOS detected: verifying prerequisites (Python: $python_path)..."
         if command -v brew >/dev/null 2>&1; then
             echo "Homebrew is available."
         else
             echo "Warning: Homebrew not found. Please install prerequisites via Homebrew (cmake, ninja, gnu-getopt, etc.)."
         fi
         git lfs install
-        $python_path -m pip install -r requirements.txt --break-system-packages 2>/dev/null || $python_path -m pip install -r requirements.txt || true
+        "$python_path" -m pip install -r requirements.txt --break-system-packages 2>/dev/null || "$python_path" -m pip install -r requirements.txt || true
     else
         echo "Installing prerequisites..."
-        bash -x Util/SetupUtils/InstallPrerequisites.sh --python-path=$python_path
+        bash -x Util/SetupUtils/InstallPrerequisites.sh --python-path="$python_path"
     fi
 else
     echo "Skipping prerequisites install step."
@@ -174,16 +214,7 @@ if [ -z "$UE_EDITOR_BIN" ]; then
         # Apply macOS compatibility edits if present
         PATCH_SCRIPT="$workspace_path/Util/Patches/apply_ue_macos_patch.py"
         if [ -f "$PATCH_SCRIPT" ]; then
-            PATCH_PYTHON="${python_path:-}"
-            if [ -z "$PATCH_PYTHON" ]; then
-                if [ -n "$python_root" ] && [ -x "$python_root/python3" ]; then
-                    PATCH_PYTHON="$python_root/python3"
-                elif [ -x "/opt/homebrew/bin/python3.10" ]; then
-                    PATCH_PYTHON="/opt/homebrew/bin/python3.10"
-                else
-                    PATCH_PYTHON="python3"
-                fi
-            fi
+            PATCH_PYTHON="$python_path"
             if "$PATCH_PYTHON" "$PATCH_SCRIPT" --check "$CARLA_UNREAL_ENGINE_PATH" >/dev/null 2>&1; then
                 echo "Applying macOS compatibility edits to Unreal Engine..."
                 "$PATCH_PYTHON" "$PATCH_SCRIPT" "$CARLA_UNREAL_ENGINE_PATH"
@@ -211,12 +242,13 @@ fi
 
 # -- BUILD CARLA --
 echo "Configuring the CARLA CMake project..."
-if [[ "$OSTYPE" == "darwin"* ]] || [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+if [ $is_macos -eq 1 ]; then
     python_args=()
     if [ -n "$python_root" ]; then
         python_args+=(-DPython_ROOT_DIR="${python_root}" -DPython3_ROOT_DIR="${python_root}")
-    elif [ -x "/opt/homebrew/bin/python3.10" ]; then
-        python_args+=(-DPython_EXECUTABLE=/opt/homebrew/bin/python3.10 -DPython3_EXECUTABLE=/opt/homebrew/bin/python3.10)
+    fi
+    if [ "$python_path" != "python3" ] && [ -x "$python_path" ]; then
+        python_args+=(-DPython_EXECUTABLE="${python_path}" -DPython3_EXECUTABLE="${python_path}")
     fi
     cmake -G Ninja -S . -B Build \
         --toolchain=$PWD/CMake/Toolchain.cmake \
@@ -228,19 +260,35 @@ if [[ "$OSTYPE" == "darwin"* ]] || [ "$(uname -s 2>/dev/null)" = "Darwin" ]; the
         "${python_args[@]}" \
         -DCARLA_UNREAL_ENGINE_PATH=$CARLA_UNREAL_ENGINE_PATH
 else
+    linux_python_args=(-DPython_ROOT_DIR="${python_root}" -DPython3_ROOT_DIR="${python_root}")
+    if [ "$python_path" != "python3" ] && [ -x "$python_path" ]; then
+        linux_python_args+=(-DPython_EXECUTABLE="${python_path}" -DPython3_EXECUTABLE="${python_path}")
+    fi
     cmake -G Ninja -S . -B Build \
         --toolchain=$PWD/CMake/Toolchain.cmake \
         -DLAUNCH_ARGS="-prefernvidia" \
         -DCMAKE_BUILD_TYPE=Release \
         -DENABLE_ROS2=ON \
-        -DPython_ROOT_DIR=${python_root} \
-        -DPython3_ROOT_DIR=${python_root} \
+        "${linux_python_args[@]}" \
         -DCARLA_UNREAL_ENGINE_PATH=$CARLA_UNREAL_ENGINE_PATH
 fi
 echo "Building CARLA..."
 cmake --build Build
-echo "Installing Python API..."
-cmake --build Build --target carla-python-api-install
+echo "Installing Python API (Python: $python_path)..."
+if [ -n "$python_bin_dir" ] && [ -d "$python_bin_dir" ]; then
+    PATH="${python_bin_dir}:$PATH" cmake --build Build --target carla-python-api-install
+elif [ "$python_path" != "python3" ] && [ -x "$python_path" ]; then
+    tmp_py_bin="$(mktemp -d)"
+    ln -s "$python_path" "${tmp_py_bin}/python3"
+    install_rc=0
+    PATH="${tmp_py_bin}:$PATH" cmake --build Build --target carla-python-api-install || install_rc=$?
+    rm -rf "$tmp_py_bin"
+    if [ $install_rc -ne 0 ]; then
+        exit $install_rc
+    fi
+else
+    cmake --build Build --target carla-python-api-install
+fi
 echo "CARLA Python API build+install succeeded."
 
 # -- POST-BUILD STEPS --

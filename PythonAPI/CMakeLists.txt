@@ -191,8 +191,9 @@ carla_add_custom_target (
 # carla-python-api-install installs into the active Python (the python3 in
 # PATH, e.g. the activated conda or virtual environment): an editable install
 # when it is the build's main Python version, the version's wheel from the dist
-# directory when it is one of CARLA_PYTHON_VERSIONS, and an error otherwise,
-# rather than installing a wheel built for another Python.
+# directory when it is one of CARLA_PYTHON_VERSIONS, falling back to the
+# configured build Python when no virtual/conda environment is active, and an
+# error otherwise, rather than installing a wheel built for another Python.
 set (
   CARLA_PYTHON_API_INSTALL_SCRIPT
   ${CMAKE_CURRENT_BINARY_DIR}/carla-python-api-install.py
@@ -209,8 +210,10 @@ import subprocess
 import sys
 
 main_version, source_path, dist_path = sys.argv[1:4]
+main_executable = sys.argv[4] if len(sys.argv) > 4 else ''
 version = '%d.%d' % sys.version_info[:2]
 tag = 'cp%d%d' % sys.version_info[:2]
+target_executable = sys.executable
 
 if version == main_version:
     command = ['-m', 'pip', 'install', '-e', source_path]
@@ -220,16 +223,31 @@ else:
         match = re.match(r'carla-[^-]+-cp(\d)(\d+)-', os.path.basename(wheel))
         if match:
             wheels['%s.%s' % match.groups()] = wheel
-    if version not in wheels:
-        available = sorted(set(wheels) | {main_version}, key=lambda v: tuple(map(int, v.split('.'))))
-        sys.exit(
-            'error: the active Python is %s (%s), but the CARLA Python API is built for Python %s. '
-            'Activate one of those, or add %s to CARLA_PYTHON_VERSIONS and rebuild.'
-            % (version, sys.executable, ', '.join(available), version))
-    command = ['-m', 'pip', 'install', '--force-reinstall', '--no-deps', wheels[version]]
+    if version in wheels:
+        command = ['-m', 'pip', 'install', '--force-reinstall', '--no-deps', wheels[version]]
+    else:
+        in_env = (
+            sys.prefix != getattr(sys, 'base_prefix', sys.prefix)
+            or bool(os.environ.get('VIRTUAL_ENV'))
+            or bool(os.environ.get('CONDA_PREFIX'))
+        )
+        if (not in_env) and main_executable and os.path.isfile(main_executable) and os.access(main_executable, os.X_OK):
+            print(
+                'Note: active python3 is %s (%s), which does not match the built Python %s; '
+                'installing into the configured build Python %s (%s).'
+                % (version, sys.executable, main_version, main_version, main_executable))
+            target_executable = main_executable
+            version = main_version
+            command = ['-m', 'pip', 'install', '-e', source_path]
+        else:
+            available = sorted(set(wheels) | {main_version}, key=lambda v: tuple(map(int, v.split('.'))))
+            sys.exit(
+                'error: the active Python is %s (%s), but the CARLA Python API is built for Python %s. '
+                'Activate one of those, or add %s to CARLA_PYTHON_VERSIONS and rebuild.'
+                % (version, sys.executable, ', '.join(available), version))
 
-print('Installing the CARLA Python API for Python %s into %s.' % (version, sys.executable))
-sys.exit(subprocess.call([sys.executable] + command))
+print('Installing the CARLA Python API for Python %s into %s.' % (version, target_executable))
+sys.exit(subprocess.call([target_executable] + command))
 ]=]
 )
 
@@ -250,6 +268,7 @@ carla_add_custom_target (
       ${CARLA_PYTHON_API_MAIN_VERSION}
       ${CARLA_PYTHON_API_CARLA_PATH}
       ${CARLA_PYTHON_API_DIST_PATH}
+      ${Python3_EXECUTABLE}
   WORKING_DIRECTORY
     ${CARLA_PYTHON_API_CARLA_PATH}
   VERBATIM
