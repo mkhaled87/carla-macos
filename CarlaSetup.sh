@@ -5,6 +5,8 @@ set -e
 interactive=0
 skip_prerequisites=0
 launch=0
+package=0
+maps_to_cook=
 python_root=
 
 workspace_path="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -17,7 +19,7 @@ fi
 options=$(\
     getopt \
     -o "ipl" \
-    --long "interactive,skip-prerequisites,launch,python-root:" \
+    --long "interactive,skip-prerequisites,launch,package,maps-to-cook:,python-root:" \
     -n 'CarlaSetup.sh' -- "$@")
 
 eval set -- "$options"
@@ -34,6 +36,14 @@ while true; do
         -l|--launch)
             launch=1
             shift
+            ;;
+        --package)
+            package=1
+            shift
+            ;;
+        --maps-to-cook)
+            maps_to_cook=$2
+            shift 2
             ;;
         --python-root)
             python_root=$2
@@ -242,6 +252,15 @@ fi
 
 # -- BUILD CARLA --
 echo "Configuring the CARLA CMake project..."
+package_cmake_args=()
+if [ $package -eq 1 ] && [ -z "$maps_to_cook" ]; then
+    # Default safe cook scope excluding Town15 (which fails UAT cook with ExitCode=25)
+    # and keeping OpenDriveMap for OpenDRIVE / .carlamap bundles.
+    maps_to_cook="/Game/Carla/Maps/Town10HD_Opt+/Game/Carla/Maps/OpenDriveMap"
+fi
+if [ -n "$maps_to_cook" ]; then
+    package_cmake_args+=(-DCARLA_MAPS_TO_COOK="${maps_to_cook}")
+fi
 if [ $is_macos -eq 1 ]; then
     python_args=()
     if [ -n "$python_root" ]; then
@@ -258,6 +277,7 @@ if [ $is_macos -eq 1 ]; then
         -DCMAKE_DISABLE_FIND_PACKAGE_Qt5=ON \
         -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON \
         "${python_args[@]}" \
+        "${package_cmake_args[@]}" \
         -DCARLA_UNREAL_ENGINE_PATH=$CARLA_UNREAL_ENGINE_PATH
 else
     linux_python_args=(-DPython_ROOT_DIR="${python_root}" -DPython3_ROOT_DIR="${python_root}")
@@ -270,6 +290,7 @@ else
         -DCMAKE_BUILD_TYPE=Release \
         -DENABLE_ROS2=ON \
         "${linux_python_args[@]}" \
+        "${package_cmake_args[@]}" \
         -DCARLA_UNREAL_ENGINE_PATH=$CARLA_UNREAL_ENGINE_PATH
 fi
 echo "Building CARLA..."
@@ -290,6 +311,13 @@ else
     cmake --build Build --target carla-python-api-install
 fi
 echo "CARLA Python API build+install succeeded."
+
+# -- OPTIONAL PACKAGING STEP (off by default; enable with --package) --
+if [ $package -eq 1 ]; then
+    echo "Packaging CARLA (CARLA_MAPS_TO_COOK=${maps_to_cook})..."
+    cmake --build Build --target package
+    echo "CARLA packaging succeeded."
+fi
 
 # -- POST-BUILD STEPS --
 if [ $launch -eq 1 ]; then

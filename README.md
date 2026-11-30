@@ -133,7 +133,7 @@ CARLA 1.0 supports native Apple Silicon (`arm64`) on macOS with Metal rendering.
 ./CarlaSetup.sh
 ```
 
-This verifies prerequisites, clones CARLA content, clones and builds Unreal Engine 5.8 (with macOS compatibility patches), compiles CARLA, and installs the Python API. You may be prompted for your GitHub credentials to authorize downloading the Unreal Engine repository.
+This verifies prerequisites, clones CARLA content, clones and builds Unreal Engine 5.8 (with macOS compatibility patches), compiles CARLA, and installs the Python API. You may be prompted for your GitHub credentials to authorize downloading the Unreal Engine repository. Pass `--package` (and optionally `--maps-to-cook="..."`) if you also want to cook and build a Shipping package at the end (off by default).
 
 #### 🐧 Building on Linux
 

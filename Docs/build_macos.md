@@ -81,8 +81,11 @@ CARLA provides a single automated script that performs the complete setup and bu
 Once `./CarlaSetup.sh` completes, CARLA is fully built and ready to run.
 
 !!! tip
-    You can optionally pass `--launch` to have `CarlaSetup.sh` launch the Unreal Editor immediately after the build finishes:
+    Optional flags for `CarlaSetup.sh`:
+    - `--package` — also cook and build a Shipping release package after installing the Python API (off by default; defaults `CARLA_MAPS_TO_COOK` to `/Game/Carla/Maps/Town10HD_Opt+/Game/Carla/Maps/OpenDriveMap`, or override with `--maps-to-cook="..."`).
+    - `--launch` — launch the Unreal Editor immediately after the build finishes.
     ```sh
+    ./CarlaSetup.sh --package
     ./CarlaSetup.sh --launch
     ```
 
@@ -226,10 +229,10 @@ Content changes inside `Unreal/CarlaUnreal/Content/Carla` (`.uasset` files, mate
 
 ```sh
 # Example: Cook Town10HD_Opt and OpenDriveMap
-cmake -B Build -DCARLA_MAPS_TO_COOK="Town10HD_Opt+OpenDriveMap"
+cmake -B Build -DCARLA_MAPS_TO_COOK="/Game/Carla/Maps/Town10HD_Opt+/Game/Carla/Maps/OpenDriveMap"
 
-# Or multiple towns:
-cmake -B Build -DCARLA_MAPS_TO_COOK="Town10HD_Opt+Town01+Town02+OpenDriveMap"
+# Or multiple towns (large World Partition maps nest as <Town>/<Town>, e.g. Town12/Town12):
+cmake -B Build -DCARLA_MAPS_TO_COOK="/Game/Carla/Maps/Town10HD_Opt+/Game/Carla/Maps/Town01+/Game/Carla/Maps/Town02+/Game/Carla/Maps/OpenDriveMap"
 ```
 
 Verify your active scope with:
