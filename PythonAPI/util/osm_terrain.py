@@ -717,6 +717,10 @@ def _build_road_corridor_grid_for_terrain(
     return grid
 
 
+# Public alias for cross-module reuse (e.g. osm_satellite boolean road carving)
+build_road_corridor_grid_for_terrain = _build_road_corridor_grid_for_terrain
+
+
 def carve_and_triangulate_landuse_polygon(
     outer_pts: Sequence[tuple[float, float]],
     inner_holes: Sequence[Sequence[tuple[float, float]]] = (),
@@ -730,6 +734,7 @@ def carve_and_triangulate_landuse_polygon(
     road_margin_m: float = 0.55,
     sidewalk_margin_m: float = 0.02,
     steiner_step_m: float = 8.0,
+    exclude_polys: Sequence[Sequence[tuple[float, float]]] = (),
 ) -> tuple[
     list[tuple[float, float, float]],
     list[tuple[int, int, int]],
@@ -738,7 +743,8 @@ def carve_and_triangulate_landuse_polygon(
 ]:
     """
     Boolean-carves a landuse polygon (`grass` / `park` / `plaza`) against all OpenDRIVE
-    road lanes, sidewalks, junction interiors, and water polygons so road lanes and sidewalks
+    road lanes, sidewalks, junction interiors, water polygons, and optional extra exclusion
+    polygons (e.g. buildings or existing OSM terrain) so road lanes and sidewalks
     always have strict priority with zero overlap and zero Z-fighting.
 
     Uses crisp simplified contour boundaries + interior Steiner vertices draped over the
@@ -749,11 +755,12 @@ def carve_and_triangulate_landuse_polygon(
 
     try:
         import cv2  # type: ignore
-    except ImportError:
-        return triangulate_terrain_polygon(
-            outer_pts, inner_holes=inner_holes, base_z=base_z,
-            skirt_depth=skirt_depth, uv_scale=uv_scale, elevation_fn=elevation_fn,
-        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing required Python package 'opencv-python' (import 'cv2') needed for "
+            "boolean road carving on grass/park/plaza terrain. Without it, green polygons "
+            "cover roads and intersections. Install with: pip install opencv-python"
+        ) from exc
 
     xs = [p[0] for p in outer_pts]
     ys = [p[1] for p in outer_pts]
@@ -829,10 +836,23 @@ def carve_and_triangulate_landuse_polygon(
             kern_jc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k_jc + 1, 2 * k_jc + 1))
             mask_exclude |= cv2.morphologyEx(mask_junc, cv2.MORPH_CLOSE, kern_jc)
 
-    # Also exclude water polygons so parks stop crisply at river edges
+    # Also exclude water polygons so parks stop crisply at river edges (bbox-culled)
     for w_poly in water_polys:
         if len(w_poly) >= 3:
+            wxs = [p[0] for p in w_poly]
+            wys = [p[1] for p in w_poly]
+            if max(wxs) < x0 or min(wxs) > bx1 + pad or max(wys) < y0 or min(wys) > by1 + pad:
+                continue
             cv2.fillPoly(mask_exclude, [_to_px(w_poly)], 1)
+
+    # Also exclude any additional polygons (e.g. buildings or existing OSM grass/plazas), bbox-culled
+    for ex_poly in exclude_polys:
+        if len(ex_poly) >= 3:
+            exs = [p[0] for p in ex_poly]
+            eys = [p[1] for p in ex_poly]
+            if max(exs) < x0 or min(exs) > bx1 + pad or max(eys) < y0 or min(eys) > by1 + pad:
+                continue
+            cv2.fillPoly(mask_exclude, [_to_px(ex_poly)], 1)
 
     mask_clean = mask_poly & (1 - mask_exclude)
     if not np.any(mask_clean):

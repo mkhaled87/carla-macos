@@ -1231,5 +1231,217 @@ class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
         self.assertEqual(len(obs_t), 1)
 
 
+class TestMapBuilderDependenciesAndSatelliteSafety(unittest.TestCase):
+    """Tests for fail-fast dependency hints and satellite road/elevation carving safety."""
+
+    def test_missing_dependencies_fail_fast_with_install_hints(self):
+        from Util.MapBuilder.carla_map import (
+            check_build_dependencies,
+            detect_model_extensions,
+            format_missing_dependencies_message,
+        )
+
+        # Simulate missing cv2, matplotlib, carla, and DracoPy
+        def fake_finder(mod_name: str):
+            return None if mod_name in ("carla", "cv2", "matplotlib", "DracoPy") else object()
+
+        missing = check_build_dependencies(
+            need_carla=True,
+            need_build_extras=True,
+            need_draco=True,
+            module_finder=fake_finder,
+        )
+        missing_names = [m[0] for m in missing]
+        self.assertEqual(missing_names, ["carla", "cv2", "matplotlib", "DracoPy"])
+
+        msg = format_missing_dependencies_message(
+            missing,
+            context="carla-map build",
+            python_exe="/usr/bin/python3.10",
+            wheel_path=Path("/opt/carla/PythonAPI/carla/dist/carla-1.0-cp310-arm64.whl"),
+        )
+        self.assertIn("opencv-python", msg)
+        self.assertIn("matplotlib", msg)
+        self.assertIn("DracoPy", msg)
+        self.assertIn("/usr/bin/python3.10 -m pip install /opt/carla/PythonAPI/carla/dist/carla-1.0-cp310-arm64.whl", msg)
+        self.assertIn("/usr/bin/python3.10 -m pip install opencv-python matplotlib DracoPy", msg)
+
+        # Verify Draco & KTX2 extension sniffing on a synthetic GLB header
+        with tempfile.TemporaryDirectory() as td:
+            glb = Path(td) / "landmark.glb"
+            glb.write_bytes(b"glTF\x02\x00\x00\x00{\"extensionsUsed\":[\"KHR_draco_mesh_compression\",\"KHR_texture_basisu\"]}")
+            uses_draco, uses_ktx2 = detect_model_extensions([glb])
+            self.assertTrue(uses_draco)
+            self.assertTrue(uses_ktx2)
+
+    def test_terrain_carve_fails_loudly_without_cv2(self):
+        from unittest import mock
+        from Util.MapBuilder.osm_terrain import carve_and_triangulate_landuse_polygon
+
+        poly = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+        with mock.patch.dict(sys.modules, {"cv2": None}):
+            with self.assertRaises(RuntimeError) as ctx:
+                carve_and_triangulate_landuse_polygon(poly)
+        self.assertIn("opencv-python", str(ctx.exception))
+
+    def test_satellite_no_munich_leak_and_marks_offline_synthetic(self):
+        from unittest import mock
+        from Util.MapBuilder.osm_satellite import fetch_or_load_satellite_imagery
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_osm = td_p / "berlin_test.osm"
+            fake_osm.write_text("<osm version='0.6'/>", encoding="utf-8")
+            cache_dir = td_p / "cache"
+
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                img, meta = fetch_or_load_satellite_imagery(
+                    52.515, 13.385, 52.518, 13.392,
+                    zoom=18,
+                    cache_dir=cache_dir,
+                    osm_path=fake_osm,
+                )
+            self.assertTrue(meta.is_synthetic)
+            self.assertNotIn("munich", str(meta.image_path).lower())
+            # Synthetic fallback must NOT be written into disk cache to poison future online runs
+            self.assertFalse(meta.image_path.exists())
+            self.assertGreater(img.width, 0)
+
+    def test_satellite_green_parcel_carves_roads_and_drapes_3d_elevation(self):
+        import carla
+        from Util.MapBuilder.osm_satellite import (
+            SatelliteGreenParcel,
+            generate_satellite_green_mesh_and_foliage,
+        )
+
+        # Straight road along X at depressed 3D elevation z = -1.2 m (driving |y|<=3.5, sidewalks |y|<=5.5)
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="SatTest" north="100" south="-100" east="100" west="-100"/>
+  <road name="R1" length="80.0" id="1" junction="-1">
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="80.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0.0" a="-1.2" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0" c="0" d="0"/></lane>
+          <lane id="1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/></lane>
+        </left>
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0" c="0" d="0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("SatTest", xodr)
+
+        # Giant green parcel spanning straight across the depressed road and sidewalks
+        parcel = SatelliteGreenParcel(
+            parcel_id="sat_green_001",
+            polygon_carla=[(10.0, -20.0), (70.0, -20.0), (70.0, 20.0), (10.0, 20.0)],
+            area_m2=2400.0,
+            vegetation_fraction=0.75,
+            center_carla=(40.0, 0.0),
+        )
+        mesh, hism, _obs, foliage = generate_satellite_green_mesh_and_foliage(
+            [parcel],
+            cmap,
+            building_polygons=[],
+            elevation_fn=lambda x, y: -1.2,
+        )
+        verts = mesh["vertices"]
+        tris = mesh["triangles"]
+        self.assertGreater(len(tris), 0, "Expected carved green grass regions on both sides of the road")
+
+        # 1. Zero green top-deck triangles may sit over driving lanes or sidewalks (|y| < 5.4)
+        for i0, i1, i2 in tris:
+            v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+            # Check horizontal deck triangles (skip vertical skirt quads)
+            if abs(v0[2] - v1[2]) < 0.05 and abs(v1[2] - v2[2]) < 0.05:
+                cy = (v0[1] + v1[1] + v2[1]) / 3.0
+                self.assertGreaterEqual(abs(cy), 5.4, f"Satellite grass covered road/sidewalk at y={cy:.2f}")
+                self.assertLess(v0[2], -1.0, f"Satellite grass floated above 3D elevation at z={v0[2]:.2f}")
+
+        # 2. Zero satellite trees may spawn on driving lanes or sidewalks, and all sit at 3D ground Z
+        self.assertGreater(len(foliage), 0)
+        for item in foliage:
+            tx, ty, tz = item.location
+            self.assertGreaterEqual(abs(ty), 5.6, f"Satellite tree spawned on road/sidewalk at ({tx:.2f}, {ty:.2f})")
+            self.assertAlmostEqual(tz, -1.2 - 0.025 + 0.05, delta=0.1)
+
+    def test_satellite_spectral_rejects_warm_sandstone_and_concrete(self):
+        from PIL import Image
+        from Util.MapBuilder.osm_satellite import compute_spectral_classification
+
+        # Build a 3-band test image: warm sandstone (R=140,G=136,B=105), grey concrete (102,105,100), real grass (55,120,45)
+        img = Image.new("RGB", (30, 10))
+        for y in range(10):
+            for x in range(10):
+                img.putpixel((x, y), (140, 136, 105))
+            for x in range(10, 20):
+                img.putpixel((x, y), (102, 105, 100))
+            for x in range(20, 30):
+                img.putpixel((x, y), (55, 120, 45))
+
+        cls = compute_spectral_classification(img)
+        self.assertFalse(bool(cls.vegetation_mask[:, :10].any()), "Warm sandstone must not be classified as vegetation")
+        self.assertFalse(bool(cls.vegetation_mask[:, 10:20].any()), "Grey concrete must not be classified as vegetation")
+        self.assertTrue(bool(cls.vegetation_mask[:, 20:30].all()), "Real green grass must be classified as vegetation")
+
+    def test_init_stages_companion_models_and_custom_subdirs(self):
+        import argparse
+        from Util.MapBuilder.carla_map import cmd_init
+        from Util.MapBuilder.osm_3d_models import extract_osm_3d_models
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_dir = td_p / "download"
+            (src_dir / "models").mkdir(parents=True)
+            (src_dir / "landmarks").mkdir(parents=True)
+            (src_dir / "models" / "101.glb").write_bytes(b"glTF\x02\x00\x00\x00{}")
+            (src_dir / "models" / "manifest.json").write_text('{"models": [{"id": "101", "file": "101.glb"}]}', encoding="utf-8")
+            (src_dir / "landmarks" / "tower.glb").write_bytes(b"glTF\x02\x00\x00\x00{}")
+            src_osm = src_dir / "map.osm"
+            src_osm.write_text(
+                """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="52.516" lon="13.377">
+    <tag k="3d:model" v="models/101.glb"/>
+  </node>
+  <node id="2" lat="52.517" lon="13.378">
+    <tag k="3d:model" v="landmarks/tower.glb"/>
+  </node>
+</osm>
+""",
+                encoding="utf-8",
+            )
+
+            proj_dir = td_p / "MyCity"
+            rc = cmd_init(argparse.Namespace(
+                name=str(proj_dir),
+                output=None,
+                osm=str(src_osm),
+                xodr=None,
+                models_dir=None,
+                force=True,
+            ))
+            self.assertEqual(rc, 0)
+            self.assertTrue((proj_dir / "models" / "101.glb").is_file())
+            self.assertTrue((proj_dir / "models" / "manifest.json").is_file())
+            self.assertTrue((proj_dir / "landmarks" / "tower.glb").is_file())
+
+            # Verify extract_osm_3d_models resolves ALL referenced models inside the initialized project
+            refs, found_manifest = extract_osm_3d_models(
+                proj_dir / "osm" / "map.osm",
+                project_dir=proj_dir,
+            )
+            self.assertEqual(len(refs), 2)
+            self.assertIsNotNone(found_manifest)
+            self.assertTrue(all(r.resolved_path is not None and r.resolved_path.is_file() for r in refs))
+
+
 if __name__ == "__main__":
     unittest.main()

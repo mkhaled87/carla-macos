@@ -20,7 +20,7 @@ Milestone 12 (M12):
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 import json
@@ -47,6 +47,8 @@ try:
     from Util.MapBuilder.osm_crosswalks import make_lat_lon_projector
     from Util.MapBuilder.osm_terrain import (
         TerrainPolygon,
+        build_road_corridor_grid_for_terrain,
+        carve_and_triangulate_landuse_polygon,
         point_in_polygon_2d,
         triangulate_terrain_polygon,
     )
@@ -68,6 +70,8 @@ except ImportError:
     from osm_crosswalks import make_lat_lon_projector
     from osm_terrain import (
         TerrainPolygon,
+        build_road_corridor_grid_for_terrain,
+        carve_and_triangulate_landuse_polygon,
         point_in_polygon_2d,
         triangulate_terrain_polygon,
     )
@@ -85,27 +89,72 @@ except ImportError:
     )
 
 
-def is_location_on_road(gx: float, gy: float, gz: float, carla_map: Any, buffer_m: float = 1.8) -> bool:
-    """Checks if a location is on or near an active OpenDRIVE roadway."""
-    if carla_map is None:
+def _dist_point_to_polyline_2d(px: float, py: float, pts: Sequence[tuple[float, float]]) -> float:
+    best = float("inf")
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-9:
+            d = math.hypot(px - ax, py - ay)
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+            d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+        if d < best:
+            best = d
+    return best
+
+
+def is_location_on_road(
+    gx: float,
+    gy: float,
+    gz: float,
+    carla_map: Any,
+    buffer_m: float = 1.8,
+    include_sidewalk: bool = False,
+) -> bool:
+    """Checks if a location is on or near an active OpenDRIVE roadway (and optionally sidewalk)."""
+    if carla_map is None or carla is None:
         return False
     try:
+        roadway_mask = (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Restricted
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Stop
+        )
+        direct_mask = roadway_mask | carla.LaneType.Sidewalk if include_sidewalk else roadway_mask
+        loc = carla.Location(gx, gy, gz)
         wp = carla_map.get_waypoint(
-            carla.Location(gx, gy, gz),
+            loc,
             project_to_road=False,
-            lane_type=carla.LaneType.Driving | carla.LaneType.Biking | carla.LaneType.Shoulder,
+            lane_type=direct_mask,
         )
         if wp is not None:
             return True
         nearest = carla_map.get_waypoint(
-            carla.Location(gx, gy, gz),
+            loc,
             project_to_road=True,
-            lane_type=carla.LaneType.Driving | carla.LaneType.Biking,
+            lane_type=roadway_mask,
         )
         if nearest is not None:
             d = math.hypot(gx - nearest.transform.location.x, gy - nearest.transform.location.y)
             if d < (0.5 * nearest.lane_width + buffer_m):
                 return True
+        if include_sidewalk:
+            sw = carla_map.get_waypoint(
+                loc,
+                project_to_road=True,
+                lane_type=carla.LaneType.Sidewalk,
+            )
+            if sw is not None:
+                d_sw = math.hypot(gx - sw.transform.location.x, gy - sw.transform.location.y)
+                if d_sw < (0.5 * sw.lane_width + 0.35):
+                    return True
     except Exception:
         pass
     return False
@@ -172,6 +221,7 @@ class SatelliteMetadata:
     tile_y0: int
     tile_y1: int
     bounds_geo: tuple[float, float, float, float]  # (min_lat, min_lon, max_lat, max_lon)
+    is_synthetic: bool = False
 
     def geo_to_pixel(self, lat: float, lon: float) -> tuple[float, float]:
         """Maps WGS84 (lat, lon) to image pixel coordinate (px, py)."""
@@ -193,6 +243,22 @@ class SatelliteMetadata:
 # =============================================================================
 # 2. Aerial Imagery Ingestion, Caching & Offline Fallback
 # =============================================================================
+
+def find_companion_satellite_image(osm_path: str | Path | None) -> Path | None:
+    """Returns a matching local <osm_stem>_satellite.{jpg,png} orthophoto if present."""
+    if osm_path is None:
+        return None
+    osm_p = Path(osm_path)
+    candidates = [
+        osm_p.with_name(f"{osm_p.stem}_satellite.jpg"),
+        osm_p.with_name(f"{osm_p.stem}_satellite.png"),
+        _repo_root / "Docs" / "map-maker" / "output" / f"{osm_p.stem}_satellite.jpg",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
 
 def fetch_or_load_satellite_imagery(
     min_lat: float,
@@ -240,40 +306,12 @@ def fetch_or_load_satellite_imagery(
             )
             return img, meta
 
-    # 2. Check companion satellite image next to OSM
-    if osm_path is not None:
-        osm_p = Path(osm_path)
-        candidates = [
-            osm_p.with_name(f"{osm_p.stem}_satellite.jpg"),
-            osm_p.with_name(f"{osm_p.stem}_satellite.png"),
-            _repo_root / "Docs" / "map-maker" / "output" / f"{osm_p.stem}_satellite.jpg",
-            _repo_root / "Docs" / "map-maker" / "output" / "munich_stachus_satellite.jpg",
-        ]
-        for c in candidates:
-            if c.is_file():
-                img = Image.open(c).convert("RGB")
-                meta = SatelliteMetadata(
-                    image_path=c,
-                    width=img.width,
-                    height=img.height,
-                    zoom=zoom,
-                    tile_x0=x0,
-                    tile_x1=x1,
-                    tile_y0=y0,
-                    tile_y1=y1,
-                    bounds_geo=geo_bounds,
-                )
-                return img, meta
-
-    # 3. Check cache directory
-    c_dir = Path(cache_dir or (_local_tmp / "satellite_cache"))
-    c_dir.mkdir(parents=True, exist_ok=True)
-    cache_key = hashlib.md5(f"{min_lat:.5f}_{min_lon:.5f}_{max_lat:.5f}_{max_lon:.5f}_{zoom}".encode()).hexdigest()
-    cached_path = c_dir / f"sat_{cache_key}.jpg"
-    if cached_path.is_file():
-        img = Image.open(cached_path).convert("RGB")
+    # 2. Check companion satellite image matching this OSM file's stem (never load another city's image)
+    companion = find_companion_satellite_image(osm_path)
+    if companion is not None:
+        img = Image.open(companion).convert("RGB")
         meta = SatelliteMetadata(
-            image_path=cached_path,
+            image_path=companion,
             width=img.width,
             height=img.height,
             zoom=zoom,
@@ -282,6 +320,40 @@ def fetch_or_load_satellite_imagery(
             tile_y0=y0,
             tile_y1=y1,
             bounds_geo=geo_bounds,
+            is_synthetic=False,
+        )
+        return img, meta
+
+    # 3. Auto-adjust zoom for large maps before cache/online tile fetch so we stay <= 64 tiles
+    eff_zoom = zoom
+    while eff_zoom > 14 and (cols * rows) > 64:
+        eff_zoom -= 1
+        x0, y1 = deg2num(min_lat, min_lon, eff_zoom)
+        x1, y0 = deg2num(max_lat, max_lon, eff_zoom)
+        cols = max(1, x1 - x0 + 1)
+        rows = max(1, y1 - y0 + 1)
+        top_lat, left_lon = num2deg(x0, y0, eff_zoom)
+        bot_lat, right_lon = num2deg(x1 + 1, y1 + 1, eff_zoom)
+        geo_bounds = (bot_lat, left_lon, top_lat, right_lon)
+
+    # Check cache directory
+    c_dir = Path(cache_dir or (_local_tmp / "satellite_cache"))
+    c_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.md5(f"{min_lat:.5f}_{min_lon:.5f}_{max_lat:.5f}_{max_lon:.5f}_{eff_zoom}".encode()).hexdigest()
+    cached_path = c_dir / f"sat_{cache_key}.jpg"
+    if cached_path.is_file():
+        img = Image.open(cached_path).convert("RGB")
+        meta = SatelliteMetadata(
+            image_path=cached_path,
+            width=img.width,
+            height=img.height,
+            zoom=eff_zoom,
+            tile_x0=x0,
+            tile_x1=x1,
+            tile_y0=y0,
+            tile_y1=y1,
+            bounds_geo=geo_bounds,
+            is_synthetic=False,
         )
         return img, meta
 
@@ -295,7 +367,7 @@ def fetch_or_load_satellite_imagery(
         tiles_downloaded = 0
         for tx in range(x0, x1 + 1):
             for ty in range(y0, y1 + 1):
-                url = f"https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/{zoom}/{ty}/{tx}"
+                url = f"https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/{eff_zoom}/{ty}/{tx}"
                 req = urllib.request.Request(url, headers={"User-Agent": "CARLA-Map-Maker/1.0"})
                 with urllib.request.urlopen(req, timeout=3.0) as resp:
                     t_img = Image.open(io.BytesIO(resp.read())).convert("RGB")
@@ -312,16 +384,17 @@ def fetch_or_load_satellite_imagery(
             image_path=cached_path,
             width=composite_img.width,
             height=composite_img.height,
-            zoom=zoom,
+            zoom=eff_zoom,
             tile_x0=x0,
             tile_x1=x1,
             tile_y0=y0,
             tile_y1=y1,
             bounds_geo=geo_bounds,
+            is_synthetic=False,
         )
         return composite_img, meta
 
-    # 5. Synthetic Offline Fallback (Deterministic pattern for test environments)
+    # 5. Synthetic Offline Fallback (Deterministic pattern for unit tests only; not cached as real imagery)
     draw = ImageDraw.Draw(composite_img)
     # Background neutral asphalt
     draw.rectangle([0, 0, full_w, full_h], fill=(95, 95, 100))
@@ -329,18 +402,18 @@ def fetch_or_load_satellite_imagery(
     draw.rectangle([int(full_w * 0.1), int(full_h * 0.1), int(full_w * 0.45), int(full_h * 0.55)], fill=(34, 139, 34))
     # Open surface parking lot on south-east quadrant
     draw.rectangle([int(full_w * 0.6), int(full_h * 0.6), int(full_w * 0.85), int(full_h * 0.85)], fill=(75, 75, 80))
-    composite_img.save(cached_path)
 
     meta = SatelliteMetadata(
         image_path=cached_path,
         width=composite_img.width,
         height=composite_img.height,
-        zoom=zoom,
+        zoom=eff_zoom,
         tile_x0=x0,
         tile_x1=x1,
         tile_y0=y0,
         tile_y1=y1,
         bounds_geo=geo_bounds,
+        is_synthetic=True,
     )
     return composite_img, meta
 
@@ -362,14 +435,17 @@ class SpectralClassification:
 
 def compute_spectral_classification(
     image: Image.Image,
-    nexg_threshold: float = 0.04,
+    nexg_threshold: float = 0.08,
     min_green_channel: float = 40.0,
+    min_green_dominance: float = 10.0,
     max_color_delta: float = 18.0,
     min_asphalt_lum: float = 45.0,
     max_asphalt_lum: float = 165.0,
 ) -> SpectralClassification:
     """
-    Computes vegetation (ExG/NExG) and asphalt masks from an RGB orthophoto.
+    Computes vegetation (ExG/NExG with strict green-channel dominance so warm beige/tan
+    stone, concrete, and roofs are never misclassified as grass) and asphalt masks from an
+    RGB orthophoto.
     """
     arr = np.asarray(image, dtype=np.float32)
     r = arr[:, :, 0]
@@ -380,7 +456,15 @@ def compute_spectral_classification(
     denom = r + g + b + 1e-5
     nexg = (2.0 * g - r - b) / denom
 
-    veg_mask = (nexg > nexg_threshold) & (g > min_green_channel)
+    # Require true green dominance (G strictly exceeds both R and B by at least min_green_dominance)
+    # so warm sandstone/concrete/beige roofs (low B, R >= G) never trigger false vegetation parcels.
+    veg_mask = (
+        (nexg > nexg_threshold)
+        & (g > min_green_channel)
+        & (g > r)
+        & (g > b)
+        & ((g - np.maximum(r, b)) >= min_green_dominance)
+    )
 
     # Asphalt / Bitumen: Neutral color reflectance with medium luminance
     color_diff = np.maximum(np.maximum(np.abs(r - g), np.abs(g - b)), np.abs(r - b))
@@ -468,6 +552,7 @@ class SatelliteGreenParcel:
     area_m2: float
     vegetation_fraction: float
     center_carla: tuple[float, float]
+    inner_holes: list[list[tuple[float, float]]] = field(default_factory=list)
 
 
 @dataclass
@@ -481,6 +566,84 @@ class SatelliteParkingLot:
     heading_deg: float
     num_stalls: int
     stall_centers: list[tuple[float, float]]
+    inner_holes: list[list[tuple[float, float]]] = field(default_factory=list)
+
+
+def _extract_cluster_polygon_and_holes(
+    cluster_cells: Sequence[tuple[int, int]],
+    min_x: float,
+    min_y: float,
+    cell_size: float,
+) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]], float, float]:
+    """
+    Computes the exact non-convex outer boundary polygon and any interior holes of a
+    grid-cell cluster (instead of an axis-aligned bounding box that would swallow roads).
+    """
+    gxs = [c[0] for c in cluster_cells]
+    gys = [c[1] for c in cluster_cells]
+    gx0, gx1 = min(gxs), max(gxs)
+    gy0, gy1 = min(gys), max(gys)
+    center_x = min_x + (sum(gxs) / len(gxs) + 0.5) * cell_size
+    center_y = min_y + (sum(gys) / len(gys) + 0.5) * cell_size
+
+    fallback_poly = [
+        (min_x + gx0 * cell_size, min_y + gy0 * cell_size),
+        (min_x + (gx1 + 1) * cell_size, min_y + gy0 * cell_size),
+        (min_x + (gx1 + 1) * cell_size, min_y + (gy1 + 1) * cell_size),
+        (min_x + gx0 * cell_size, min_y + (gy1 + 1) * cell_size),
+    ]
+    if len(cluster_cells) <= 2:
+        return fallback_poly, [], center_x, center_y
+
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return fallback_poly, [], center_x, center_y
+
+    scale = 4
+    pad = 1
+    w_cells = (gx1 - gx0 + 1) + 2 * pad
+    h_cells = (gy1 - gy0 + 1) + 2 * pad
+    mask = np.zeros((h_cells * scale, w_cells * scale), dtype=np.uint8)
+    for gx, gy in cluster_cells:
+        rx0 = (gx - gx0 + pad) * scale
+        ry0 = (gy - gy0 + pad) * scale
+        mask[ry0 : ry0 + scale, rx0 : rx0 + scale] = 1
+
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours or hierarchy is None:
+        return fallback_poly, [], center_x, center_y
+
+    px_m = cell_size / float(scale)
+    ox = min_x + (gx0 - pad) * cell_size
+    oy = min_y + (gy0 - pad) * cell_size
+
+    outer_idx = -1
+    outer_area = -1.0
+    for idx_c, cnt in enumerate(contours):
+        if hierarchy[0][idx_c][3] == -1:
+            a = float(cv2.contourArea(cnt))
+            if a > outer_area and len(cnt) >= 3:
+                outer_area = a
+                outer_idx = idx_c
+
+    if outer_idx < 0:
+        return fallback_poly, [], center_x, center_y
+
+    def _cnt_to_world(cnt: np.ndarray) -> list[tuple[float, float]]:
+        approx = cv2.approxPolyDP(cnt, 0.5, True)
+        pts = approx if len(approx) >= 3 else cnt
+        return [(ox + (float(pt[0][0]) + 0.5) * px_m, oy + (float(pt[0][1]) + 0.5) * px_m) for pt in pts]
+
+    outer_poly = _cnt_to_world(contours[outer_idx])
+    holes: list[list[tuple[float, float]]] = []
+    for idx_c, cnt in enumerate(contours):
+        if hierarchy[0][idx_c][3] == outer_idx and len(cnt) >= 3:
+            h_pts = _cnt_to_world(cnt)
+            if len(h_pts) >= 3:
+                holes.append(h_pts)
+
+    return outer_poly, holes, center_x, center_y
 
 
 def analyze_satellite_parcels(
@@ -494,6 +657,9 @@ def analyze_satellite_parcels(
     min_park_area: float = 80.0,
     min_parking_area: float = 90.0,
     max_parking_area: float = 4000.0,
+    water_polys: Sequence[Sequence[tuple[float, float]]] = (),
+    bridge_lines: Sequence[Sequence[tuple[float, float]]] = (),
+    elevation_fn: Callable[[float, float], float] | None = None,
 ) -> tuple[list[SatelliteGreenParcel], list[SatelliteParkingLot]]:
     """
     Scans unbuilt grid regions across the map, samples spectral masks,
@@ -503,7 +669,7 @@ def analyze_satellite_parcels(
     nx = int(math.ceil((max_x - min_x) / cell_size))
     ny = int(math.ceil((max_y - min_y) / cell_size))
 
-    # Grid cell status: 0 = excluded (road/building), 1 = green, 2 = asphalt
+    # Grid cell status: 0 = excluded (road/sidewalk/building/water/bridge), 1 = green, 2 = asphalt
     grid = np.zeros((ny, nx), dtype=np.int32)
     img_h, img_w = classification.vegetation_mask.shape
 
@@ -511,9 +677,16 @@ def analyze_satellite_parcels(
         for ix in range(nx):
             cx = min_x + (ix + 0.5) * cell_size
             cy = min_y + (iy + 0.5) * cell_size
+            cz = float(elevation_fn(cx, cy)) if elevation_fn is not None else 0.0
 
-            # Check road collision
-            if is_location_on_road(cx, cy, 0.0, carla_map, buffer_m=1.5):
+            # Check road collision (fine sidewalk carving is handled at 0.25 m resolution during mesh synthesis)
+            if is_location_on_road(cx, cy, cz, carla_map, buffer_m=1.5, include_sidewalk=False):
+                continue
+
+            # Check water / bridge exclusion
+            if water_polys and any(point_in_polygon_2d((cx, cy), wpoly) for wpoly in water_polys):
+                continue
+            if bridge_lines and any(_dist_point_to_polyline_2d(cx, cy, bl) < 14.0 for bl in bridge_lines):
                 continue
 
             # Check building containment
@@ -573,21 +746,10 @@ def analyze_satellite_parcels(
 
             cluster_area = len(cluster_cells) * (cell_size ** 2)
 
-            # Compute bounding polygon in CARLA coordinates
-            poly_pts: list[tuple[float, float]] = []
-            c_xs = [min_x + c[0] * cell_size for c in cluster_cells]
-            c_ys = [min_y + c[1] * cell_size for c in cluster_cells]
-            min_cx, max_cx = min(c_xs), max(c_xs) + cell_size
-            min_cy, max_cy = min(c_ys), max(c_ys) + cell_size
-
-            poly_pts = [
-                (min_cx, min_cy),
-                (max_cx, min_cy),
-                (max_cx, max_cy),
-                (min_cx, max_cy),
-            ]
-            center_x = (min_cx + max_cx) * 0.5
-            center_y = (min_cy + max_cy) * 0.5
+            # Extract exact non-convex cluster contour + holes (never a giant bbox over roads)
+            poly_pts, inner_holes, center_x, center_y = _extract_cluster_polygon_and_holes(
+                cluster_cells, min_x, min_y, cell_size
+            )
 
             if val == 1 and cluster_area >= min_park_area:
                 parcel_id = f"sat_green_{len(green_parcels) + 1:03d}"
@@ -598,16 +760,18 @@ def analyze_satellite_parcels(
                         area_m2=cluster_area,
                         vegetation_fraction=0.65,
                         center_carla=(center_x, center_y),
+                        inner_holes=inner_holes,
                     )
                 )
 
             elif val == 2 and min_parking_area <= cluster_area <= max_parking_area:
                 # Find orientation towards nearest road
                 heading_deg = 0.0
-                if carla_map is not None:
+                if carla_map is not None and carla is not None:
                     try:
+                        cz_lot = float(elevation_fn(center_x, center_y)) if elevation_fn is not None else 0.0
                         wp = carla_map.get_waypoint(
-                            carla.Location(center_x, -center_y, 0.0),
+                            carla.Location(center_x, center_y, cz_lot),
                             project_to_road=True,
                             lane_type=carla.LaneType.Driving,
                         )
@@ -625,19 +789,20 @@ def analyze_satellite_parcels(
                 ux, uy = math.cos(rad), math.sin(rad)
                 vx, vy = -uy, ux
 
-                # Arrange 1 or 2 rows of stalls along width
-                lot_w = max_cx - min_cx
-                lot_h = max_cy - min_cy
                 num_stalls_raw = int(min(25, max(4, cluster_area / (stall_w * stall_l * 1.5))))
 
-                # Line of stalls
                 start_x = center_x - vx * ((num_stalls_raw - 1) * stall_w * 0.5)
                 start_y = center_y - vy * ((num_stalls_raw - 1) * stall_w * 0.5)
 
                 for si in range(num_stalls_raw):
                     sx = start_x + vx * (si * stall_w)
                     sy = start_y + vy * (si * stall_w)
-                    if not is_location_on_road(sx, sy, 0.0, carla_map, buffer_m=1.0):
+                    sz = float(elevation_fn(sx, sy)) if elevation_fn is not None else 0.0
+                    if (
+                        not is_location_on_road(sx, sy, sz, carla_map, buffer_m=1.0, include_sidewalk=False)
+                        and not any(point_in_polygon_2d((sx, sy), bpoly) for bpoly in building_polygons)
+                        and not any(point_in_polygon_2d((sx, sy), wpoly) for wpoly in water_polys)
+                    ):
                         stalls.append((sx, sy))
 
                 if len(stalls) >= 3:
@@ -652,6 +817,7 @@ def analyze_satellite_parcels(
                             heading_deg=heading_deg,
                             num_stalls=len(stalls),
                             stall_centers=stalls,
+                            inner_holes=inner_holes,
                         )
                     )
 
@@ -666,7 +832,14 @@ def generate_satellite_green_mesh_and_foliage(
     green_parcels: Sequence[SatelliteGreenParcel],
     carla_map: Any,
     building_polygons: Sequence[Sequence[tuple[float, float]]] = (),
-    base_z: float = -0.01,
+    base_z: float = -0.025,
+    road_grid: dict[tuple[int, int], list[Any]] | None = None,
+    water_polys: Sequence[Sequence[tuple[float, float]]] = (),
+    bridge_lines: Sequence[Sequence[tuple[float, float]]] = (),
+    elev_rail_corridors: Sequence[Sequence[tuple[float, float]]] = (),
+    existing_terrain_polys: Sequence[Sequence[tuple[float, float]]] = (),
+    occupied_coords: Sequence[tuple[float, float]] | None = None,
+    elevation_fn: Callable[[float, float], float] | None = None,
 ) -> tuple[
     dict[str, Any],                      # Mesh dictionary for OSM_Terrain_Satellite_Grass
     list[dict[str, Any]],               # HISM Placements
@@ -674,7 +847,9 @@ def generate_satellite_green_mesh_and_foliage(
     list[FoliageItem],                  # Foliage inventory
 ]:
     """
-    Generates grass terrain geometry and native CARLA 3D tree placements across satellite green parcels.
+    Generates road-carved, 3D-elevation-draped grass terrain geometry and native CARLA 3D
+    tree/bush placements strictly outside roads, sidewalks, buildings, water, bridges,
+    elevated railways, and existing OSM parks/plazas.
     """
     vertices: list[tuple[float, float, float]] = []
     triangles: list[tuple[int, int, int]] = []
@@ -684,6 +859,48 @@ def generate_satellite_green_mesh_and_foliage(
     hism_placements: list[dict[str, Any]] = []
     obstacles: list[tuple[list[Any], list[Any]]] = []
     foliage_items: list[FoliageItem] = []
+
+    if road_grid is None and carla_map is not None:
+        road_grid = build_road_corridor_grid_for_terrain(carla_map)
+
+    exclude_polys: list[Sequence[tuple[float, float]]] = [
+        poly for poly in building_polygons if len(poly) >= 3
+    ] + [
+        poly for poly in existing_terrain_polys if len(poly) >= 3
+    ]
+
+    # Spatial occupancy hash (4 m cells) to prevent stacking trees on existing OSM clutter/trees
+    occ_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    if occupied_coords:
+        for ox, oy in occupied_coords:
+            occ_grid.setdefault((int(math.floor(ox / 4.0)), int(math.floor(oy / 4.0))), []).append((ox, oy))
+
+    def _is_too_close(px: float, py: float, min_dist: float) -> bool:
+        r2 = min_dist * min_dist
+        r_cells = int(math.ceil(min_dist / 4.0))
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        for dx in range(-r_cells, r_cells + 1):
+            for dy in range(-r_cells, r_cells + 1):
+                for ox, oy in occ_grid.get((gx + dx, gy + dy), ()):
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < r2:
+                        return True
+        return False
+
+    def _mark_occ(px: float, py: float) -> None:
+        occ_grid.setdefault((int(math.floor(px / 4.0)), int(math.floor(py / 4.0))), []).append((px, py))
+
+    def _in_excluded_zone(px: float, py: float, is_bush: bool = False) -> bool:
+        if building_polygons and any(point_in_polygon_2d((px, py), bpoly) for bpoly in building_polygons):
+            return True
+        if water_polys and any(point_in_polygon_2d((px, py), wpoly) for wpoly in water_polys):
+            return True
+        if existing_terrain_polys and any(point_in_polygon_2d((px, py), tpoly) for tpoly in existing_terrain_polys):
+            return True
+        if bridge_lines and any(_dist_point_to_polyline_2d(px, py, bl) < 15.0 for bl in bridge_lines):
+            return True
+        if not is_bush and elev_rail_corridors and any(_dist_point_to_polyline_2d(px, py, rl) < 3.8 for rl in elev_rail_corridors):
+            return True
+        return False
 
     tree_models = CARLA_DECIDUOUS_TREES + CARLA_CONIFER_TREES
     model_transforms: dict[str, list[dict[str, Any]]] = {m: [] for m in tree_models}
@@ -695,14 +912,36 @@ def generate_satellite_green_mesh_and_foliage(
     rng = random.Random(42)
 
     for p in green_parcels:
-        # Triangulate parcel polygon with downward foundation skirt
         poly = p.polygon_carla
-        v_p, t_p, n_p, uv_p = triangulate_terrain_polygon(
-            poly,
-            base_z=base_z,
-            skirt_depth=0.5,
-            uv_scale=8.0,
-        )
+        holes = getattr(p, "inner_holes", ()) or ()
+        if road_grid is not None:
+            v_p, t_p, n_p, uv_p = carve_and_triangulate_landuse_polygon(
+                poly,
+                inner_holes=holes,
+                road_grid=road_grid,
+                water_polys=water_polys,
+                exclude_polys=exclude_polys,
+                base_z=base_z,
+                skirt_depth=0.45,
+                uv_scale=8.0,
+                elevation_fn=elevation_fn,
+                road_margin_m=1.0,
+                sidewalk_margin_m=0.5,
+            )
+        else:
+            v_p, t_p, n_p, uv_p = triangulate_terrain_polygon(
+                poly,
+                inner_holes=holes,
+                base_z=base_z,
+                skirt_depth=0.45,
+                uv_scale=8.0,
+                elevation_fn=elevation_fn,
+            )
+
+        if not v_p or not t_p:
+            # Entire parcel was carved away by roads, sidewalks, buildings, water, or existing OSM terrain
+            continue
+
         base_idx = len(vertices)
         vertices.extend(v_p)
         normals.extend(n_p)
@@ -710,12 +949,16 @@ def generate_satellite_green_mesh_and_foliage(
         for t in t_p:
             triangles.append((base_idx + t[0], base_idx + t[1], base_idx + t[2]))
 
-        # Infill native CARLA trees (density: ~1 tree per 75 m^2)
-        num_trees = max(1, int(p.area_m2 / 75.0))
-        min_x = min(pt[0] for pt in poly)
-        max_x = max(pt[0] for pt in poly)
-        min_y = min(pt[1] for pt in poly)
-        max_y = max(pt[1] for pt in poly)
+        # Compute surviving carved surface area to scale tree/bush count realistically
+        surv_xs = [v[0] for v in v_p]
+        surv_ys = [v[1] for v in v_p]
+        min_x, max_x = min(surv_xs), max(surv_xs)
+        min_y, max_y = min(surv_ys), max(surv_ys)
+        if (max_x - min_x) < 2.0 or (max_y - min_y) < 2.0:
+            continue
+
+        # Infill native CARLA trees (moderate density: ~1 tree per 120 m^2)
+        num_trees = max(1, int(p.area_m2 / 120.0))
 
         placed_in_parcel = 0
         attempts = 0
@@ -724,33 +967,41 @@ def generate_satellite_green_mesh_and_foliage(
             tx = rng.uniform(min_x + 1.0, max_x - 1.0)
             ty = rng.uniform(min_y + 1.0, max_y - 1.0)
 
-            # Strictly require point to lie inside the green parcel polygon
+            # Strictly require point to lie inside the green parcel polygon (and outside holes)
             if not point_in_polygon_2d((tx, ty), poly):
                 continue
-            # Check road clearance
-            if is_location_on_road(tx, ty, 0.0, carla_map, buffer_m=2.0):
+            if holes and any(point_in_polygon_2d((tx, ty), h) for h in holes):
                 continue
-            # Check building clearance
-            if any(point_in_polygon_2d((tx, ty), bpoly) for bpoly in building_polygons):
+            tz = float(elevation_fn(tx, ty)) if elevation_fn is not None else 0.0
+            # Check road & sidewalk clearance
+            if is_location_on_road(tx, ty, tz, carla_map, buffer_m=2.5, include_sidewalk=True):
+                continue
+            # Check buildings, water, bridges, elevated railways, existing OSM parks
+            if _in_excluded_zone(tx, ty, is_bush=False):
+                continue
+            # Avoid stacking trees on existing vegetation/clutter
+            if _is_too_close(tx, ty, 5.5):
                 continue
 
             model = rng.choice(tree_models)
             yaw = rng.uniform(0.0, 360.0)
             scale = rng.uniform(0.9, 1.25)
+            tree_z = tz + base_z + 0.05
 
             # Pitch = 0, Yaw = yaw, Roll = 0 (Unreal FRotator is [Pitch, Yaw, Roll])
             model_transforms[model].append({
-                "location": [round(tx, 3), round(ty, 3), round(base_z + 0.05, 3)],
+                "location": [round(tx, 3), round(ty, 3), round(tree_z, 3)],
                 "rotation": [0.0, round(yaw, 1), 0.0],
                 "scale": [round(scale, 2), round(scale, 2), round(scale, 2)],
             })
+            _mark_occ(tx, ty)
 
             foliage_items.append(
                 FoliageItem(
                     item_id=f"sat_tree_{len(foliage_items) + 1:04d}",
                     category="tree",
                     asset_path=model,
-                    location=(tx, ty, base_z + 0.05),
+                    location=(tx, ty, tree_z),
                     rotation=(0.0, yaw, 0.0),
                     scale=scale,
                     source="satellite_canopy",
@@ -758,12 +1009,12 @@ def generate_satellite_green_mesh_and_foliage(
             )
 
             # NavMesh collision obstacle
-            obs_v, obs_t = generate_trunk_obstacle_proxy(tx, ty, base_z, radius=0.45 * scale, height=7.0 * scale)
+            obs_v, obs_t = generate_trunk_obstacle_proxy(tx, ty, tree_z, radius=0.45 * scale, height=7.0 * scale)
             obstacles.append((obs_v, obs_t))
             placed_in_parcel += 1
 
         # Infill flowering bushes
-        num_bushes = max(1, int(p.area_m2 / 100.0))
+        num_bushes = max(1, int(p.area_m2 / 140.0))
         b_placed = 0
         b_attempts = 0
         while b_placed < num_bushes and b_attempts < num_bushes * 25:
@@ -771,24 +1022,30 @@ def generate_satellite_green_mesh_and_foliage(
             bx = rng.uniform(min_x + 0.5, max_x - 0.5)
             by = rng.uniform(min_y + 0.5, max_y - 0.5)
 
-            # Strictly require point to lie inside the green parcel polygon
             if not point_in_polygon_2d((bx, by), poly):
                 continue
-            if is_location_on_road(bx, by, 0.0, carla_map, buffer_m=1.0):
+            if holes and any(point_in_polygon_2d((bx, by), h) for h in holes):
                 continue
-            if any(point_in_polygon_2d((bx, by), bpoly) for bpoly in building_polygons):
+            bz = float(elevation_fn(bx, by)) if elevation_fn is not None else 0.0
+            if is_location_on_road(bx, by, bz, carla_map, buffer_m=1.5, include_sidewalk=True):
+                continue
+            if _in_excluded_zone(bx, by, is_bush=True):
+                continue
+            if _is_too_close(bx, by, 2.5):
                 continue
 
             bmodel = rng.choice(bush_models)
             byaw = rng.uniform(0.0, 360.0)
             bscale = rng.uniform(0.9, 1.3)
+            bush_z = bz + base_z + 0.02
 
             # Pitch = 0, Yaw = byaw, Roll = 0
             bush_transforms[bmodel].append({
-                "location": [round(bx, 3), round(by, 3), round(base_z + 0.02, 3)],
+                "location": [round(bx, 3), round(by, 3), round(bush_z, 3)],
                 "rotation": [0.0, round(byaw, 1), 0.0],
                 "scale": [round(bscale, 2), round(bscale, 2), round(bscale, 2)],
             })
+            _mark_occ(bx, by)
             b_placed += 1
 
     # Assemble HISM placements for trees
@@ -829,14 +1086,19 @@ def generate_satellite_parking_layers(
     parking_lots: Sequence[SatelliteParkingLot],
     carla_map: Any,
     base_z: float = 0.008,
+    road_grid: dict[tuple[int, int], list[Any]] | None = None,
+    water_polys: Sequence[Sequence[tuple[float, float]]] = (),
+    building_polygons: Sequence[Sequence[tuple[float, float]]] = (),
+    elevation_fn: Callable[[float, float], float] | None = None,
+    max_parked_cars: int = 80,
 ) -> tuple[
     dict[str, Any],     # Lot asphalt mesh: OSM_Parking_Lots
     dict[str, Any],     # Stall marking mesh: OSM_Parking_Stalls
     list[ClutterItem],  # Parked vehicle clutter items
 ]:
     """
-    Generates asphalt lot pavement geometry, white parking stall line ribbons,
-    and places static parked vehicles from CARLA's vehicle catalog.
+    Generates road-carved, 3D-draped asphalt lot pavement geometry, white parking stall
+    line ribbons, and places static parked vehicles from CARLA's vehicle catalog.
     """
     # 1. Asphalt lot pavement
     lot_verts: list[tuple[float, float, float]] = []
@@ -853,6 +1115,9 @@ def generate_satellite_parking_layers(
     parked_cars: list[ClutterItem] = []
     rng = random.Random(101)
 
+    if road_grid is None and carla_map is not None:
+        road_grid = build_road_corridor_grid_for_terrain(carla_map)
+
     stall_w = 2.5
     stall_l = 5.0
     line_w = 0.12
@@ -860,13 +1125,33 @@ def generate_satellite_parking_layers(
     hl = line_w * 0.5
 
     for lot in parking_lots:
-        # Triangulate lot surface
-        v_l, t_l, n_l, uv_l = triangulate_terrain_polygon(
-            lot.polygon_carla,
-            base_z=base_z,
-            skirt_depth=0.3,
-            uv_scale=6.0,
-        )
+        holes = getattr(lot, "inner_holes", ()) or ()
+        if road_grid is not None:
+            v_l, t_l, n_l, uv_l = carve_and_triangulate_landuse_polygon(
+                lot.polygon_carla,
+                inner_holes=holes,
+                road_grid=road_grid,
+                water_polys=water_polys,
+                exclude_polys=building_polygons,
+                base_z=base_z,
+                skirt_depth=0.3,
+                uv_scale=6.0,
+                elevation_fn=elevation_fn,
+                road_margin_m=0.8,
+                sidewalk_margin_m=0.4,
+            )
+        else:
+            v_l, t_l, n_l, uv_l = triangulate_terrain_polygon(
+                lot.polygon_carla,
+                inner_holes=holes,
+                base_z=base_z,
+                skirt_depth=0.3,
+                uv_scale=6.0,
+                elevation_fn=elevation_fn,
+            )
+        if not v_l or not t_l:
+            continue
+
         base_idx = len(lot_verts)
         lot_verts.extend(v_l)
         lot_norms.extend(n_l)
@@ -880,6 +1165,14 @@ def generate_satellite_parking_layers(
         vx, vy = -uy, ux
 
         for sx, sy in lot.stall_centers:
+            sz = float(elevation_fn(sx, sy)) if elevation_fn is not None else 0.0
+            if is_location_on_road(sx, sy, sz, carla_map, buffer_m=1.0, include_sidewalk=False):
+                continue
+            if building_polygons and any(point_in_polygon_2d((sx, sy), bp) for bp in building_polygons):
+                continue
+            if water_polys and any(point_in_polygon_2d((sx, sy), wp) for wp in water_polys):
+                continue
+
             # Back center of stall
             bc_x = sx - ux * (stall_l * 0.5)
             bc_y = sy - uy * (stall_l * 0.5)
@@ -894,7 +1187,7 @@ def generate_satellite_parking_layers(
                 ((bc_x + vx * hw, bc_y + vy * hw), (bc_x + vx * hw + ux * stall_l, bc_y + vy * hw + uy * stall_l)),
             ]
 
-            z_mark = base_z + 0.02
+            z_mark = sz + base_z + 0.02
             for p0, p1 in lines:
                 dx, dy = p1[0] - p0[0], p1[1] - p0[1]
                 dist = math.hypot(dx, dy)
@@ -913,8 +1206,8 @@ def generate_satellite_parking_layers(
                 stall_tris.append((idx, idx + 1, idx + 2))
                 stall_tris.append((idx, idx + 2, idx + 3))
 
-            # Populate parked car with 70% probability
-            if rng.random() < 0.70:
+            # Populate parked car with 70% probability (bounded by max_parked_cars to protect runtime FPS)
+            if len(parked_cars) < max_parked_cars and rng.random() < 0.70:
                 bp = rng.choice(PARKED_CAR_BLUEPRINTS)
                 color = rng.choice(FACTORY_PAINT_COLORS)
                 # Rotate car facing the stall heading
@@ -923,7 +1216,7 @@ def generate_satellite_parking_layers(
                     ClutterItem(
                         category="parked_car",
                         blueprint_id=bp,
-                        location=(sx, sy, base_z + 0.40),
+                        location=(sx, sy, sz + base_z + 0.40),
                         rotation=(0.0, car_yaw, 0.0),
                         color=color,
                         source="satellite_parking_lot",

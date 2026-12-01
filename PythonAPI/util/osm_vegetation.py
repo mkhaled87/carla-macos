@@ -121,6 +121,7 @@ def generate_osm_vegetation_placements(
     park_tree_spacing: float = 16.0,
     occupied_coords: Sequence[tuple[float, float]] | None = None,
     min_prop_clearance: float = 2.2,
+    elevation_fn: Callable[[float, float], float] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]],
@@ -177,21 +178,30 @@ def generate_osm_vegetation_placements(
         return any(point_in_polygon_2d((gx, gy), b_poly) for b_poly in building_polygons)
 
     def is_on_road(gx: float, gy: float, gz: float = 0.0, margin: float = 1.8) -> bool:
-        if carla_map is None:
+        if carla_map is None or carla is None:
             return False
+        roadway_mask = (
+            carla.LaneType.Driving
+            | carla.LaneType.Biking
+            | carla.LaneType.Shoulder
+            | carla.LaneType.Parking
+            | carla.LaneType.Restricted
+            | carla.LaneType.Bidirectional
+            | carla.LaneType.Stop
+        )
         # Direct unprojected check
         wp = carla_map.get_waypoint(
             carla.Location(gx, gy, gz),
             project_to_road=False,
-            lane_type=carla.LaneType.Driving | carla.LaneType.Biking | carla.LaneType.Shoulder,
+            lane_type=roadway_mask,
         )
         if wp is not None:
             return True
-        # Proximity buffer to nearest drivable lane edge
+        # Proximity buffer to nearest drivable/roadway lane edge (horizontal 2D distance)
         nearest = carla_map.get_waypoint(
             carla.Location(gx, gy, gz),
             project_to_road=True,
-            lane_type=carla.LaneType.Driving | carla.LaneType.Biking,
+            lane_type=roadway_mask,
         )
         if nearest is not None:
             d = math.hypot(gx - nearest.transform.location.x, gy - nearest.transform.location.y)
@@ -286,6 +296,8 @@ def generate_osm_vegetation_placements(
             else:
                 cx, cy, cz = lon * 1000.0, lat * 1000.0, 0.0
 
+            if elevation_fn is not None:
+                cz = float(elevation_fn(cx, cy))
             if not inside_any_building(cx, cy) and not is_on_road(cx, cy, cz, margin=1.5):
                 genus = tags.get("genus", "")
                 if "Pinus" in genus:
@@ -326,23 +338,24 @@ def generate_osm_vegetation_placements(
             for iy in range(ny):
                 px = min_x + (ix + 0.5) * park_tree_spacing + rng.uniform(-3.5, 3.5)
                 py = min_y + (iy + 0.5) * park_tree_spacing + rng.uniform(-3.5, 3.5)
+                pz = float(elevation_fn(px, py)) if elevation_fn is not None else 0.0
 
                 if (
                     point_in_polygon_2d((px, py), poly_2d)
                     and not is_occupied(px, py, 6.0)
                     and not inside_any_building(px, py)
-                    and not is_on_road(px, py, 0.0, margin=1.8)
+                    and not is_on_road(px, py, pz, margin=1.8)
                 ):
                     # 70% trees (Oak, Maple, Pine, Cypress), 30% flowering shrubs
                     if rng.random() < 0.70:
                         park_tree_pool = CARLA_DECIDUOUS_TREES * 2 + CARLA_CONIFER_TREES
                         asset = rng.choice(park_tree_pool)
                         scale = rng.uniform(0.85, 1.20)
-                        add_instance(asset, px, py, 0.0, rng.uniform(0.0, 360.0), scale, is_bush=False)
+                        add_instance(asset, px, py, pz, rng.uniform(0.0, 360.0), scale, is_bush=False)
                     else:
                         asset = rng.choice(CARLA_BUSH_ASSETS)
                         scale = rng.uniform(0.90, 1.30)
-                        add_instance(asset, px, py, 0.0, rng.uniform(0.0, 360.0), scale, is_bush=True)
+                        add_instance(asset, px, py, pz, rng.uniform(0.0, 360.0), scale, is_bush=True)
 
     # -------------------------------------------------------------------------
     # C. Plaza & Urban Square Vegetation (Palms & Decorative Planters)
@@ -370,19 +383,20 @@ def generate_osm_vegetation_placements(
             for iy in range(ny):
                 px = min_x + (ix + 0.5) * 35.0 + rng.uniform(-4.0, 4.0)
                 py = min_y + (iy + 0.5) * 35.0 + rng.uniform(-4.0, 4.0)
+                pz = float(elevation_fn(px, py)) if elevation_fn is not None else 0.0
 
                 if (
                     point_in_polygon_2d((px, py), poly_2d)
                     and not is_occupied(px, py, 8.0)
                     and not inside_any_building(px, py)
-                    and not is_on_road(px, py, 0.0, margin=2.5)
+                    and not is_on_road(px, py, pz, margin=2.5)
                 ):
                     if rng.random() < 0.50:
                         asset = rng.choice(CARLA_PALM_TREES)
-                        add_instance(asset, px, py, 0.0, rng.uniform(0.0, 360.0), rng.uniform(0.9, 1.15), is_bush=False)
+                        add_instance(asset, px, py, pz, rng.uniform(0.0, 360.0), rng.uniform(0.9, 1.15), is_bush=False)
                     else:
                         asset = rng.choice(CARLA_PLAZA_PLANTERS)
-                        add_instance(asset, px, py, 0.0, rng.uniform(0.0, 360.0), 1.0, is_bush=True)
+                        add_instance(asset, px, py, pz, rng.uniform(0.0, 360.0), 1.0, is_bush=True)
 
     # -------------------------------------------------------------------------
     # D. Street Avenue Trees Along Sidewalk Curbs

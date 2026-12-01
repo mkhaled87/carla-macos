@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -26,7 +27,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any
+from typing import Any, Callable, Sequence
 import xml.etree.ElementTree as ET
 
 _current_dir = Path(__file__).resolve().parent
@@ -50,6 +51,177 @@ elif (_current_dir.parent.parent / "Util" / "MapBuilder" / "cmesh.py").is_file()
     _mb = _current_dir.parent.parent / "Util" / "MapBuilder"
     if str(_mb) not in sys.path:
         sys.path.insert(0, str(_mb))
+
+
+# =============================================================================
+# Runtime Dependency Validation (Fail-Fast with Install Hints)
+# =============================================================================
+
+# (import_name, pip_package_or_None_for_carla_wheel, why_required)
+REQUIRED_BUILD_DEPENDENCIES: tuple[tuple[str, str | None, str], ...] = (
+    (
+        "carla",
+        None,
+        "CARLA Python API (OpenDRIVE parsing, geographic projection, and road waypoints)",
+    ),
+    (
+        "numpy",
+        "numpy",
+        "3D mesh, elevation DEM, and spatial geometry computation",
+    ),
+    (
+        "PIL",
+        "pillow",
+        "PBR facade/road textures, traffic sign atlases, and aerial imagery",
+    ),
+    (
+        "cv2",
+        "opencv-python",
+        "boolean road carving for grass/parks/satellite terrain, 3D elevation DEM masks, "
+        "building road-clearance portals, and outer sidewalk promenades",
+    ),
+    (
+        "matplotlib",
+        "matplotlib",
+        "3D interior Steiner Delaunay triangulation for terrain meshes",
+    ),
+)
+
+DRACO_DEPENDENCY: tuple[str, str, str] = (
+    "DracoPy",
+    "DracoPy",
+    "decoding Draco-compressed 3D .glb/.gltf models (KHR_draco_mesh_compression)",
+)
+
+
+def _find_bundled_carla_wheel(search_roots: Sequence[Path] | None = None) -> Path | None:
+    roots = list(search_roots) if search_roots is not None else [
+        _repo_root / "PythonAPI" / "carla" / "dist",
+        _repo_root / "Build" / "PythonAPI" / "dist",
+    ]
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    candidates: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            candidates.extend(sorted(root.glob("carla-*.whl")))
+    for whl in candidates:
+        if py_tag in whl.name:
+            return whl
+    return candidates[0] if candidates else None
+
+
+def check_build_dependencies(
+    *,
+    need_carla: bool = True,
+    need_build_extras: bool = True,
+    need_draco: bool = False,
+    module_finder: Callable[[str], Any] | None = None,
+) -> list[tuple[str, str | None, str]]:
+    """
+    Returns a list of missing required dependencies as (import_name, pip_package, reason).
+    An empty list means all required dependencies are importable.
+    """
+    finder = module_finder or importlib.util.find_spec
+    checks: list[tuple[str, str | None, str]] = []
+    for imp_name, pip_pkg, reason in REQUIRED_BUILD_DEPENDENCIES:
+        if imp_name == "carla" and not need_carla:
+            continue
+        if imp_name in ("cv2", "matplotlib") and not need_build_extras:
+            continue
+        checks.append((imp_name, pip_pkg, reason))
+    if need_draco:
+        checks.append(DRACO_DEPENDENCY)
+
+    missing: list[tuple[str, str | None, str]] = []
+    for imp_name, pip_pkg, reason in checks:
+        try:
+            spec = finder(imp_name)
+        except Exception:
+            spec = None
+        if spec is None:
+            missing.append((imp_name, pip_pkg, reason))
+    return missing
+
+
+def detect_model_extensions(model_paths: Sequence[Path]) -> tuple[bool, bool]:
+    """
+    Scans .glb/.gltf files to detect whether any use Draco mesh compression
+    (KHR_draco_mesh_compression) or KTX2/BasisU textures (KHR_texture_basisu).
+    """
+    uses_draco = False
+    uses_ktx2 = False
+    for p in model_paths:
+        if not p.is_file() or p.suffix.lower() not in (".glb", ".gltf"):
+            continue
+        try:
+            # Header + JSON chunk of glTF/GLB sits at the beginning of the file
+            with open(p, "rb") as fh:
+                head = fh.read(262144)
+            if b"KHR_draco_mesh_compression" in head:
+                uses_draco = True
+            if b"KHR_texture_basisu" in head:
+                uses_ktx2 = True
+            if uses_draco and uses_ktx2:
+                break
+        except OSError:
+            continue
+    return uses_draco, uses_ktx2
+
+
+def format_missing_dependencies_message(
+    missing: Sequence[tuple[str, str | None, str]],
+    *,
+    context: str = "carla-map build",
+    python_exe: str | None = None,
+    wheel_path: Path | None = None,
+) -> str:
+    py = python_exe or sys.executable or "python3.10"
+    lines = [
+        f"[carla-map] ERROR: Missing required Python package(s) for '{context}':",
+    ]
+    pip_pkgs: list[str] = []
+    carla_missing = False
+    for imp_name, pip_pkg, reason in missing:
+        if imp_name == "carla":
+            carla_missing = True
+            lines.append(f"  - carla (import 'carla'): {reason}")
+        else:
+            pkg_label = pip_pkg or imp_name
+            lines.append(f"  - {pkg_label} (import '{imp_name}'): {reason}")
+            if pip_pkg and pip_pkg not in pip_pkgs:
+                pip_pkgs.append(pip_pkg)
+
+    lines.append("")
+    lines.append(f"Install into the Python interpreter running carla-map ({py}):")
+    if carla_missing:
+        whl = wheel_path if wheel_path is not None else _find_bundled_carla_wheel()
+        whl_str = str(whl) if whl is not None else "<path/to/PythonAPI/carla/dist/carla-*.whl>"
+        lines.append(f"  {py} -m pip install {whl_str}")
+    if pip_pkgs:
+        lines.append(f"  {py} -m pip install {' '.join(pip_pkgs)}")
+        req_file = _current_dir / "requirements.txt"
+        if not req_file.is_file():
+            req_file = _repo_root / "Util" / "MapBuilder" / "requirements.txt"
+        if req_file.is_file():
+            lines.append(f"  # Or install all Map Maker dependencies at once:")
+            lines.append(f"  {py} -m pip install -r {req_file}")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    _cli_subcmd = next((a for a in sys.argv[1:] if not a.startswith("-")), "")
+    _is_help = any(a in ("-h", "--help") for a in sys.argv[1:])
+    if not _is_help:
+        _need_build = _cli_subcmd == "build"
+        _early_missing = check_build_dependencies(
+            need_carla=True,
+            need_build_extras=_need_build,
+            need_draco=False,
+        )
+        if _early_missing:
+            _ctx = f"carla-map {_cli_subcmd}".strip() if _cli_subcmd else "carla-map"
+            print(format_missing_dependencies_message(_early_missing, context=_ctx), file=sys.stderr)
+            sys.exit(1)
 
 import carla
 
@@ -153,6 +325,7 @@ try:
         analyze_satellite_parcels,
         compute_spectral_classification,
         fetch_or_load_satellite_imagery,
+        find_companion_satellite_image,
         generate_satellite_green_mesh_and_foliage,
         generate_satellite_parking_layers,
         render_satellite_diagnostic_overlay,
@@ -305,6 +478,7 @@ except ImportError:
         analyze_satellite_parcels,
         compute_spectral_classification,
         fetch_or_load_satellite_imagery,
+        find_companion_satellite_image,
         generate_satellite_green_mesh_and_foliage,
         generate_satellite_parking_layers,
         render_satellite_diagnostic_overlay,
@@ -365,6 +539,130 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # Subcommand: init
 # =============================================================================
 
+def _stage_osm_companion_assets(
+    src_osm: Path,
+    out_dir: Path,
+    explicit_models_dir: str | Path | None = None,
+) -> tuple[int, int]:
+    """
+    Stages 3D model directories/files, companion manifest.json, and companion satellite
+    imagery associated with `src_osm` into the initialized project `out_dir`.
+
+    Returns (staged_model_files_count, unresolved_osm_model_refs_count).
+    """
+    staged_files: set[Path] = set()
+    model_exts = {".glb", ".gltf", ".obj"}
+
+    def _copy_dir_into(src_dir: Path, dst_dir: Path) -> int:
+        if not src_dir.is_dir():
+            return 0
+        if src_dir.resolve() == dst_dir.resolve():
+            return 0
+        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+        cnt = 0
+        for p in dst_dir.rglob("*"):
+            if p.is_file() and p.suffix.lower() in model_exts:
+                staged_files.add(p.resolve())
+                cnt += 1
+        return cnt
+
+    # 1. Explicit --models-dir takes priority and stages into <project>/models/
+    if explicit_models_dir:
+        exp_dir = Path(explicit_models_dir).resolve()
+        if exp_dir.is_dir():
+            cnt = _copy_dir_into(exp_dir, out_dir / "models")
+            print(f"[carla-map] Staged 3D models directory: {exp_dir} -> models/ ({cnt} model file(s))")
+        else:
+            print(f"[carla-map] Warning: --models-dir '{exp_dir}' does not exist or is not a directory.")
+
+    # 2. Auto-stage sibling `models/` directory beside src_osm (standard HERE/CARLA layout)
+    sibling_models = src_osm.parent / "models"
+    if sibling_models.is_dir() and not explicit_models_dir:
+        cnt = _copy_dir_into(sibling_models, out_dir / "models")
+        print(f"[carla-map] Staged companion 3D models directory: {sibling_models.name}/ -> models/ ({cnt} model file(s))")
+
+    # 3. Auto-stage companion manifest.json sitting directly beside src_osm
+    sibling_manifest = src_osm.parent / "manifest.json"
+    if sibling_manifest.is_file() and not (out_dir / "models" / "manifest.json").is_file():
+        (out_dir / "models").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sibling_manifest, out_dir / "models" / "manifest.json")
+        print("[carla-map] Staged companion 3D models manifest: manifest.json -> models/manifest.json")
+
+    # 4. Scan OSM `3d:model` / `model` tags to stage any custom relative subdirs or loose model files
+    osm_model_refs: list[str] = []
+    try:
+        root = ET.parse(str(src_osm)).getroot()
+        for elem in list(root.findall("node")) + list(root.findall("way")) + list(root.findall("relation")):
+            for tag in elem.findall("tag"):
+                k = tag.get("k", "")
+                if k in ("3d:model", "model"):
+                    val = (tag.get("v") or "").strip()
+                    if val:
+                        osm_model_refs.append(val)
+    except Exception:
+        pass
+
+    copied_subdirs: set[Path] = set()
+    unresolved_refs: list[str] = []
+    for ref in osm_model_refs:
+        raw = Path(ref)
+        # Skip if already staged into out_dir (via explicit --models-dir or sibling models/)
+        if (out_dir / raw).is_file() or (out_dir / "models" / raw.name).is_file() or (out_dir / "osm" / raw).is_file():
+            continue
+
+        # Try resolving relative to src_osm.parent (or absolute path)
+        src_file: Path | None = None
+        if raw.is_absolute() and raw.is_file():
+            src_file = raw
+        else:
+            for cand in (src_osm.parent / raw, src_osm.parent / raw.name):
+                if cand.is_file():
+                    src_file = cand.resolve()
+                    break
+
+        if src_file is None:
+            unresolved_refs.append(ref)
+            continue
+
+        # Preserve relative subdirectory under project root (avoiding path traversal outside project)
+        if not raw.is_absolute() and ".." not in raw.parts and len(raw.parts) > 1:
+            top_subdir_name = raw.parts[0]
+            src_subdir = (src_osm.parent / top_subdir_name).resolve()
+            if src_subdir.is_dir() and src_subdir not in copied_subdirs:
+                copied_subdirs.add(src_subdir)
+                cnt = _copy_dir_into(src_subdir, out_dir / top_subdir_name)
+                print(f"[carla-map] Staged OSM-referenced 3D models folder: {top_subdir_name}/ ({cnt} model file(s))")
+            else:
+                dst_file = out_dir / raw
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+                staged_files.add(dst_file.resolve())
+        else:
+            (out_dir / "models").mkdir(parents=True, exist_ok=True)
+            dst_file = out_dir / "models" / src_file.name
+            shutil.copy2(src_file, dst_file)
+            staged_files.add(dst_file.resolve())
+
+    if unresolved_refs:
+        sample = ", ".join(unresolved_refs[:3])
+        more = f" (+{len(unresolved_refs) - 3} more)" if len(unresolved_refs) > 3 else ""
+        print(
+            f"[carla-map] Warning: {src_osm.name} references {len(unresolved_refs)} 3D model(s) "
+            f"not found beside the OSM file (e.g. {sample}{more}). "
+            f"Pass --models-dir <dir> to 'carla-map init' or 'carla-map build', or copy them into {out_dir / 'models'}."
+        )
+
+    # 5. Stage matching companion <osm_stem>_satellite.{jpg,png} if present beside src_osm
+    for ext in (".jpg", ".png"):
+        sat_cand = src_osm.with_name(f"{src_osm.stem}_satellite{ext}")
+        if sat_cand.is_file():
+            shutil.copy2(sat_cand, out_dir / "osm" / sat_cand.name)
+            print(f"[carla-map] Staged companion satellite orthophoto: {sat_cand.name}")
+            break
+
+    return len(staged_files), len(unresolved_refs)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     """Scaffolds a new map creation project directory."""
     raw_name = args.name.strip()
@@ -404,6 +702,16 @@ def cmd_init(args: argparse.Namespace) -> int:
             shutil.copy2(src_osm, dest_osm)
             osm_file_rel = f"osm/{src_osm.name}"
             print(f"[carla-map] Staged initial OSM network: {src_osm.name}")
+            _stage_osm_companion_assets(
+                src_osm,
+                out_dir,
+                explicit_models_dir=getattr(args, "models_dir", None),
+            )
+    elif getattr(args, "models_dir", None):
+        exp_dir = Path(args.models_dir).resolve()
+        if exp_dir.is_dir():
+            shutil.copytree(exp_dir, out_dir / "models", dirs_exist_ok=True)
+            print(f"[carla-map] Staged 3D models directory: {exp_dir} -> models/")
 
     if args.xodr:
         src_xodr = Path(args.xodr).resolve()
@@ -756,6 +1064,55 @@ def cmd_build(args: argparse.Namespace) -> int:
     if not osm_path and not xodr_path:
         print("[carla-map] ERROR: Neither OpenStreetMap (.osm) nor OpenDRIVE (.xodr) source file provided.")
         return 1
+
+    # Upfront runtime dependency validation (fail fast with install hints instead of silently degrading)
+    candidate_models: list[Path] = list(mesh_files)
+    osm_3d_cfg_pre = recipe_dict.get("osm_3d_models", {"enabled": True})
+    no_osm_3d_pre = getattr(args, "no_osm_3d_models", False) or not osm_3d_cfg_pre.get("enabled", True)
+    if not no_osm_3d_pre:
+        model_dirs_pre: list[Path] = []
+        models_dir_arg_pre = getattr(args, "models_dir", None) or osm_3d_cfg_pre.get("models_dir")
+        if models_dir_arg_pre:
+            md_p = Path(models_dir_arg_pre)
+            if not md_p.is_absolute():
+                md_p = (project_dir / md_p).resolve()
+            model_dirs_pre.append(md_p)
+        if (project_dir / "models").is_dir():
+            model_dirs_pre.append(project_dir / "models")
+        if osm_path is not None and (osm_path.parent / "models").is_dir():
+            model_dirs_pre.append(osm_path.parent / "models")
+        for mdir in model_dirs_pre:
+            if mdir.is_dir():
+                for ext in ("*.glb", "*.gltf"):
+                    candidate_models.extend(mdir.rglob(ext))
+        # Also include any custom relative model subdirectories staged under project_dir
+        if project_dir.is_dir():
+            for child in project_dir.iterdir():
+                if child.is_dir() and not child.name.endswith(".carlamap") and child.name not in ("osm", "opendrive", "textures", "placements"):
+                    for ext in ("*.glb", "*.gltf"):
+                        candidate_models.extend(child.rglob(ext))
+
+    need_draco, uses_ktx2 = detect_model_extensions(candidate_models)
+    missing_deps = check_build_dependencies(
+        need_carla=True,
+        need_build_extras=True,
+        need_draco=need_draco,
+    )
+    if missing_deps:
+        print(format_missing_dependencies_message(missing_deps, context="carla-map build"), file=sys.stderr)
+        return 1
+
+    if uses_ktx2 and not (shutil.which("basisu") or shutil.which("ktx")):
+        print(
+            "[carla-map] Notice: 3D models contain KTX2/BasisU textures (KHR_texture_basisu) "
+            "but neither 'ktx' nor 'basisu' CLI was found on PATH; those textures may fall back to untextured shading. "
+            "Install KTX-Software (e.g. 'brew install ktx' on macOS) for full KTX2 decoding."
+        )
+    if importlib.util.find_spec("scipy") is None:
+        print(
+            "[carla-map] Tip: Optional package 'scipy' is not installed (using slower grid fallback for "
+            f"sidewalk elevation queries). For faster builds: {sys.executable} -m pip install scipy"
+        )
 
     print(f"[carla-map] Building map bundle '{map_name}'...")
 
@@ -1401,6 +1758,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     # -------------------------------------------------------------------------
     vegetation_file_rel: str | None = None
     vegetation_placements: list[dict[str, Any]] = []
+    veg_occupied_xy: list[tuple[float, float]] = []
+    ground_elev_fn = (
+        elevation_model.sample_ground_z
+        if (elevation_model is not None and getattr(elevation_model, "has_elevation", False))
+        else None
+    )
     osm_veg_cfg = recipe_dict.get("osm_vegetation", {"enabled": True})
     no_vegetation = getattr(args, "no_vegetation", False) or not osm_veg_cfg.get("enabled", True)
 
@@ -1413,9 +1776,15 @@ def cmd_build(args: argparse.Namespace) -> int:
             carla_map=carla_map,
             project_coord_fn=project_lat_lon,
             building_polygons=b_polys_for_veg,
+            elevation_fn=ground_elev_fn,
         )
         if veg_placements:
             vegetation_placements = veg_placements
+            for grp in veg_placements:
+                for tf in grp.get("transforms", []):
+                    loc = tf.get("location")
+                    if loc and len(loc) >= 2:
+                        veg_occupied_xy.append((float(loc[0]), float(loc[1])))
             for obs_v, obs_t in veg_obstacles:
                 obstacle_surfaces.append((obs_v, obs_t))
 
@@ -1429,22 +1798,37 @@ def cmd_build(args: argparse.Namespace) -> int:
     # -------------------------------------------------------------------------
     # 5d. Satellite & Aerial Imagery Integration (Parcels, Parks & Parking Lots)
     # -------------------------------------------------------------------------
+    # Only runs automatically when a local orthophoto is provided (--satellite-image or a
+    # matching <osm_stem>_satellite.{jpg,png} companion file) or when explicitly opted in via
+    # --satellite-imagery / recipe satellite_imagery.enabled=true. This keeps offline OSM
+    # builds 100% deterministic across machines without speculative online tile overlays.
     satellite_file_rel: str | None = None
     sat_parked_cars: list[ClutterItem] = []
-    osm_sat_cfg = recipe_dict.get("satellite_imagery", {"enabled": True})
-    no_satellite = getattr(args, "no_satellite_imagery", False) or not osm_sat_cfg.get("enabled", True)
+    osm_sat_cfg = recipe_dict.get("satellite_imagery", {})
+    explicit_sat_disabled = getattr(args, "no_satellite_imagery", False) or (osm_sat_cfg.get("enabled") is False)
+    explicit_sat_enabled = getattr(args, "satellite_imagery", False) or (osm_sat_cfg.get("enabled") is True)
     no_sat_veg = getattr(args, "no_satellite_vegetation", False) or not osm_sat_cfg.get("vegetation_enabled", True)
     no_sat_parking = getattr(args, "no_satellite_parking", False) or not osm_sat_cfg.get("parking_enabled", True)
     custom_sat_img = getattr(args, "satellite_image", None) or osm_sat_cfg.get("image_path")
+    has_local_sat_img = bool(custom_sat_img) or (find_companion_satellite_image(osm_path) is not None)
+    run_satellite = (not explicit_sat_disabled) and (has_local_sat_img or explicit_sat_enabled)
 
-    if osm_path and not no_satellite:
+    if osm_path and not explicit_sat_disabled and not run_satellite:
+        print(
+            "[carla-map] Skipping optional satellite imagery overlay "
+            "(no --satellite-image or companion *_satellite.{jpg,png} found; "
+            "pass --satellite-imagery to fetch online aerial tiles)."
+        )
+
+    if osm_path and run_satellite:
         print(f"[carla-map] Ingesting and cross-referencing aerial/satellite imagery...")
         try:
-            # Parse OSM bounding box
+            # Parse OSM bounding box (prefer <bounds>, else compute from <node> coordinates)
             osm_bounds = None
             try:
                 tree = ET.parse(osm_path)
-                bounds_el = tree.getroot().find("bounds")
+                root_sat = tree.getroot()
+                bounds_el = root_sat.find("bounds")
                 if bounds_el is not None:
                     osm_bounds = (
                         float(bounds_el.get("minlat")),
@@ -1452,120 +1836,203 @@ def cmd_build(args: argparse.Namespace) -> int:
                         float(bounds_el.get("maxlat")),
                         float(bounds_el.get("maxlon")),
                     )
+                else:
+                    lats: list[float] = []
+                    lons: list[float] = []
+                    for nd in root_sat.findall("node"):
+                        la, lo = nd.get("lat"), nd.get("lon")
+                        if la is not None and lo is not None:
+                            lats.append(float(la))
+                            lons.append(float(lo))
+                    if lats and lons:
+                        osm_bounds = (min(lats), min(lons), max(lats), max(lons))
             except Exception:
                 pass
 
             if osm_bounds is None:
-                osm_bounds = (48.138, 11.564, 48.142, 11.570)
-
-            sat_img, sat_meta = fetch_or_load_satellite_imagery(
-                osm_bounds[0], osm_bounds[1], osm_bounds[2], osm_bounds[3],
-                zoom=18,
-                custom_image_path=custom_sat_img,
-                osm_path=osm_path,
-            )
-            sat_classification = compute_spectral_classification(sat_img)
-            sat_proj = SatelliteProjector(sat_meta, project_lat_lon)
-
-            # Ground-level building polygons for exclusion (skips elevated skybridges)
-            b_polys_for_sat = list(ground_building_polys)
-
-            # Map bounds in simulation space
-            all_x_sat = [wp.transform.location.x for wp in waypoints]
-            all_y_sat = [wp.transform.location.y for wp in waypoints]
-            sat_map_bounds = (min(all_x_sat), max(all_x_sat), min(all_y_sat), max(all_y_sat))
-
-            green_parcels, parking_lots = analyze_satellite_parcels(
-                sat_meta, sat_classification, sat_proj, b_polys_for_sat, carla_map, sat_map_bounds
-            )
-
-            # A. Green park & vegetation infill
-            if not no_sat_veg and green_parcels:
-                sat_green_mesh, sat_hism_veg, sat_obs, sat_foliage = generate_satellite_green_mesh_and_foliage(
-                    green_parcels, carla_map, b_polys_for_sat
+                print("[carla-map] Warning: Could not determine geographic bounds from OSM; skipping satellite imagery.")
+            else:
+                sat_img, sat_meta = fetch_or_load_satellite_imagery(
+                    osm_bounds[0], osm_bounds[1], osm_bounds[2], osm_bounds[3],
+                    zoom=18,
+                    custom_image_path=custom_sat_img,
+                    osm_path=osm_path,
                 )
-                if sat_green_mesh["vertices"]:
-                    g_cmesh_path = bundle_dir / "Meshes" / "osm_terrain_satellite.cmesh"
-                    write_cmesh_file(
-                        g_cmesh_path,
-                        vertices=sat_green_mesh["vertices"],
-                        triangles=sat_green_mesh["triangles"],
-                        normals=sat_green_mesh["normals"],
-                        uvs=sat_green_mesh["uvs"],
+                if getattr(sat_meta, "is_synthetic", False):
+                    print(
+                        "[carla-map] Notice: Aerial/satellite imagery unavailable offline; "
+                        "skipping synthetic satellite overlay (pass --satellite-image to supply a local orthophoto)."
                     )
-                    layers.append({
-                        "name": "OSM_Terrain_Satellite_Grass",
-                        "mesh_file": "Meshes/osm_terrain_satellite.cmesh",
-                        "material_preset": "grass",
-                        "semantic_label": "Vegetation",
-                        "mobility": "Static",
-                        "z_elevation": -0.01,
-                    })
-                    walkable_surfaces.append((sat_green_mesh["vertices"], sat_green_mesh["triangles"]))
+                else:
+                    sat_classification = compute_spectral_classification(sat_img)
+                    sat_proj = SatelliteProjector(sat_meta, project_lat_lon)
 
-                if sat_hism_veg:
-                    vegetation_placements.extend(sat_hism_veg)
-                for obs_v, obs_t in sat_obs:
-                    obstacle_surfaces.append((obs_v, obs_t))
+                    # Ground-level building polygons for exclusion (skips elevated skybridges)
+                    b_polys_for_sat = list(ground_building_polys)
 
-            # B. Surface parking lots & parked cars
-            if not no_sat_parking and parking_lots:
-                lot_mesh, stall_mesh, s_cars = generate_satellite_parking_layers(parking_lots, carla_map)
-                if lot_mesh["vertices"]:
-                    lot_cmesh_path = bundle_dir / "Meshes" / "osm_parking_lots.cmesh"
-                    write_cmesh_file(
-                        lot_cmesh_path,
-                        vertices=lot_mesh["vertices"],
-                        triangles=lot_mesh["triangles"],
-                        normals=lot_mesh["normals"],
-                        uvs=lot_mesh["uvs"],
+                    # Extract water, existing OSM parks/plazas, bridges, and elevated railways so
+                    # satellite layers never duplicate OSM parks or overlap roads/water/bridges.
+                    sat_water_polys: list[list[tuple[float, float]]] = []
+                    sat_existing_terrain_polys: list[list[tuple[float, float]]] = []
+                    try:
+                        for tp in extract_osm_terrain_polygons(osm_path):
+                            tpts = [project_lat_lon(lat, lon)[:2] for lat, lon in tp.outer_nodes]
+                            if len(tpts) < 3:
+                                continue
+                            if tp.category == "water":
+                                sat_water_polys.append(tpts)
+                            elif tp.category in ("grass", "plaza"):
+                                sat_existing_terrain_polys.append(tpts)
+                    except Exception:
+                        pass
+
+                    sat_bridge_lines: list[list[tuple[float, float]]] = []
+                    sat_elev_rail: list[list[tuple[float, float]]] = []
+                    try:
+                        try:
+                            from Util.MapBuilder.osm_bridges import extract_bridge_exclusion_zones
+                        except ImportError:
+                            from osm_bridges import extract_bridge_exclusion_zones
+                        sat_bridge_lines, br_water = extract_bridge_exclusion_zones(
+                            osm_path, lambda lat, lon: project_lat_lon(lat, lon)[:2]
+                        )
+                        if not sat_water_polys and br_water:
+                            sat_water_polys = br_water
+                    except Exception:
+                        pass
+                    try:
+                        sat_elev_rail = extract_elevated_railway_corridors(
+                            osm_path, lambda lat, lon: project_lat_lon(lat, lon)[:2]
+                        )
+                    except Exception:
+                        pass
+
+                    # Map bounds in simulation space
+                    all_x_sat = [wp.transform.location.x for wp in waypoints]
+                    all_y_sat = [wp.transform.location.y for wp in waypoints]
+                    sat_map_bounds = (min(all_x_sat), max(all_x_sat), min(all_y_sat), max(all_y_sat))
+
+                    green_parcels, parking_lots = analyze_satellite_parcels(
+                        sat_meta,
+                        sat_classification,
+                        sat_proj,
+                        b_polys_for_sat,
+                        carla_map,
+                        sat_map_bounds,
+                        water_polys=sat_water_polys,
+                        bridge_lines=sat_bridge_lines,
+                        elevation_fn=ground_elev_fn,
                     )
-                    layers.append({
-                        "name": "OSM_Parking_Lots",
-                        "mesh_file": "Meshes/osm_parking_lots.cmesh",
-                        "material_preset": "road_asphalt",
-                        "semantic_label": "Ground",
-                        "mobility": "Static",
-                        "z_elevation": 0.008,
-                    })
-                    walkable_surfaces.append((lot_mesh["vertices"], lot_mesh["triangles"]))
 
-                if stall_mesh["vertices"]:
-                    stall_cmesh_path = bundle_dir / "Meshes" / "osm_parking_stalls.cmesh"
-                    write_cmesh_file(
-                        stall_cmesh_path,
-                        vertices=stall_mesh["vertices"],
-                        triangles=stall_mesh["triangles"],
-                        normals=stall_mesh["normals"],
-                        uvs=stall_mesh["uvs"],
+                    try:
+                        from Util.MapBuilder.osm_terrain import build_road_corridor_grid_for_terrain
+                    except ImportError:
+                        from osm_terrain import build_road_corridor_grid_for_terrain
+                    sat_road_grid = build_road_corridor_grid_for_terrain(carla_map) if (green_parcels or parking_lots) else None
+
+                    # A. Green park & vegetation infill (strictly road/sidewalk/water/OSM-park carved)
+                    if not no_sat_veg and green_parcels:
+                        sat_green_mesh, sat_hism_veg, sat_obs, sat_foliage = generate_satellite_green_mesh_and_foliage(
+                            green_parcels,
+                            carla_map,
+                            b_polys_for_sat,
+                            road_grid=sat_road_grid,
+                            water_polys=sat_water_polys,
+                            bridge_lines=sat_bridge_lines,
+                            elev_rail_corridors=sat_elev_rail,
+                            existing_terrain_polys=sat_existing_terrain_polys,
+                            occupied_coords=veg_occupied_xy,
+                            elevation_fn=ground_elev_fn,
+                        )
+                        if sat_green_mesh["vertices"]:
+                            g_cmesh_path = bundle_dir / "Meshes" / "osm_terrain_satellite.cmesh"
+                            write_cmesh_file(
+                                g_cmesh_path,
+                                vertices=sat_green_mesh["vertices"],
+                                triangles=sat_green_mesh["triangles"],
+                                normals=sat_green_mesh["normals"],
+                                uvs=sat_green_mesh["uvs"],
+                            )
+                            layers.append({
+                                "name": "OSM_Terrain_Satellite_Grass",
+                                "mesh_file": "Meshes/osm_terrain_satellite.cmesh",
+                                "material_preset": "grass",
+                                "semantic_label": "Vegetation",
+                                "mobility": "Static",
+                                "z_elevation": -0.025,
+                            })
+                            walkable_surfaces.append((sat_green_mesh["vertices"], sat_green_mesh["triangles"], "grass"))
+
+                        if sat_hism_veg:
+                            vegetation_placements.extend(sat_hism_veg)
+                        for obs_v, obs_t in sat_obs:
+                            obstacle_surfaces.append((obs_v, obs_t))
+
+                    # B. Surface parking lots & parked cars (strictly road/sidewalk/water/building carved)
+                    if not no_sat_parking and parking_lots:
+                        lot_mesh, stall_mesh, s_cars = generate_satellite_parking_layers(
+                            parking_lots,
+                            carla_map,
+                            road_grid=sat_road_grid,
+                            water_polys=sat_water_polys,
+                            building_polygons=b_polys_for_sat,
+                            elevation_fn=ground_elev_fn,
+                        )
+                        if lot_mesh["vertices"]:
+                            lot_cmesh_path = bundle_dir / "Meshes" / "osm_parking_lots.cmesh"
+                            write_cmesh_file(
+                                lot_cmesh_path,
+                                vertices=lot_mesh["vertices"],
+                                triangles=lot_mesh["triangles"],
+                                normals=lot_mesh["normals"],
+                                uvs=lot_mesh["uvs"],
+                            )
+                            layers.append({
+                                "name": "OSM_Parking_Lots",
+                                "mesh_file": "Meshes/osm_parking_lots.cmesh",
+                                "material_preset": "road_asphalt",
+                                "semantic_label": "Ground",
+                                "mobility": "Static",
+                                "z_elevation": 0.008,
+                            })
+                            walkable_surfaces.append((lot_mesh["vertices"], lot_mesh["triangles"], "sidewalk"))
+
+                        if stall_mesh["vertices"]:
+                            stall_cmesh_path = bundle_dir / "Meshes" / "osm_parking_stalls.cmesh"
+                            write_cmesh_file(
+                                stall_cmesh_path,
+                                vertices=stall_mesh["vertices"],
+                                triangles=stall_mesh["triangles"],
+                                normals=stall_mesh["normals"],
+                                uvs=stall_mesh["uvs"],
+                            )
+                            layers.append({
+                                "name": "OSM_Parking_Stalls",
+                                "mesh_file": "Meshes/osm_parking_stalls.cmesh",
+                                "material_preset": "crosswalk",
+                                "semantic_label": "RoadLines",
+                                "mobility": "Static",
+                                "z_elevation": 0.028,
+                            })
+
+                        if s_cars:
+                            sat_parked_cars.extend(s_cars)
+
+                    # Save manifest & diagnostic overlay
+                    placements_dir = bundle_dir / "Placements"
+                    placements_dir.mkdir(parents=True, exist_ok=True)
+                    sat_manifest_path = placements_dir / "satellite_analysis.json"
+                    save_satellite_manifest(green_parcels, parking_lots, sat_parked_cars, sat_manifest_path)
+                    satellite_file_rel = "Placements/satellite_analysis.json"
+
+                    # Diagnostic render
+                    images_dir = bundle_dir / "Images"
+                    images_dir.mkdir(parents=True, exist_ok=True)
+                    diag_path = images_dir / "satellite_analysis.png"
+                    render_satellite_diagnostic_overlay(
+                        sat_img, sat_meta, sat_classification, sat_proj, green_parcels, parking_lots, diag_path
                     )
-                    layers.append({
-                        "name": "OSM_Parking_Stalls",
-                        "mesh_file": "Meshes/osm_parking_stalls.cmesh",
-                        "material_preset": "crosswalk",
-                        "semantic_label": "RoadLines",
-                        "mobility": "Static",
-                        "z_elevation": 0.028,
-                    })
-
-                if s_cars:
-                    sat_parked_cars.extend(s_cars)
-
-            # Save manifest & diagnostic overlay
-            placements_dir = bundle_dir / "Placements"
-            placements_dir.mkdir(parents=True, exist_ok=True)
-            sat_manifest_path = placements_dir / "satellite_analysis.json"
-            save_satellite_manifest(green_parcels, parking_lots, sat_parked_cars, sat_manifest_path)
-            satellite_file_rel = "Placements/satellite_analysis.json"
-
-            # Diagnostic render
-            images_dir = bundle_dir / "Images"
-            images_dir.mkdir(parents=True, exist_ok=True)
-            diag_path = images_dir / "satellite_analysis.png"
-            render_satellite_diagnostic_overlay(
-                sat_img, sat_meta, sat_classification, sat_proj, green_parcels, parking_lots, diag_path
-            )
-            print(f"[carla-map] Satellite Analysis: {len(green_parcels)} green parcels, {len(parking_lots)} parking lots ({sum(l.num_stalls for l in parking_lots)} stalls, {len(sat_parked_cars)} parked cars).")
+                    print(f"[carla-map] Satellite Analysis: {len(green_parcels)} green parcels, {len(parking_lots)} parking lots ({sum(l.num_stalls for l in parking_lots)} stalls, {len(sat_parked_cars)} parked cars).")
         except Exception as exc:
             print(f"[carla-map] Warning: Satellite imagery processing notice: {exc}")
 
@@ -3707,6 +4174,7 @@ def main() -> int:
     p_init.add_argument("--output", "-o", help="Destination folder (default: current directory)")
     p_init.add_argument("--osm", help="Optional initial OpenStreetMap (.osm) file to stage")
     p_init.add_argument("--xodr", help="Optional initial OpenDRIVE (.xodr) file to stage")
+    p_init.add_argument("--models-dir", help="Optional directory containing OSM-referenced 3D models (e.g. models/*.glb) to stage")
     p_init.add_argument("--force", "-f", action="store_true", help="Overwrite existing project directory")
 
     # build
@@ -3734,6 +4202,7 @@ def main() -> int:
     p_build.add_argument("--no-all-junctions-tl", action="store_true", help="Disable automatic traffic light generation on all junctions during Osm2Odr conversion")
     p_build.add_argument("--no-crosswalks", action="store_true", help="Disable extraction and generation of pedestrian crosswalks and zebra markings")
     p_build.add_argument("--no-vegetation", action="store_true", help="Disable procedural 3D urban vegetation, avenue trees, and park foliage")
+    p_build.add_argument("--satellite-imagery", action="store_true", help="Enable online aerial/satellite imagery fetch even without --satellite-image or a companion *_satellite.{jpg,png}")
     p_build.add_argument("--no-satellite-imagery", action="store_true", help="Disable satellite and aerial orthophoto analysis")
     p_build.add_argument("--satellite-image", help="Direct path to custom aerial orthophoto image file (.jpg, .png, .tif)")
     p_build.add_argument("--no-satellite-vegetation", action="store_true", help="Disable satellite-verified green park and vegetation infill")

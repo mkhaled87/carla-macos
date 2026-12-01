@@ -956,7 +956,12 @@ def generate_stop_line_meshes(
     for sig in veh_signals:
         if carla_map is not None:
             s_stop = max(0.5, sig.s - 1.5)
-            wp = carla_map.get_waypoint_xodr(sig.road_id, sig.lane_id, s_stop)
+            wp = None
+            if sig.road_id >= 0 and sig.lane_id != 0:
+                try:
+                    wp = carla_map.get_waypoint_xodr(sig.road_id, sig.lane_id, s_stop)
+                except Exception:
+                    wp = None
             if wp is None:
                 try:
                     loc = carla.Location(x=sig.location[0], y=sig.location[1], z=sig.location[2])

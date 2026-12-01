@@ -1,0 +1,13 @@
+# Required Python packages for CARLA Editor-Free Map Maker (`carla-map build`)
+# Install into the same Python interpreter that has the `carla` wheel installed:
+#   python3.10 -m pip install -r Util/MapBuilder/requirements.txt
+numpy>=1.24.4
+pillow>=10.0.0
+opencv-python>=4.8.0
+matplotlib>=3.7.0
+
+# Required when building maps with Draco-compressed 3D .glb/.gltf models (e.g. HERE 3D landmarks)
+DracoPy>=1.4.0
+
+# Strongly recommended for faster nearest-sidewalk elevation KD-tree queries on large city maps
+scipy>=1.10.0
