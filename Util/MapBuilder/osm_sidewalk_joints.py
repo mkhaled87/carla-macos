@@ -1502,6 +1502,7 @@ def generate_junction_fill_mesh(
     """
     all_verts: list[tuple[float, float, float]] = []
     all_tris: list[tuple[int, int, int]] = []
+    deck_tris: list[tuple[int, int, int]] = []
     all_norms: list[tuple[float, float, float]] = []
     all_uvs: list[tuple[float, float]] = []
 
@@ -1868,4 +1869,645 @@ def generate_junction_fill_mesh(
         "uvs": all_uvs,
         "junctions_filled": junctions_filled,
         "filled_cells": total_filled_cells,
+    }
+
+
+# =============================================================================
+# Paved Building-Clipped Outer Sidewalk Aprons / Pedestrian Promenades (A1)
+# =============================================================================
+
+@dataclass
+class SidewalkApronConfig:
+    """Configuration for building-clipped outer pedestrian promenade aprons."""
+    enabled: bool = True
+    base_width_m: float = 2.5          # Standard outer apron beyond the 2.0 m curb sidewalk
+    building_snap_max_m: float = 4.8   # Bridge dirt gaps up to this distance when a building facade is adjacent
+    road_clearance_m: float = 0.28     # Strict safety buffer from all roadway asphalt/bike/parking lanes
+    building_clearance_m: float = 0.05 # Flush margin against building walls (never clips indoors)
+    water_clearance_m: float = 0.80    # River/canal clearance (never paves into water)
+    tuck_under_sidewalk_m: float = 0.25  # Tuck 25 cm under curb sidewalk edge -> zero cracks/seams
+    deck_elevation_m: float = 0.144    # ~8 mm below 0.1524 m OpenDRIVE sidewalk -> zero Z-fighting
+    skirt_depth_m: float = 0.20        # Downward outer stone edge skirt down to ground level
+    res_m: float = 0.25                # 25 cm morphological raster resolution
+    tile_size_m: float = 256.0         # Spatial tile span (bounds RAM for arbitrarily large cities)
+    tile_pad_m: float = 10.0           # Overlap padding for seamless cross-tile morphology
+    contour_simplify_m: float = 0.22   # Douglas-Peucker simplification removing pixel staircases
+    max_edge_len_m: float = 5.0        # Subdivide long outer edges so 3D terrain slope drapes smoothly
+    min_area_m2: float = 1.5           # Drop tiny disconnected micro-slivers
+    bridge_height_thresh_m: float = 1.0  # Skip elevated bridge sidewalks (>1 m above ground)
+    material_preset: str = "sidewalk_tiles"
+    uv_scale_m: float = 2.5            # World meters per UV tile
+
+
+def _signed_area_2d(ring: Sequence[tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(ring)
+    for i in range(n):
+        x0, y0 = ring[i]
+        x1, y1 = ring[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return 0.5 * area
+
+
+def _subdivide_ring_2d(ring: Sequence[tuple[float, float]], max_seg_m: float) -> list[tuple[float, float]]:
+    if max_seg_m <= 0.1 or len(ring) < 3:
+        return list(ring)
+    out: list[tuple[float, float]] = []
+    n = len(ring)
+    for i in range(n):
+        ax, ay = ring[i]
+        bx, by = ring[(i + 1) % n]
+        out.append((ax, ay))
+        d = math.hypot(bx - ax, by - ay)
+        if d > max_seg_m:
+            steps = int(math.ceil(d / max_seg_m))
+            for k in range(1, steps):
+                t = k / steps
+                out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+    return out
+
+
+def generate_sidewalk_apron_mesh(
+    carla_map: Any,
+    xodr_xml_content: str = "",
+    output_cmesh_path: str | Path | None = None,
+    config: SidewalkApronConfig | None = None,
+    sidewalk_joints_res: dict[str, Any] | None = None,
+    junction_fill_res: dict[str, Any] | None = None,
+    building_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
+    water_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
+    elevation_model: Any | None = None,
+) -> dict[str, Any]:
+    """
+    Generates paved, building-clipped outer pedestrian promenade strips extending outward
+    from every ground-level OpenDRIVE sidewalk and rounded intersection sidewalk joint.
+
+    Eliminates narrow 2.0 m sidewalk bottlenecks by adding a +2.5 m paved outer promenade
+    (snapping flush up to 4.8 m against nearby building facades to close dirt gaps) while
+    strictly respecting building walls, adjacent roadways, bridges, and water bodies.
+    """
+    cfg = config or SidewalkApronConfig()
+    empty = {
+        "vertices": [],
+        "triangles": [],
+        "normals": [],
+        "uvs": [],
+        "metrics": {"tiles": 0, "polygons": 0, "area_m2": 0.0, "vertices": 0, "triangles": 0},
+    }
+    if not cfg.enabled or carla_map is None or cv2 is None:
+        return empty
+
+    try:
+        from Util.MapBuilder.osm_buildings import triangulate_polygon_with_holes_2d
+    except ImportError:
+        from osm_buildings import triangulate_polygon_with_holes_2d  # type: ignore
+
+    try:
+        import carla as _carla_mod
+    except ImportError:
+        _carla_mod = None
+
+    # 1. Sample OpenDRIVE Sidewalk quads and non-sidewalk roadway exclusion quads
+    sw_quads: list[tuple[list[tuple[float, float]], float]] = []
+    sw_z_pts: list[tuple[float, float, float]] = []
+    road_quads: list[list[tuple[float, float]]] = []
+
+    has_elev_ground = elevation_model is not None and hasattr(elevation_model, "sample_ground_z")
+
+    def _is_bridge_point(px: float, py: float, pz: float) -> bool:
+        if not has_elev_ground:
+            return False
+        try:
+            gz = float(elevation_model.sample_ground_z(px, py))
+            return (pz - gz) > cfg.bridge_height_thresh_m
+        except Exception:
+            return False
+
+    # Collect unique (road_id, lane_id) lanes via OpenDRIVE XML (or fallback topology)
+    road_specs: list[tuple[int, float, list[tuple[int, str]]]] = []
+    if xodr_xml_content:
+        try:
+            root = ET.fromstring(xodr_xml_content)
+            for r_el in root.findall("road"):
+                rid = int(r_el.get("id", "0"))
+                rlen = float(r_el.get("length", "0"))
+                if rlen < 0.2:
+                    continue
+                linfo: dict[int, str] = {}
+                for ls in r_el.findall("./lanes/laneSection"):
+                    for grp in ("left", "right"):
+                        for l_el in ls.findall(f"./{grp}/lane"):
+                            lid = int(l_el.get("id", "0"))
+                            ltype = (l_el.get("type") or "").strip().lower()
+                            if lid != 0 and ltype:
+                                linfo[lid] = ltype
+                if linfo:
+                    road_specs.append((rid, rlen, list(linfo.items())))
+        except Exception:
+            road_specs = []
+
+    if not road_specs:
+        # Fallback: discover roads from carla_map.get_topology()
+        seen_rl: set[tuple[int, int]] = set()
+        by_road: dict[int, list[tuple[int, str]]] = defaultdict(list)
+        max_s_by_road: dict[int, float] = defaultdict(float)
+        for seg_a, seg_b in carla_map.get_topology():
+            for wp_ep in (seg_a, seg_b):
+                max_s_by_road[wp_ep.road_id] = max(max_s_by_road[wp_ep.road_id], float(wp_ep.s))
+                for step_fn in ("self", "get_left_lane", "get_right_lane"):
+                    cur = wp_ep if step_fn == "self" else getattr(wp_ep, step_fn)()
+                    seen_walk = set()
+                    while cur is not None and (cur.road_id, cur.lane_id) not in seen_walk:
+                        seen_walk.add((cur.road_id, cur.lane_id))
+                        key = (int(cur.road_id), int(cur.lane_id))
+                        if key not in seen_rl:
+                            seen_rl.add(key)
+                            lt = str(cur.lane_type).split(".")[-1].lower()
+                            by_road[int(cur.road_id)].append((int(cur.lane_id), lt))
+                        if step_fn == "self":
+                            break
+                        cur = getattr(cur, step_fn)()
+        for rid, llist in by_road.items():
+            if max_s_by_road[rid] >= 0.2:
+                road_specs.append((rid, max_s_by_road[rid], llist))
+
+    sample_step = 2.0
+    for rid, rlen, llist in road_specs:
+        n_steps = max(2, int(math.ceil(rlen / sample_step)))
+        for lid, ltype in llist:
+            is_sw = ltype == "sidewalk"
+            is_road = ltype in NON_SIDEWALK_LANE_TYPES
+            if not is_sw and not is_road:
+                continue
+            ring_l: list[tuple[float, float]] = []
+            ring_r: list[tuple[float, float]] = []
+            z_acc: list[float] = []
+            for k in range(n_steps + 1):
+                s_val = min(max(rlen * (k / n_steps), 0.05), max(0.05, rlen - 0.05))
+                wp = carla_map.get_waypoint_xodr(rid, lid, s_val)
+                if wp is None or wp.lane_width < 0.15:
+                    continue
+                loc = wp.transform.location
+                if is_sw and _is_bridge_point(float(loc.x), float(loc.y), float(loc.z)):
+                    continue
+                yaw = math.radians(wp.transform.rotation.yaw)
+                rx, ry = -math.sin(yaw), math.cos(yaw)
+                hw = 0.5 * float(wp.lane_width)
+                lx, ly = float(loc.x) - hw * rx, float(loc.y) - hw * ry
+                rxp, ryp = float(loc.x) + hw * rx, float(loc.y) + hw * ry
+                ring_l.append((lx, ly))
+                ring_r.append((rxp, ryp))
+                z_acc.append(float(loc.z))
+                if is_sw:
+                    sw_z_pts.append((float(loc.x), float(loc.y), float(loc.z)))
+
+            for k in range(len(ring_l) - 1):
+                quad = [ring_l[k], ring_l[k + 1], ring_r[k + 1], ring_r[k]]
+                if is_sw:
+                    sw_quads.append((quad, 0.5 * (z_acc[k] + z_acc[k + 1])))
+                else:
+                    road_quads.append(quad)
+
+            # Virtual open-end extension on non-sidewalk road mouths so circular apron dilation
+            # never wraps around unlinked map-boundary road exits or cul-de-sac openings.
+            if is_road and len(ring_l) >= 2:
+                ext_m = cfg.building_snap_max_m + 1.5
+                for end_idx, prev_idx in ((0, 1), (-1, -2)):
+                    el0, er0 = ring_l[end_idx], ring_r[end_idx]
+                    el1, er1 = ring_l[prev_idx], ring_r[prev_idx]
+                    mc0 = (0.5 * (el0[0] + er0[0]), 0.5 * (el0[1] + er0[1]))
+                    mc1 = (0.5 * (el1[0] + er1[0]), 0.5 * (el1[1] + er1[1]))
+                    dx, dy = mc0[0] - mc1[0], mc0[1] - mc1[1]
+                    dl = math.hypot(dx, dy)
+                    if dl > 1e-4:
+                        ux, uy = dx / dl, dy / dl
+                        # Probe slightly past this road end: only add virtual cap if no OTHER connected road continues
+                        has_continuation = False
+                        if _carla_mod is not None:
+                            px_pr, py_pr = mc0[0] + ux * 1.5, mc0[1] + uy * 1.5
+                            probe_loc = _carla_mod.Location(x=px_pr, y=py_pr, z=0.0)
+                            try:
+                                wp_cont = carla_map.get_waypoint(probe_loc, project_to_road=False, lane_type=_carla_mod.LaneType.Driving)
+                                if (
+                                    wp_cont is not None
+                                    and int(wp_cont.road_id) != rid
+                                    and math.hypot(wp_cont.transform.location.x - px_pr, wp_cont.transform.location.y - py_pr) <= 0.8
+                                ):
+                                    has_continuation = True
+                            except Exception:
+                                has_continuation = False
+                        if not has_continuation:
+                            road_quads.append([
+                                el0,
+                                (el0[0] + ux * ext_m, el0[1] + uy * ext_m),
+                                (er0[0] + ux * ext_m, er0[1] + uy * ext_m),
+                                er0,
+                            ])
+
+    # Include rounded sidewalk joints in mask_sw (so corners get smooth concentric corner plazas!)
+    sj_tris_2d: list[list[tuple[float, float]]] = []
+    if sidewalk_joints_res and sidewalk_joints_res.get("vertices") and sidewalk_joints_res.get("triangles"):
+        sj_v = sidewalk_joints_res["vertices"]
+        sj_t = sidewalk_joints_res["triangles"]
+        for i0, i1, i2 in sj_t:
+            v0, v1, v2 = sj_v[i0], sj_v[i1], sj_v[i2]
+            # Keep only top deck triangles (skip vertical curb/foundation skirts)
+            if abs(v0[2] - v1[2]) > 0.12 or abs(v1[2] - v2[2]) > 0.12:
+                continue
+            cx = (v0[0] + v1[0] + v2[0]) / 3.0
+            cy = (v0[1] + v1[1] + v2[1]) / 3.0
+            cz_road = ((v0[2] + v1[2] + v2[2]) / 3.0) - 0.1518
+            if _is_bridge_point(cx, cy, cz_road):
+                continue
+            sj_tris_2d.append([(v0[0], v0[1]), (v1[0], v1[1]), (v2[0], v2[1])])
+            sw_z_pts.append((cx, cy, cz_road))
+
+    # Include junction fill triangles in road exclusion mask
+    jf_tris_2d: list[list[tuple[float, float]]] = []
+    if junction_fill_res and junction_fill_res.get("vertices") and junction_fill_res.get("triangles"):
+        jf_v = junction_fill_res["vertices"]
+        jf_t = junction_fill_res["triangles"]
+        for i0, i1, i2 in jf_t:
+            v0, v1, v2 = jf_v[i0], jf_v[i1], jf_v[i2]
+            jf_tris_2d.append([(v0[0], v0[1]), (v1[0], v1[1]), (v2[0], v2[1])])
+
+    if not sw_quads and not sj_tris_2d:
+        return empty
+
+    # 2. Fast nearest-sidewalk Z interpolator (KD-tree when scipy is available, else grid hash)
+    sw_xy_arr = np.array([(p[0], p[1]) for p in sw_z_pts], dtype=np.float64)
+    sw_z_arr = np.array([p[2] for p in sw_z_pts], dtype=np.float64)
+    kdtree = None
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+        kdtree = cKDTree(sw_xy_arr)
+    except Exception:
+        kdtree = None
+
+    z_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    if kdtree is None:
+        for px, py, pz in sw_z_pts:
+            z_grid.setdefault((int(math.floor(px / 10.0)), int(math.floor(py / 10.0))), []).append((px, py, pz))
+
+    def _sample_sidewalk_road_z(px: float, py: float) -> float:
+        if kdtree is not None:
+            k_q = min(4, len(sw_z_arr))
+            dists, idxs = kdtree.query([px, py], k=k_q)
+            if k_q == 1:
+                return float(sw_z_arr[int(idxs)])
+            dists_a = np.atleast_1d(dists)
+            idxs_a = np.atleast_1d(idxs)
+            if dists_a[0] < 1e-4:
+                return float(sw_z_arr[int(idxs_a[0])])
+            w = 1.0 / np.maximum(dists_a, 0.05)
+            return float(np.sum(w * sw_z_arr[idxs_a]) / np.sum(w))
+        gx0, gy0 = int(math.floor(px / 10.0)), int(math.floor(py / 10.0))
+        best_d2 = 1e18
+        best_z = 0.0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for sx, sy, sz in z_grid.get((gx0 + dx, gy0 + dy), ()):
+                    d2 = (sx - px) * (sx - px) + (sy - py) * (sy - py)
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_z = sz
+        return best_z
+
+    # Pre-compute polygon bounding boxes for O(1) tile culling
+    def _poly_bbox(pts: Sequence[tuple[float, float]]) -> tuple[float, float, float, float]:
+        xs_p = [p[0] for p in pts]
+        ys_p = [p[1] for p in pts]
+        return min(xs_p), min(ys_p), max(xs_p), max(ys_p)
+
+    sw_items = [(q, _poly_bbox(q)) for q, _ in sw_quads] + [(t, _poly_bbox(t)) for t in sj_tris_2d]
+    road_items = [(q, _poly_bbox(q)) for q in road_quads] + [(t, _poly_bbox(t)) for t in jf_tris_2d]
+    bldg_items = [
+        (list(p), _poly_bbox(p))
+        for p in (building_polygons or ())
+        if len(p) >= 3
+    ]
+    water_items = [
+        (list(p), _poly_bbox(p))
+        for p in (water_polygons or ())
+        if len(p) >= 3
+    ]
+
+    min_x = min(bb[0] for _, bb in sw_items) - cfg.building_snap_max_m - 2.0
+    min_y = min(bb[1] for _, bb in sw_items) - cfg.building_snap_max_m - 2.0
+    max_x = max(bb[2] for _, bb in sw_items) + cfg.building_snap_max_m + 2.0
+    max_y = max(bb[3] for _, bb in sw_items) + cfg.building_snap_max_m + 2.0
+
+    res = cfg.res_m
+    tile_sz = cfg.tile_size_m
+    pad = cfg.tile_pad_m
+
+    def _ellipse_k(radius_m: float) -> np.ndarray:
+        r_px = max(1, int(round(radius_m / res)))
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_px + 1, 2 * r_px + 1))
+
+    k_base = _ellipse_k(cfg.base_width_m)
+    k_snap_sw = _ellipse_k(cfg.building_snap_max_m)
+    snap_bridge_r = max(0.5, cfg.building_snap_max_m - cfg.base_width_m + 0.5)
+    k_snap_bldg = _ellipse_k(snap_bridge_r)
+    k_road = _ellipse_k(cfg.road_clearance_m)
+    k_bldg = _ellipse_k(cfg.building_clearance_m) if cfg.building_clearance_m >= 0.5 * res else None
+    k_water = _ellipse_k(cfg.water_clearance_m)
+    k_tuck = _ellipse_k(cfg.tuck_under_sidewalk_m)
+    k_close = _ellipse_k(0.45)
+    k_open = _ellipse_k(0.28)
+    k_touch = np.ones((3, 3), dtype=np.uint8)
+
+    all_verts: list[tuple[float, float, float]] = []
+    all_tris: list[tuple[int, int, int]] = []
+    deck_tris: list[tuple[int, int, int]] = []
+    all_norms: list[tuple[float, float, float]] = []
+    all_uvs: list[tuple[float, float]] = []
+    total_polys = 0
+    total_area = 0.0
+    tiles_processed = 0
+
+    nx_tiles = max(1, int(math.ceil((max_x - min_x) / tile_sz)))
+    ny_tiles = max(1, int(math.ceil((max_y - min_y) / tile_sz)))
+
+    def _bb_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+        return not (a[2] < b[0] or a[0] > b[2] or a[3] < b[1] or a[1] > b[3])
+
+    def _rasterize(mask: np.ndarray, items: list[tuple[list[tuple[float, float]], tuple[float, float, float, float]]], rx0: float, ry0: float, rbb: tuple[float, float, float, float]) -> int:
+        cnt = 0
+        for poly, bb in items:
+            if not _bb_overlap(bb, rbb):
+                continue
+            arr = np.array(
+                [[int(round((px - rx0) / res)), int(round((py - ry0) / res))] for px, py in poly],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(mask, [arr], 1)
+            cnt += 1
+        return cnt
+
+    for tx_i in range(nx_tiles):
+        tx0 = min_x + tx_i * tile_sz
+        tx1 = min(max_x, tx0 + tile_sz)
+        for ty_i in range(ny_tiles):
+            ty0 = min_y + ty_i * tile_sz
+            ty1 = min(max_y, ty0 + tile_sz)
+
+            rx0 = tx0 - pad
+            ry0 = ty0 - pad
+            rx1 = tx1 + pad
+            ry1 = ty1 + pad
+            rbb = (rx0, ry0, rx1, ry1)
+
+            W = int(math.ceil((rx1 - rx0) / res)) + 1
+            H = int(math.ceil((ry1 - ry0) / res)) + 1
+
+            mask_sw = np.zeros((H, W), dtype=np.uint8)
+            if _rasterize(mask_sw, sw_items, rx0, ry0, rbb) == 0:
+                continue
+
+            tiles_processed += 1
+            mask_road = np.zeros((H, W), dtype=np.uint8)
+            _rasterize(mask_road, road_items, rx0, ry0, rbb)
+            if np.any(mask_road):
+                mask_road = cv2.dilate(mask_road, k_road)
+
+            mask_bldg = np.zeros((H, W), dtype=np.uint8)
+            has_bldg = _rasterize(mask_bldg, bldg_items, rx0, ry0, rbb) > 0
+            mask_bldg_excl = cv2.dilate(mask_bldg, k_bldg) if (has_bldg and k_bldg is not None) else mask_bldg
+
+            mask_water = np.zeros((H, W), dtype=np.uint8)
+            if _rasterize(mask_water, water_items, rx0, ry0, rbb) > 0:
+                mask_water = cv2.dilate(mask_water, k_water)
+
+            forbidden = (mask_road | mask_bldg_excl | mask_water).astype(np.uint8)
+            sw_core = cv2.erode(mask_sw, k_tuck)
+
+            # Base outer promenade (+base_width_m beyond sidewalk)
+            sw_dil_base = cv2.dilate(mask_sw, k_base)
+            apron_mask = (sw_dil_base & (1 - forbidden) & (1 - sw_core)).astype(np.uint8)
+
+            # Smart building-snap bridge: close dirt moats between base promenade and adjacent facades
+            if has_bldg and cfg.building_snap_max_m > cfg.base_width_m + 0.1:
+                sw_dil_max = cv2.dilate(mask_sw, k_snap_sw)
+                bldg_near = cv2.dilate(mask_bldg, k_snap_bldg)
+                apron_snap = (sw_dil_max & bldg_near & (1 - forbidden) & (1 - sw_core)).astype(np.uint8)
+                apron_mask = (apron_mask | apron_snap).astype(np.uint8)
+
+            if not np.any(apron_mask):
+                continue
+
+            # Clean tiny pinholes / narrow wisps while keeping forbidden zones strictly intact
+            apron_mask = (cv2.morphologyEx(apron_mask, cv2.MORPH_CLOSE, k_close) & (1 - forbidden) & (1 - sw_core)).astype(np.uint8)
+            apron_mask = cv2.morphologyEx(apron_mask, cv2.MORPH_OPEN, k_open)
+            if not np.any(apron_mask):
+                continue
+
+            # Keep ONLY connected components that directly touch a real sidewalk (no detached islands!)
+            sw_touch = cv2.dilate(mask_sw, k_touch)
+            n_lbl, labels = cv2.connectedComponents(apron_mask, connectivity=4)
+            if n_lbl <= 1:
+                continue
+            touching_labels = set(np.unique(labels[sw_touch > 0]).tolist())
+            touching_labels.discard(0)
+            if not touching_labels:
+                continue
+            valid_mask = np.isin(labels, list(touching_labels)).astype(np.uint8)
+
+            # Crop strictly to exact tile interior [ix0:ix1, iy0:iy1] so adjacent tiles butt flush
+            ix0 = max(0, int(round((tx0 - rx0) / res)))
+            iy0 = max(0, int(round((ty0 - ry0) / res)))
+            ix1 = min(W, int(round((tx1 - rx0) / res)) + 1)
+            iy1 = min(H, int(round((ty1 - ry0) / res)) + 1)
+            tile_mask = np.zeros_like(valid_mask)
+            tile_mask[iy0:iy1, ix0:ix1] = valid_mask[iy0:iy1, ix0:ix1]
+            if not np.any(tile_mask):
+                continue
+
+            # Extract 2-level contour hierarchy (outer rings + interior holes)
+            contours, hierarchy = cv2.findContours(tile_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+            if not contours or hierarchy is None:
+                continue
+            hier = hierarchy[0]
+            eps_px = max(0.5, cfg.contour_simplify_m / res)
+
+            # Build dilated building edge mask to keep building-adjacent edges sharp (skip smoothing there)
+            bldg_edge_guard = cv2.dilate(mask_bldg_excl, np.ones((5, 5), dtype=np.uint8)) if has_bldg else None
+
+            def _contour_to_world_ring(cnt: np.ndarray) -> list[tuple[float, float]]:
+                pts_px = cnt[:, 0, :].astype(np.float64)
+                n_p = len(pts_px)
+                if n_p < 3:
+                    return []
+                # 2-pass gentle Laplacian smoothing on free curved edges (pin tile seams & building edges)
+                pinned = np.zeros(n_p, dtype=bool)
+                for pi in range(n_p):
+                    gx_i = int(round(pts_px[pi, 0]))
+                    gy_i = int(round(pts_px[pi, 1]))
+                    if gx_i <= ix0 + 1 or gx_i >= ix1 - 2 or gy_i <= iy0 + 1 or gy_i >= iy1 - 2:
+                        pinned[pi] = True
+                    elif bldg_edge_guard is not None and 0 <= gy_i < H and 0 <= gx_i < W and bldg_edge_guard[gy_i, gx_i] > 0:
+                        pinned[pi] = True
+                for _ in range(2):
+                    nxt = pts_px.copy()
+                    for pi in range(n_p):
+                        if pinned[pi]:
+                            continue
+                        nxt[pi] = 0.25 * pts_px[(pi - 1) % n_p] + 0.50 * pts_px[pi] + 0.25 * pts_px[(pi + 1) % n_p]
+                    pts_px = nxt
+
+                approx = cv2.approxPolyDP(pts_px.astype(np.float32).reshape(-1, 1, 2), eps_px, True)
+                if len(approx) < 3:
+                    return []
+                ring: list[tuple[float, float]] = []
+                for pt in approx[:, 0, :]:
+                    wx = rx0 + float(pt[0]) * res
+                    wy = ry0 + float(pt[1]) * res
+                    # Snap near-seam vertices exactly onto the tile boundary for watertight cross-tile joins
+                    if abs(wx - tx0) <= res * 1.1:
+                        wx = tx0
+                    elif abs(wx - tx1) <= res * 1.1:
+                        wx = tx1
+                    if abs(wy - ty0) <= res * 1.1:
+                        wy = ty0
+                    elif abs(wy - ty1) <= res * 1.1:
+                        wy = ty1
+                    if not ring or math.hypot(wx - ring[-1][0], wy - ring[-1][1]) > 0.08:
+                        ring.append((wx, wy))
+                if len(ring) >= 3 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) <= 0.08:
+                    ring.pop()
+                return _subdivide_ring_2d(ring, cfg.max_edge_len_m) if len(ring) >= 3 else []
+
+            def _is_on_tile_seam(a: tuple[float, float], b: tuple[float, float]) -> bool:
+                tol = 0.05
+                if tx_i > 0 and abs(a[0] - tx0) < tol and abs(b[0] - tx0) < tol:
+                    return True
+                if tx_i < nx_tiles - 1 and abs(a[0] - tx1) < tol and abs(b[0] - tx1) < tol:
+                    return True
+                if ty_i > 0 and abs(a[1] - ty0) < tol and abs(b[1] - ty0) < tol:
+                    return True
+                if ty_i < ny_tiles - 1 and abs(a[1] - ty1) < tol and abs(b[1] - ty1) < tol:
+                    return True
+                return False
+
+            for ci in range(len(contours)):
+                # Only iterate top-level outer contours (parent == -1)
+                if hier[ci][3] != -1:
+                    continue
+                outer = _contour_to_world_ring(contours[ci])
+                if len(outer) < 3:
+                    continue
+                area_o = _signed_area_2d(outer)
+                if abs(area_o) < cfg.min_area_m2:
+                    continue
+                if area_o < 0:
+                    outer = list(reversed(outer))
+
+                holes_cw: list[list[tuple[float, float]]] = []
+                child_idx = hier[ci][2]
+                while child_idx != -1:
+                    h_ring = _contour_to_world_ring(contours[child_idx])
+                    if len(h_ring) >= 3 and abs(_signed_area_2d(h_ring)) >= 0.4:
+                        if _signed_area_2d(h_ring) > 0:
+                            h_ring = list(reversed(h_ring))
+                        holes_cw.append(h_ring)
+                    child_idx = hier[child_idx][0]
+
+                try:
+                    pts_2d, tri_idx = triangulate_polygon_with_holes_2d(outer, holes_cw)
+                except Exception:
+                    continue
+                if not pts_2d or not tri_idx:
+                    continue
+
+                # Emit top deck vertices
+                base_v = len(all_verts)
+                pts_z = [_sample_sidewalk_road_z(px, py) + cfg.deck_elevation_m for px, py in pts_2d]
+                for (px, py), pz in zip(pts_2d, pts_z):
+                    all_verts.append((px, py, pz))
+                    all_norms.append((0.0, 0.0, 1.0))
+                    all_uvs.append((px / cfg.uv_scale_m, py / cfg.uv_scale_m))
+
+                tri_added = 0
+                for a_i, b_i, c_i in tri_idx:
+                    pa, pb, pc = pts_2d[a_i], pts_2d[b_i], pts_2d[c_i]
+                    cross_z = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+                    if abs(cross_z) < 1e-5:
+                        continue
+                    # Reject any accidental ear-clip bridge crossing a road or building wall
+                    mcx = (pa[0] + pb[0] + pc[0]) / 3.0
+                    mcy = (pa[1] + pb[1] + pc[1]) / 3.0
+                    mgx = int(round((mcx - rx0) / res))
+                    mgy = int(round((mcy - ry0) / res))
+                    if 0 <= mgy < H and 0 <= mgx < W and forbidden[mgy, mgx] > 0:
+                        continue
+                    # UE LHS skyward winding requires (V1-V0)x(V2-V0).z < 0
+                    tri_w = (base_v + a_i, base_v + c_i, base_v + b_i) if cross_z > 0 else (base_v + a_i, base_v + b_i, base_v + c_i)
+                    all_tris.append(tri_w)
+                    deck_tris.append(tri_w)
+                    tri_added += 1
+
+                if tri_added == 0:
+                    continue
+                total_polys += 1
+                total_area += abs(area_o) - sum(abs(_signed_area_2d(h)) for h in holes_cw)
+
+                # Emit neat downward perimeter skirts on non-tile-seam edges (outer + holes)
+                if cfg.skirt_depth_m > 0.01:
+                    for ring_s in [outer] + holes_cw:
+                        nr = len(ring_s)
+                        for ri in range(nr):
+                            p0 = ring_s[ri]
+                            p1 = ring_s[(ri + 1) % nr]
+                            if _is_on_tile_seam(p0, p1):
+                                continue
+                            seg_l = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                            if seg_l < 0.05:
+                                continue
+                            z0 = _sample_sidewalk_road_z(p0[0], p0[1]) + cfg.deck_elevation_m
+                            z1 = _sample_sidewalk_road_z(p1[0], p1[1]) + cfg.deck_elevation_m
+                            # Outward normal for CCW outer ring is (+dy, -dx); for CW hole it points into hole
+                            onx = (p1[1] - p0[1]) / seg_l
+                            ony = -(p1[0] - p0[0]) / seg_l
+                            sv = len(all_verts)
+                            all_verts.extend([
+                                (p0[0], p0[1], z0),
+                                (p1[0], p1[1], z1),
+                                (p1[0], p1[1], z1 - cfg.skirt_depth_m),
+                                (p0[0], p0[1], z0 - cfg.skirt_depth_m),
+                            ])
+                            all_norms.extend([(onx, ony, 0.0)] * 4)
+                            all_uvs.extend([
+                                (0.0, 0.0),
+                                (seg_l / cfg.uv_scale_m, 0.0),
+                                (seg_l / cfg.uv_scale_m, cfg.skirt_depth_m / cfg.uv_scale_m),
+                                (0.0, cfg.skirt_depth_m / cfg.uv_scale_m),
+                            ])
+                            # Outward-facing CW winding in UE LHS
+                            all_tris.append((sv, sv + 1, sv + 2))
+                            all_tris.append((sv, sv + 2, sv + 3))
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and all_verts:
+        out_p = Path(output_cmesh_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(
+            out_p,
+            vertices=all_verts,
+            triangles=all_tris,
+            normals=all_norms,
+            uvs=all_uvs,
+        )
+
+    return {
+        "vertices": all_verts,
+        "triangles": all_tris,
+        "deck_triangles": deck_tris,
+        "normals": all_norms,
+        "uvs": all_uvs,
+        "metrics": {
+            "tiles": tiles_processed,
+            "polygons": total_polys,
+            "area_m2": round(total_area, 1),
+            "vertices": len(all_verts),
+            "triangles": len(all_tris),
+        },
     }

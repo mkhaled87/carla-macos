@@ -505,7 +505,7 @@ def synthesize_procedural_fire_hydrants(
         # Stagger +3.5m along the road tangent (and try alternate nudges if colliding with
         # another prop layer such as a traffic sign or streetlight).
         half_w = curr_wp.lane_width * 0.5
-        setback = half_w + 0.55
+        setback = half_w + 0.45
         chosen = None
         for along in (3.5, -3.5, 6.5, 0.0):
             cand_x = loc.x + setback * nx + along * fv.x

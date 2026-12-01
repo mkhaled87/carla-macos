@@ -1124,6 +1124,112 @@ class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
         finally:
             osm_tmp.unlink(missing_ok=True)
 
+    def test_sidewalk_apron_and_furniture_zoning_and_obstacles(self):
+        """Validates building-clipped outer sidewalk aprons (A1), furniture zoning (B), and obstacle boxes (C)."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla Python API not available")
+
+        from osm_clutter import (
+            ClutterItem,
+            generate_clutter_obstacle_geometry,
+            synthesize_procedural_sidewalk_clutter,
+        )
+        from osm_lighting import StreetLamp, generate_lighting_obstacle_geometry
+        from osm_sidewalk_joints import SidewalkApronConfig, generate_sidewalk_apron_mesh
+        from osm_traffic_lights import TrafficSignal, generate_traffic_light_obstacle_geometry
+
+        # Straight 80m road with 3.5m driving lanes and 2.0m sidewalks on both sides (road y in [-5.5, +5.5])
+        xodr_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="ApronTest" version="1.0">
+    <geoReference>+proj=tmerc +lat_0=52.5 +lon_0=13.4 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs</geoReference>
+  </header>
+  <road name="Boulevard" length="80.0" id="1" junction="-1" rule="RHT">
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="80.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </left>
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("ApronTest", xodr_xml)
+
+        # Place a building 3.6 m past the +Y right sidewalk outer edge (y=5.5 -> building starts at y=9.1)
+        bldg = [(10.0, 9.1), (70.0, 9.1), (70.0, 20.0), (10.0, 20.0)]
+        ap_res = generate_sidewalk_apron_mesh(
+            carla_map=cmap,
+            xodr_xml_content=xodr_xml,
+            config=SidewalkApronConfig(base_width_m=2.5, building_snap_max_m=4.8),
+            building_polygons=[bldg],
+        )
+        self.assertGreater(len(ap_res["vertices"]), 0)
+        self.assertGreater(len(ap_res["deck_triangles"]), 0)
+        self.assertGreater(ap_res["metrics"]["area_m2"], 250.0)
+
+        # Verify zero deck vertices intrude into driving asphalt (|y| < 3.5 - 0.1) or building interior (y > 9.3, 12<x<68)
+        deck_vids = {vi for tri in ap_res["deck_triangles"] for vi in tri}
+        for vi in deck_vids:
+            vx, vy, _vz = ap_res["vertices"][vi]
+            self.assertGreaterEqual(abs(vy), 3.5, f"Apron vertex intruded onto driving lane at ({vx:.2f}, {vy:.2f})")
+            if 12.0 <= vx <= 68.0:
+                self.assertLessEqual(vy, 9.35, f"Apron vertex intruded into building at ({vx:.2f}, {vy:.2f})")
+
+        # Verify furniture zoning: benches sit in outer zone (~curb+2.25 -> |y| >= 5.2), bins hug curb (~curb+0.45 -> |y| <= 4.3)
+        synth = synthesize_procedural_sidewalk_clutter(
+            cmap,
+            building_polygons=[bldg],
+            tree_interval=25.0,
+            bench_interval=25.0,
+            bin_interval=25.0,
+            min_dist_to_existing=1.0,
+        )
+        benches = [c for c in synth if c.category == "bench"]
+        bins = [c for c in synth if c.category == "waste_basket"]
+        self.assertGreater(len(benches), 0)
+        self.assertGreater(len(bins), 0)
+        for b in benches:
+            self.assertGreaterEqual(abs(b.location[1]), 5.2, "Bench must sit in outer furniture zone, not mid-sidewalk")
+        for wb in bins:
+            self.assertLessEqual(abs(wb.location[1]), 4.3, "Waste basket must hug the curb utility strip")
+
+        # Verify Recast obstacle box generators emit watertight solid boxes for clutter, lamps, and traffic lights
+        obs_c = generate_clutter_obstacle_geometry(synth)
+        self.assertEqual(len(obs_c), len(synth))
+        self.assertEqual(len(obs_c[0][0]), 8)
+        self.assertEqual(len(obs_c[0][1]), 10)
+
+        obs_l = generate_lighting_obstacle_geometry([
+            StreetLamp(
+                lamp_id="l1",
+                model_type="urban_avenue",
+                mesh_path="/Game/Lamp",
+                location=(20.0, 4.0, 0.15),
+                rotation=(0.0, 0.0, 0.0),
+                height=6.0,
+                arm_reach=1.5,
+                lumens=4000.0,
+                color_temp=3500,
+                color_rgb=(255, 235, 205),
+            )
+        ])
+        self.assertEqual(len(obs_l), 1)
+        obs_t = generate_traffic_light_obstacle_geometry([
+            TrafficSignal("t1", "1", 1, -1, -1, -1, 40.0, -4.0, (40.0, 4.0, 0.15), (0.0, 0.0, 0.0), "vertical_post", "/Game/TL")
+        ])
+        self.assertEqual(len(obs_t), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -393,34 +393,53 @@ def synthesize_procedural_sidewalk_clutter(
             dist_since_bench += ds
             dist_since_bin += ds
 
-            # Calculate sidewalk position past the outermost roadway lane (Driving/Biking/Shoulder)
+            # European sidewalk furniture zoning:
+            #   - Curbside utility zone (curb + 0.45 m): small waste baskets hug the curb
+            #   - Clear pedestrian lane (curb + 0.65 .. 2.0 m): kept unobstructed for walkers
+            #   - Outer furniture zone (curb + 2.25 m, fallback +1.85 m): bulky benches & planters
+            #     bordering the paved outer promenade, strictly clear of buildings and roadways.
             right_vec = wp.transform.get_right_vector()
-            sidewalk_offset = (wp.lane_width * 0.5) + 0.85
-            pos = wp.transform.location + right_vec * sidewalk_offset
+            half_lane = wp.lane_width * 0.5
 
-            # Validate 1: must NOT sit on ANY roadway lane (Driving, Biking, Shoulder, Parking, etc.)
-            if carla_map.get_waypoint(pos, project_to_road=False, lane_type=roadway_mask) is not None:
-                continue
-            chk_wp = carla_map.get_waypoint(pos, project_to_road=True, lane_type=carla.LaneType.Driving)
-            if chk_wp is not None and chk_wp.transform.location.distance(pos) < max(min_lane_clearance, chk_wp.lane_width * 0.5 + 0.45):
-                continue
+            def _valid_prop_xy(cand_pos: Any, min_extra_clear: float = 0.35) -> bool:
+                if carla_map.get_waypoint(cand_pos, project_to_road=False, lane_type=roadway_mask) is not None:
+                    return False
+                chk_wp = carla_map.get_waypoint(cand_pos, project_to_road=True, lane_type=carla.LaneType.Driving)
+                if chk_wp is not None and chk_wp.transform.location.distance(cand_pos) < max(
+                    min_lane_clearance, chk_wp.lane_width * 0.5 + min_extra_clear
+                ):
+                    return False
+                if building_polygons and any(point_in_polygon(cand_pos.x, cand_pos.y, poly) for poly in building_polygons):
+                    return False
+                return True
 
-            # Validate 2: must not be inside any building footprint
-            if building_polygons and any(point_in_polygon(pos.x, pos.y, poly) for poly in building_polygons):
-                continue
+            # Sample base sidewalk deck elevation from the adjacent 2.0 m curb sidewalk (+1.0 m)
+            sw_probe = wp.transform.location + right_vec * (half_lane + 1.0)
+            sw_wp = carla_map.get_waypoint(sw_probe, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            pos_z = (float(sw_wp.transform.location.z) + 0.145) if sw_wp is not None else (float(wp.transform.location.z) + 0.145)
 
-            sw_wp = carla_map.get_waypoint(pos, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
-            pos_z = max(sw_wp.transform.location.z, 0.15) if sw_wp is not None else pos.z + 0.05
-            pos_x, pos_y = pos.x, pos.y
+            curb_pos = wp.transform.location + right_vec * (half_lane + 0.45)
+            curb_ok = _valid_prop_xy(curb_pos, min_extra_clear=0.30)
 
-            # 1. Place Tree / Planter
-            if dist_since_tree >= tree_interval:
-                if is_far_from_existing(pos_x, pos_y, min_dist_to_existing):
+            outer_pos = None
+            for outer_off in (2.25, 1.85):
+                cand_out = wp.transform.location + right_vec * (half_lane + outer_off)
+                if _valid_prop_xy(cand_out, min_extra_clear=0.45):
+                    # Ensure a clear pedestrian corridor remains between curb and outer-zone furniture
+                    mid_walk = wp.transform.location + right_vec * (half_lane + 1.10)
+                    if not (building_polygons and any(point_in_polygon(mid_walk.x, mid_walk.y, poly) for poly in building_polygons)):
+                        outer_pos = cand_out
+                        break
+
+            # 1. Place Planter / Ornamental Tree in outer furniture zone
+            if dist_since_tree >= tree_interval and outer_pos is not None:
+                px, py = outer_pos.x, outer_pos.y
+                if is_far_from_existing(px, py, min_dist_to_existing):
                     bp_id = rng.choice(PROP_CATALOG["tree"])
                     item = ClutterItem(
                         category="tree",
                         blueprint_id=bp_id,
-                        location=(pos_x, pos_y, pos_z),
+                        location=(px, py, pos_z),
                         rotation=(0.0, wp.transform.rotation.yaw, 0.0),
                         source="procedural",
                     )
@@ -428,16 +447,9 @@ def synthesize_procedural_sidewalk_clutter(
                     existing_coords.append(item.location)
                     dist_since_tree = 0.0
 
-            # 2. Place Bench (backrest parallel to outer sidewalk edge, seat facing the road)
-            if dist_since_bench >= bench_interval:
-                bench_pos = wp.transform.location + right_vec * (sidewalk_offset + 0.35)
-                if (
-                    carla_map.get_waypoint(bench_pos, project_to_road=False, lane_type=roadway_mask) is None
-                    and not (building_polygons and any(point_in_polygon(bench_pos.x, bench_pos.y, poly) for poly in building_polygons))
-                ):
-                    bx, by = bench_pos.x, bench_pos.y
-                else:
-                    bx, by = pos_x, pos_y
+            # 2. Place Bench in outer furniture zone (backrest parallel to outer promenade, seat facing road)
+            if dist_since_bench >= bench_interval and outer_pos is not None:
+                bx, by = outer_pos.x, outer_pos.y
                 if is_far_from_existing(bx, by, min_dist_to_existing):
                     # SM_Bench01/02 seat front faces local +Y (yaw + 90 deg); road lies along
                     # wp_yaw - 90 deg, so bench_yaw = wp_yaw + 180 deg faces the seat toward the road.
@@ -454,14 +466,15 @@ def synthesize_procedural_sidewalk_clutter(
                     existing_coords.append(item.location)
                     dist_since_bench = 0.0
 
-            # 3. Place Waste Basket
-            if dist_since_bin >= bin_interval:
-                if is_far_from_existing(pos_x, pos_y, min_dist_to_existing):
+            # 3. Place Waste Basket tightly along curbside utility zone
+            if dist_since_bin >= bin_interval and curb_ok:
+                wx, wy = curb_pos.x, curb_pos.y
+                if is_far_from_existing(wx, wy, min_dist_to_existing):
                     bp_id = rng.choice(PROP_CATALOG["waste_basket"])
                     item = ClutterItem(
                         category="waste_basket",
                         blueprint_id=bp_id,
-                        location=(pos_x, pos_y, pos_z),
+                        location=(wx, wy, pos_z),
                         rotation=(0.0, wp.transform.rotation.yaw, 0.0),
                         source="procedural",
                     )
@@ -724,3 +737,58 @@ def generate_clutter_hism_placements(clutter_items: Sequence[ClutterItem]) -> li
         for asset_path, transforms in by_asset.items()
         if transforms
     ]
+
+
+# Oriented Recast NavMesh obstacle footprints (half_len_x, half_wid_y, height_z) per clutter category
+_CLUTTER_OBSTACLE_DIMS: dict[str, tuple[float, float, float]] = {
+    "bench": (0.95, 0.42, 1.4),
+    "bus_stop": (1.65, 0.80, 2.6),
+    "tree": (0.45, 0.45, 2.4),
+    "waste_basket": (0.32, 0.32, 1.3),
+    "bollard": (0.22, 0.22, 1.2),
+    "mailbox": (0.35, 0.35, 1.6),
+    "atm": (0.55, 0.45, 2.0),
+    "vending_machine": (0.65, 0.50, 2.0),
+    "bicycle_parking": (0.90, 0.55, 1.3),
+    "parked_car": (2.35, 1.05, 1.8),
+}
+
+
+def generate_clutter_obstacle_geometry(
+    clutter_items: Sequence[ClutterItem],
+    parked_cars: Sequence[ClutterItem] = (),
+) -> list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]]:
+    """
+    Constructs solid oriented 3D bounding-box obstacles for Recast NavMesh compilation
+    so pedestrians route smoothly around benches, bus stops, planters, bins, bollards,
+    and parked vehicles instead of colliding with UE static meshes.
+    """
+    obstacles: list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
+    for item in list(clutter_items) + list(parked_cars):
+        hx, hy, hz = _CLUTTER_OBSTACLE_DIMS.get(item.category, (0.35, 0.35, 1.6))
+        cx, cy, cz = item.location
+        yaw_rad = math.radians(float(item.rotation[1]))
+        c_y, s_y = math.cos(yaw_rad), math.sin(yaw_rad)
+        z0 = float(cz) - 0.50
+        z1 = float(cz) + hz
+        corners_2d = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+        verts: list[tuple[float, float, float]] = []
+        for lx, ly in corners_2d:
+            wx = cx + lx * c_y - ly * s_y
+            wy = cy + lx * s_y + ly * c_y
+            verts.append((wx, wy, z0))
+        for lx, ly in corners_2d:
+            wx = cx + lx * c_y - ly * s_y
+            wy = cy + lx * s_y + ly * c_y
+            verts.append((wx, wy, z1))
+        tris = [
+            # Sides
+            (0, 1, 5), (0, 5, 4),
+            (1, 2, 6), (1, 6, 5),
+            (2, 3, 7), (2, 7, 6),
+            (3, 0, 4), (3, 4, 7),
+            # Solid top cap so Recast never creates hollow walkable pockets inside benches/bus stops
+            (4, 6, 5), (4, 7, 6),
+        ]
+        obstacles.append((verts, tris))
+    return obstacles

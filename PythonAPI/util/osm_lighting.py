@@ -353,7 +353,7 @@ def synthesize_procedural_street_lamps(
             right_vec = tf.get_right_vector()
             fwd_vec = tf.get_forward_vector()
 
-            lat_off = (lane_width / 2.0 + 0.65) * sign
+            lat_off = (lane_width / 2.0 + 0.45) * sign
             chosen = None
             for along in (7.5, 4.0, -4.0, 0.0):
                 cx = tf.location.x + right_vec.x * lat_off + fwd_vec.x * along
@@ -612,3 +612,32 @@ def calculate_roadway_lux_grid(
         "uniformity_u0": round(uniformity, 3),
         "passed_en13201": passed,
     }
+
+
+def generate_lighting_obstacle_geometry(
+    street_lamps: Sequence[StreetLamp],
+    half_width_m: float = 0.22,
+    height_m: float = 2.6,
+) -> list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]]:
+    """Constructs pole-base solid obstacle boxes for Recast NavMesh compilation."""
+    obstacles: list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
+    hw = half_width_m
+    for lamp in street_lamps:
+        cx, cy, cz = lamp.location
+        z0 = float(cz) - 0.50
+        z1 = float(cz) + height_m
+        verts = [
+            (cx - hw, cy - hw, z0), (cx + hw, cy - hw, z0),
+            (cx + hw, cy + hw, z0), (cx - hw, cy + hw, z0),
+            (cx - hw, cy - hw, z1), (cx + hw, cy - hw, z1),
+            (cx + hw, cy + hw, z1), (cx - hw, cy + hw, z1),
+        ]
+        tris = [
+            (0, 1, 5), (0, 5, 4),
+            (1, 2, 6), (1, 6, 5),
+            (2, 3, 7), (2, 7, 6),
+            (3, 0, 4), (3, 4, 7),
+            (4, 6, 5), (4, 7, 6),
+        ]
+        obstacles.append((verts, tris))
+    return obstacles

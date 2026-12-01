@@ -1039,3 +1039,32 @@ def generate_stop_line_meshes(
         "normals": sl_norms,
         "uvs": sl_uvs,
     }
+
+
+def generate_traffic_light_obstacle_geometry(
+    traffic_signals: Sequence[TrafficSignal],
+    half_width_m: float = 0.25,
+    height_m: float = 2.6,
+) -> list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]]:
+    """Constructs signal-pole base solid obstacle boxes for Recast NavMesh compilation."""
+    obstacles: list[tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
+    hw = half_width_m
+    for sig in traffic_signals:
+        cx, cy, cz = sig.location
+        z0 = float(cz) - 0.50
+        z1 = float(cz) + height_m
+        verts = [
+            (cx - hw, cy - hw, z0), (cx + hw, cy - hw, z0),
+            (cx + hw, cy + hw, z0), (cx - hw, cy + hw, z0),
+            (cx - hw, cy - hw, z1), (cx + hw, cy - hw, z1),
+            (cx + hw, cy + hw, z1), (cx - hw, cy + hw, z1),
+        ]
+        tris = [
+            (0, 1, 5), (0, 5, 4),
+            (1, 2, 6), (1, 6, 5),
+            (2, 3, 7), (2, 7, 6),
+            (3, 0, 4), (3, 4, 7),
+            (4, 6, 5), (4, 7, 6),
+        ]
+        obstacles.append((verts, tris))
+    return obstacles

@@ -113,6 +113,7 @@ try:
     from Util.MapBuilder.osm_clutter import (
         ClutterItem,
         extract_osm_clutter,
+        generate_clutter_obstacle_geometry,
         generate_curbside_parked_cars,
         load_clutter_manifest,
         save_clutter_manifest,
@@ -121,6 +122,7 @@ try:
     from Util.MapBuilder.osm_lighting import (
         StreetLamp,
         extract_osm_street_lamps,
+        generate_lighting_obstacle_geometry,
         load_lighting_manifest,
         save_lighting_manifest,
         synthesize_procedural_street_lamps,
@@ -129,6 +131,7 @@ try:
         TrafficSignal,
         extract_osm_traffic_signals,
         generate_stop_line_meshes,
+        generate_traffic_light_obstacle_geometry,
         inject_signals_into_opendrive,
         load_traffic_lights_manifest,
         save_traffic_lights_manifest,
@@ -262,6 +265,7 @@ except ImportError:
     from osm_clutter import (
         ClutterItem,
         extract_osm_clutter,
+        generate_clutter_obstacle_geometry,
         generate_curbside_parked_cars,
         load_clutter_manifest,
         save_clutter_manifest,
@@ -270,6 +274,7 @@ except ImportError:
     from osm_lighting import (
         StreetLamp,
         extract_osm_street_lamps,
+        generate_lighting_obstacle_geometry,
         load_lighting_manifest,
         save_lighting_manifest,
         synthesize_procedural_street_lamps,
@@ -278,6 +283,7 @@ except ImportError:
         TrafficSignal,
         extract_osm_traffic_signals,
         generate_stop_line_meshes,
+        generate_traffic_light_obstacle_geometry,
         inject_signals_into_opendrive,
         load_traffic_lights_manifest,
         save_traffic_lights_manifest,
@@ -1903,6 +1909,57 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "enable_collision": False,
                 })
                 walkable_surfaces.append((jf_res["vertices"], jf_res["triangles"], "road"))
+
+            # 5.6b. Paved Building-Clipped Outer Pedestrian Promenade Aprons (A1)
+            osm_aprons_cfg = recipe_dict.get("osm_sidewalk_aprons", {"enabled": True})
+            if osm_aprons_cfg.get("enabled", True):
+                try:
+                    try:
+                        from Util.MapBuilder.osm_sidewalk_joints import (
+                            SidewalkApronConfig,
+                            generate_sidewalk_apron_mesh,
+                        )
+                    except ImportError:
+                        from osm_sidewalk_joints import (  # type: ignore
+                            SidewalkApronConfig,
+                            generate_sidewalk_apron_mesh,
+                        )
+
+                    ap_cfg = SidewalkApronConfig(
+                        base_width_m=float(osm_aprons_cfg.get("base_width_m", 2.5)),
+                        building_snap_max_m=float(osm_aprons_cfg.get("building_snap_max_m", 4.8)),
+                        material_preset=str(osm_aprons_cfg.get("material_preset", "sidewalk_tiles")),
+                    )
+                    ap_path = bundle_dir / "Meshes" / "osm_sidewalk_aprons.cmesh"
+                    ap_res = generate_sidewalk_apron_mesh(
+                        carla_map=carla_map,
+                        xodr_xml_content=xodr_xml_content,
+                        output_cmesh_path=ap_path,
+                        config=ap_cfg,
+                        sidewalk_joints_res=sj_res,
+                        junction_fill_res=jf_res,
+                        building_polygons=list(ground_building_polys) if "ground_building_polys" in locals() else None,
+                        water_polygons=water_polys_xy or None,
+                        elevation_model=elevation_model if "elevation_model" in locals() else None,
+                    )
+                    if ap_res and ap_res["vertices"]:
+                        layers.append({
+                            "name": "OSM_Sidewalk_Aprons",
+                            "mesh_file": "Meshes/osm_sidewalk_aprons.cmesh",
+                            "semantic_label": "Sidewalks",
+                            "material_preset": ap_cfg.material_preset,
+                            "enable_collision": True,
+                        })
+                        ap_nav_tris = ap_res.get("deck_triangles") or ap_res["triangles"]
+                        walkable_surfaces.append((ap_res["vertices"], ap_nav_tris, "sidewalk"))
+                        apm = ap_res.get("metrics", {})
+                        print(
+                            f"[carla-map] Generated outer sidewalk promenade aprons: "
+                            f"{apm.get('polygons', 0)} zones ({apm.get('area_m2', 0.0):.0f} m^2, "
+                            f"{apm.get('vertices', 0)} verts, {apm.get('triangles', 0)} tris)."
+                        )
+                except Exception as exc:
+                    print(f"[carla-map] Warning: Sidewalk apron generation notice: {exc}")
         except Exception as exc:
             print(f"[carla-map] Warning: Sidewalk joints / junction fill notice: {exc}")
 
@@ -2093,117 +2150,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"[carla-map] Warning: Traffic signs processing notice: {exc}")
 
-    # -------------------------------------------------------------------------
-    # 6. Offline Pedestrian Navigation Mesh (Nav/<MapName>.bin) Compilation
-    # -------------------------------------------------------------------------
-    nav_bin_path = bundle_dir / "Nav" / f"{map_name}.bin"
-    print(f"[carla-map] Compiling pedestrian navigation mesh -> {nav_bin_path.name}...")
-
-    # Extract continuous sidewalk and road lane ribbons from OpenDRIVE
-    if carla_map is not None:
-        try:
-            topo = carla_map.get_topology()
-            road_lanes: set[tuple[int, int]] = set()
-            for seg_start, _ in topo:
-                for direction in ["self", "right", "left"]:
-                    curr = seg_start if direction == "self" else (seg_start.get_right_lane() if direction == "right" else seg_start.get_left_lane())
-                    visited_lanes: set[tuple[int, int]] = set()
-                    while curr is not None and (curr.road_id, curr.lane_id) not in visited_lanes:
-                        visited_lanes.add((curr.road_id, curr.lane_id))
-                        road_lanes.add((curr.road_id, curr.lane_id))
-                        if direction == "right":
-                            curr = curr.get_right_lane()
-                        elif direction == "left":
-                            curr = curr.get_left_lane()
-                        else:
-                            break
-
-            for road_id, lane_id in road_lanes:
-                wp = carla_map.get_waypoint_xodr(road_id, lane_id, 0.1)
-                if wp is None:
-                    continue
-                lane_type = wp.lane_type
-                is_sidewalk = (lane_type == carla.LaneType.Sidewalk)
-                is_road = (lane_type == carla.LaneType.Driving)
-                if not is_sidewalk and not is_road:
-                    continue
-
-                curr = wp
-                pts_left = []
-                pts_right = []
-                visited_s: set[float] = set()
-                while curr is not None and curr.road_id == road_id and curr.lane_id == lane_id:
-                    s_key = round(curr.s, 2)
-                    if s_key in visited_s or len(pts_left) >= 5000:
-                        break
-                    visited_s.add(s_key)
-
-                    loc = curr.transform.location
-                    yaw_rad = math.radians(curr.transform.rotation.yaw)
-                    rx, ry = -math.sin(yaw_rad), math.cos(yaw_rad)
-                    half_w = curr.lane_width * 0.5
-                    z = loc.z + (0.15 if is_sidewalk else 0.0)
-
-                    pts_left.append((loc.x - half_w * rx, loc.y - half_w * ry, z))
-                    pts_right.append((loc.x + half_w * rx, loc.y + half_w * ry, z))
-
-                    next_wps = curr.next(2.0)
-                    if not next_wps:
-                        break
-                    matching = [w for w in next_wps if w.road_id == road_id and w.lane_id == lane_id]
-                    if not matching:
-                        break
-                    curr = matching[0]
-
-                n_pts = len(pts_left)
-                if n_pts >= 2:
-                    l_verts = []
-                    l_tris = []
-                    for i in range(n_pts):
-                        l_verts.append(pts_left[i])
-                        l_verts.append(pts_right[i])
-                    for i in range(n_pts - 1):
-                        i0 = i * 2
-                        i1 = i * 2 + 1
-                        i2 = (i + 1) * 2
-                        i3 = (i + 1) * 2 + 1
-                        l_tris.append((i0, i2, i1))
-                        l_tris.append((i1, i2, i3))
-                    walkable_surfaces.append((l_verts, l_tris, "sidewalk" if is_sidewalk else "road"))
-        except Exception as exc:
-            print(f"[carla-map] Notice: OpenDRIVE lane mesh extraction for navmesh: {exc}")
-
-    # Fallback proxy walkway if still empty
-    if not walkable_surfaces and waypoints:
-        proxy_verts: list[tuple[float, float, float]] = []
-        proxy_tris: list[tuple[int, int, int]] = []
-        for wp in waypoints:
-            loc = wp.transform.location
-            w = wp.lane_width * 0.5
-            p0 = (loc.x - w, loc.y - w, loc.z)
-            p1 = (loc.x + w, loc.y - w, loc.z)
-            p2 = (loc.x + w, loc.y + w, loc.z)
-            p3 = (loc.x - w, loc.y + w, loc.z)
-            idx = len(proxy_verts)
-            proxy_verts.extend([p0, p1, p2, p3])
-            proxy_tris.append((idx, idx + 1, idx + 2))
-            proxy_tris.append((idx, idx + 2, idx + 3))
-        walkable_surfaces.append((proxy_verts, proxy_tris, "sidewalk"))
-
-    intermediate_obj = bundle_dir / "Nav" / f"{map_name}_nav_temp.obj"
-    export_recast_geometry_obj(intermediate_obj, walkable_surfaces, obstacle_surfaces)
-
-    try:
-        compile_navmesh_binary(intermediate_obj, nav_bin_path, repo_root=REPO_ROOT)
-        print(f"[carla-map] NavMesh compiled successfully ({nav_bin_path.stat().st_size} bytes).")
-    except Exception as exc:
-        print(f"[carla-map] Warning: RecastBuilder execution notice: {exc}")
-        if not nav_bin_path.exists() or nav_bin_path.stat().st_size == 0:
-            # Minimal header fallback
-            nav_bin_path.write_bytes(b"\x00" * 40)
-    finally:
-        if intermediate_obj.exists():
-            intermediate_obj.unlink()
+    # Note: Offline Pedestrian Navigation Mesh (Nav/<MapName>.bin) compilation runs at Step 8.11
+    # AFTER urban clutter (benches, bins, bus stops, parked cars), street lamps, traffic lights,
+    # and divided medians have been placed so ALL physical obstacles and walkable decks are baked.
 
     # -------------------------------------------------------------------------
     # 6. Urban Clutter, Vegetation & Curbside Parked Cars (from OSM)
@@ -2654,6 +2603,128 @@ def cmd_build(args: argparse.Namespace) -> int:
                 )
         except Exception as exc:
             print(f"[carla-map] Warning: Junction lane markings generation notice: {exc}")
+
+    # -------------------------------------------------------------------------
+    # 8.11 Offline Pedestrian Navigation Mesh (Nav/<MapName>.bin) Compilation
+    #      Runs AFTER all walkable decks (sidewalks, aprons, joints, crosswalks,
+    #      medians) and ALL physical obstacles (buildings, trees, signs, hydrants,
+    #      benches, bins, bus stops, parked cars, street lamps, traffic lights).
+    # -------------------------------------------------------------------------
+    if clutter_items or parked_cars:
+        clutter_obs = generate_clutter_obstacle_geometry(clutter_items, parked_cars)
+        obstacle_surfaces.extend(clutter_obs)
+    if street_lamps:
+        lamp_obs = generate_lighting_obstacle_geometry(street_lamps)
+        obstacle_surfaces.extend(lamp_obs)
+    if traffic_signals:
+        tl_obs = generate_traffic_light_obstacle_geometry(traffic_signals)
+        obstacle_surfaces.extend(tl_obs)
+
+    nav_bin_path = bundle_dir / "Nav" / f"{map_name}.bin"
+    print(f"[carla-map] Compiling pedestrian navigation mesh -> {nav_bin_path.name}...")
+
+    if carla_map is not None:
+        try:
+            topo = carla_map.get_topology()
+            road_lanes: set[tuple[int, int]] = set()
+            for seg_start, _ in topo:
+                for direction in ["self", "right", "left"]:
+                    curr = seg_start if direction == "self" else (seg_start.get_right_lane() if direction == "right" else seg_start.get_left_lane())
+                    visited_lanes: set[tuple[int, int]] = set()
+                    while curr is not None and (curr.road_id, curr.lane_id) not in visited_lanes:
+                        visited_lanes.add((curr.road_id, curr.lane_id))
+                        road_lanes.add((curr.road_id, curr.lane_id))
+                        if direction == "right":
+                            curr = curr.get_right_lane()
+                        elif direction == "left":
+                            curr = curr.get_left_lane()
+                        else:
+                            break
+
+            for road_id, lane_id in road_lanes:
+                wp = carla_map.get_waypoint_xodr(road_id, lane_id, 0.1)
+                if wp is None:
+                    continue
+                lane_type = wp.lane_type
+                is_sidewalk = (lane_type == carla.LaneType.Sidewalk)
+                is_road = (lane_type == carla.LaneType.Driving)
+                if not is_sidewalk and not is_road:
+                    continue
+
+                curr = wp
+                pts_left = []
+                pts_right = []
+                visited_s: set[float] = set()
+                while curr is not None and curr.road_id == road_id and curr.lane_id == lane_id:
+                    s_key = round(curr.s, 2)
+                    if s_key in visited_s or len(pts_left) >= 5000:
+                        break
+                    visited_s.add(s_key)
+
+                    loc = curr.transform.location
+                    yaw_rad = math.radians(curr.transform.rotation.yaw)
+                    rx, ry = -math.sin(yaw_rad), math.cos(yaw_rad)
+                    half_w = curr.lane_width * 0.5
+                    z = loc.z + (0.15 if is_sidewalk else 0.0)
+
+                    pts_left.append((loc.x - half_w * rx, loc.y - half_w * ry, z))
+                    pts_right.append((loc.x + half_w * rx, loc.y + half_w * ry, z))
+
+                    next_wps = curr.next(2.0)
+                    if not next_wps:
+                        break
+                    matching = [w for w in next_wps if w.road_id == road_id and w.lane_id == lane_id]
+                    if not matching:
+                        break
+                    curr = matching[0]
+
+                n_pts = len(pts_left)
+                if n_pts >= 2:
+                    l_verts = []
+                    l_tris = []
+                    for i in range(n_pts):
+                        l_verts.append(pts_left[i])
+                        l_verts.append(pts_right[i])
+                    for i in range(n_pts - 1):
+                        i0 = i * 2
+                        i1 = i * 2 + 1
+                        i2 = (i + 1) * 2
+                        i3 = (i + 1) * 2 + 1
+                        l_tris.append((i0, i2, i1))
+                        l_tris.append((i1, i2, i3))
+                    walkable_surfaces.append((l_verts, l_tris, "sidewalk" if is_sidewalk else "road"))
+        except Exception as exc:
+            print(f"[carla-map] Notice: OpenDRIVE lane mesh extraction for navmesh: {exc}")
+
+    if not walkable_surfaces and waypoints:
+        proxy_verts: list[tuple[float, float, float]] = []
+        proxy_tris: list[tuple[int, int, int]] = []
+        for wp in waypoints:
+            loc = wp.transform.location
+            w = wp.lane_width * 0.5
+            p0 = (loc.x - w, loc.y - w, loc.z)
+            p1 = (loc.x + w, loc.y - w, loc.z)
+            p2 = (loc.x + w, loc.y + w, loc.z)
+            p3 = (loc.x - w, loc.y + w, loc.z)
+            idx = len(proxy_verts)
+            proxy_verts.extend([p0, p1, p2, p3])
+            proxy_tris.append((idx, idx + 1, idx + 2))
+            proxy_tris.append((idx, idx + 2, idx + 3))
+        walkable_surfaces.append((proxy_verts, proxy_tris, "sidewalk"))
+
+    intermediate_obj = bundle_dir / "Nav" / f"{map_name}_nav_temp.obj"
+    export_recast_geometry_obj(intermediate_obj, walkable_surfaces, obstacle_surfaces)
+
+    try:
+        compile_navmesh_binary(intermediate_obj, nav_bin_path, repo_root=REPO_ROOT)
+        print(f"[carla-map] NavMesh compiled successfully ({nav_bin_path.stat().st_size} bytes).")
+    except Exception as exc:
+        print(f"[carla-map] Warning: RecastBuilder execution notice: {exc}")
+        if not nav_bin_path.exists() or nav_bin_path.stat().st_size == 0:
+            nav_bin_path.write_bytes(b"\x00" * 40)
+    finally:
+        if intermediate_obj.exists():
+            intermediate_obj.unlink()
 
     # -------------------------------------------------------------------------
     # 9. Spawn Points & Asset Placements
