@@ -78,7 +78,11 @@ def triangulate_polygon_2d(pts: Sequence[tuple[float, float]]) -> list[tuple[int
             for j in range(m):
                 if j in ((k - 1) % m, k, (k + 1) % m):
                     continue
-                if point_in_triangle(pts[indices[j]], p0, p1, p2):
+                pj = pts[indices[j]]
+                # Skip bridge-duplicated vertices sharing coordinates with ear corners
+                if pj == p0 or pj == p1 or pj == p2:
+                    continue
+                if point_in_triangle(pj, p0, p1, p2):
                     any_inside = True
                     break
 
@@ -94,6 +98,172 @@ def triangulate_polygon_2d(pts: Sequence[tuple[float, float]]) -> list[tuple[int
             indices.pop(1)
 
     return triangles
+
+
+def triangulate_polygon_with_holes_2d(
+    outer_ccw: Sequence[tuple[float, float]],
+    holes_cw: Sequence[Sequence[tuple[float, float]]],
+) -> tuple[list[tuple[float, float]], list[tuple[int, int, int]]]:
+    """
+    Triangulates a simple 2D CCW outer polygon containing zero or more CW courtyard holes.
+    Uses Eberly's horizontal-ray bridge stitching (rightmost hole first) to merge all holes
+    into a single weakly-simple CCW ring, then ear-clips and filters any degenerate zero-area
+    or hole-interior triangles. Returns `(verts_2d, triangles)`.
+    """
+    if not holes_cw:
+        pts = list(outer_ccw)
+        return pts, triangulate_polygon_2d(pts)
+
+    def _pt_in_ring(pt: tuple[float, float], ring: Sequence[tuple[float, float]]) -> bool:
+        x, y = pt
+        inside = False
+        n_r = len(ring)
+        for i in range(n_r):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n_r]
+            if (y1 > y) != (y2 > y):
+                x_int = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                if x < x_int:
+                    inside = not inside
+        return inside
+
+    def _pt_in_tri_strict(
+        p: tuple[float, float],
+        a: tuple[float, float],
+        b: tuple[float, float],
+        c: tuple[float, float],
+    ) -> bool:
+        def _cross(o: tuple[float, float], u: tuple[float, float], v: tuple[float, float]) -> float:
+            return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+
+        c1 = _cross(a, b, p)
+        c2 = _cross(b, c, p)
+        c3 = _cross(c, a, p)
+        has_neg = (c1 < -1e-9) or (c2 < -1e-9) or (c3 < -1e-9)
+        has_pos = (c1 > 1e-9) or (c2 > 1e-9) or (c3 > 1e-9)
+        return not (has_neg and has_pos)
+
+    def _is_reflex(poly: Sequence[tuple[float, float]], idx: int) -> bool:
+        n_p = len(poly)
+        p_prev = poly[(idx - 1) % n_p]
+        p_cur = poly[idx]
+        p_next = poly[(idx + 1) % n_p]
+        cross = (p_cur[0] - p_prev[0]) * (p_next[1] - p_cur[1]) - (p_cur[1] - p_prev[1]) * (p_next[0] - p_cur[0])
+        return cross < -1e-9
+
+    # Keep only valid holes whose centroid lies inside outer_ccw, sorted by rightmost vertex X descending
+    valid_holes: list[list[tuple[float, float]]] = []
+    for h in holes_cw:
+        if len(h) < 3:
+            continue
+        valid_holes.append(list(h))
+    valid_holes.sort(key=lambda h: max(p[0] for p in h), reverse=True)
+
+    merged: list[tuple[float, float]] = list(outer_ccw)
+
+    for hole in valid_holes:
+        # Rightmost vertex M of hole (tie-break by smallest y)
+        m_idx = max(range(len(hole)), key=lambda i: (hole[i][0], -hole[i][1]))
+        mx, my = hole[m_idx]
+
+        # Cast +X ray from M to find closest intersection I on current merged polygon
+        best_ix = float("inf")
+        best_edge_i = -1
+        best_exact_v = -1
+        n_m = len(merged)
+
+        for i in range(n_m):
+            ax, ay = merged[i]
+            bx, by = merged[(i + 1) % n_m]
+            # Check exact vertex hit on ray
+            if abs(ay - my) <= 1e-9 and ax >= mx - 1e-9:
+                if ax < best_ix - 1e-9:
+                    best_ix = ax
+                    best_exact_v = i
+                    best_edge_i = i
+            # Skip edges that don't straddle y = my or are nearly horizontal
+            if (ay > my) == (by > my):
+                continue
+            if abs(by - ay) <= 1e-12:
+                continue
+            t = (my - ay) / (by - ay)
+            if t < -1e-9 or t > 1.0 + 1e-9:
+                continue
+            ix = ax + t * (bx - ax)
+            if ix >= mx - 1e-9 and ix < best_ix - 1e-9:
+                # Only edges facing left (interior on -X side of edge for CCW outer)
+                if by > ay:
+                    best_ix = ix
+                    best_exact_v = -1
+                    best_edge_i = i
+
+        if best_edge_i < 0:
+            # Fallback: nearest vertex of merged with x >= mx (or overall nearest)
+            cands = [i for i in range(n_m) if merged[i][0] >= mx - 1e-6]
+            v_idx = min(
+                cands or range(n_m),
+                key=lambda i: (merged[i][0] - mx) ** 2 + (merged[i][1] - my) ** 2,
+            )
+        elif best_exact_v >= 0:
+            v_idx = best_exact_v
+        else:
+            a_idx = best_edge_i
+            b_idx = (best_edge_i + 1) % n_m
+            p_idx = a_idx if merged[a_idx][0] >= merged[b_idx][0] else b_idx
+            px, py = merged[p_idx]
+            ix_pt = (best_ix, my)
+            m_pt = (mx, my)
+            p_pt = (px, py)
+
+            # Check if any reflex vertex of merged lies inside triangle (M, I, P)
+            v_idx = p_idx
+            best_ang = float("inf")
+            best_dist2 = float("inf")
+            for i in range(n_m):
+                if i == p_idx:
+                    continue
+                rx, ry = merged[i]
+                if rx < mx - 1e-9:
+                    continue
+                if merged[i] == m_pt or merged[i] == p_pt:
+                    continue
+                if not _is_reflex(merged, i):
+                    continue
+                if _pt_in_tri_strict((rx, ry), m_pt, ix_pt, p_pt):
+                    ang = abs(math.atan2(ry - my, rx - mx))
+                    d2 = (rx - mx) ** 2 + (ry - my) ** 2
+                    if ang < best_ang - 1e-9 or (abs(ang - best_ang) <= 1e-9 and d2 < best_dist2):
+                        best_ang = ang
+                        best_dist2 = d2
+                        v_idx = i
+
+        # Rotate hole to start at m_idx and splice: ... V -> M -> (hole) -> M -> V -> ...
+        hole_rot = hole[m_idx:] + hole[:m_idx]
+        merged = (
+            merged[: v_idx + 1]
+            + hole_rot
+            + [hole_rot[0], merged[v_idx]]
+            + merged[v_idx + 1 :]
+        )
+
+    raw_tris = triangulate_polygon_2d(merged)
+    # Filter degenerate zero-area triangles and any accidental triangle whose centroid falls in a hole
+    clean_tris: list[tuple[int, int, int]] = []
+    for i0, i1, i2 in raw_tris:
+        p0, p1, p2 = merged[i0], merged[i1], merged[i2]
+        area2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+        if abs(area2) <= 1e-6:
+            continue
+        cx = (p0[0] + p1[0] + p2[0]) / 3.0
+        cy = (p0[1] + p1[1] + p2[1]) / 3.0
+        if any(_pt_in_ring((cx, cy), h) for h in valid_holes):
+            continue
+        if area2 < 0:
+            clean_tris.append((i0, i2, i1))
+        else:
+            clean_tris.append((i0, i1, i2))
+
+    return merged, clean_tris
 
 
 def _parse_length_meters(raw_val: str) -> float | None:
@@ -156,7 +326,7 @@ def parse_building_height(tags: dict[str, str], default_height: float = 8.0, lev
 
 
 class BuildingFootprint:
-    """Represents a single 2D building or building:part footprint with geographic nodes."""
+    """Represents a single 2D building or building:part footprint with geographic nodes and optional courtyard holes."""
 
     def __init__(
         self,
@@ -165,12 +335,83 @@ class BuildingFootprint:
         nodes: list[tuple[float, float]],
         min_height: float = 0.0,
         is_part: bool = False,
+        holes: list[list[tuple[float, float]]] | None = None,
     ):
         self.osm_id = osm_id
         self.tags = tags
         self.nodes = nodes  # list of (lat, lon)
         self.min_height = min_height
         self.is_part = is_part
+        self.holes: list[list[tuple[float, float]]] = list(holes) if holes else []
+
+
+def _assemble_multipolygon_rings(
+    member_node_ref_lists: Sequence[list[str]],
+    nodes_map: dict[str, tuple[float, float]],
+) -> list[list[tuple[float, float]]]:
+    """
+    Assembles OSM multipolygon member ways into closed geographic rings `[(lat, lon), ...]`.
+    Handles both already-closed member ways and open chains that join end-to-end.
+    """
+    closed_rings: list[list[tuple[float, float]]] = []
+    open_chains: list[list[str]] = []
+
+    for refs in member_node_ref_lists:
+        clean_refs = [r for r in refs if r in nodes_map]
+        if len(clean_refs) < 2:
+            continue
+        if clean_refs[0] == clean_refs[-1] and len(clean_refs) >= 4:
+            closed_rings.append([nodes_map[r] for r in clean_refs[:-1]])
+        else:
+            open_chains.append(clean_refs)
+
+    # Stitch open chains end-to-end
+    while open_chains:
+        chain = list(open_chains.pop(0))
+        progress = True
+        while progress and chain[0] != chain[-1]:
+            progress = False
+            for idx, other in enumerate(open_chains):
+                if chain[-1] == other[0]:
+                    chain.extend(other[1:])
+                    open_chains.pop(idx)
+                    progress = True
+                    break
+                if chain[-1] == other[-1]:
+                    chain.extend(reversed(other[:-1]))
+                    open_chains.pop(idx)
+                    progress = True
+                    break
+                if chain[0] == other[-1]:
+                    chain = other[:-1] + chain
+                    open_chains.pop(idx)
+                    progress = True
+                    break
+                if chain[0] == other[0]:
+                    chain = list(reversed(other[1:])) + chain
+                    open_chains.pop(idx)
+                    progress = True
+                    break
+        if chain[0] == chain[-1] and len(chain) >= 4:
+            closed_rings.append([nodes_map[r] for r in chain[:-1]])
+        elif len(chain) >= 3:
+            closed_rings.append([nodes_map[r] for r in chain])
+
+    return closed_rings
+
+
+def _geo_point_in_ring(pt: tuple[float, float], ring: Sequence[tuple[float, float]]) -> bool:
+    lat, lon = pt
+    inside = False
+    n_r = len(ring)
+    for i in range(n_r):
+        y1, x1 = ring[i]
+        y2, x2 = ring[(i + 1) % n_r]
+        if (y1 > lat) != (y2 > lat):
+            x_int = x1 + (lat - y1) * (x2 - x1) / (y2 - y1)
+            if lon < x_int:
+                inside = not inside
+    return inside
 
 
 def extract_osm_building_footprints(
@@ -178,7 +419,11 @@ def extract_osm_building_footprints(
     exclude_osm_ids: set[str] | None = None,
     level_height: float = 3.5,
 ) -> list[BuildingFootprint]:
-    """Parses OSM XML and extracts all building and building:part polygons."""
+    """
+    Parses OSM XML and extracts all building and building:part polygons from both
+    plain `<way>` elements and `<relation type="multipolygon">` elements (preserving
+    `inner` courtyard rings as holes).
+    """
     if isinstance(osm_xml_or_path, Path) or (isinstance(osm_xml_or_path, str) and not osm_xml_or_path.strip().startswith("<")):
         root = ET.parse(str(osm_xml_or_path)).getroot()
     else:
@@ -193,10 +438,15 @@ def extract_osm_building_footprints(
         if node_id and lat and lon:
             nodes[node_id] = (float(lat), float(lon))
 
-    # 2. Collect building and building:part ways
+    # 2. Collect building and building:part ways (and cache node refs for multipolygon relations)
+    way_refs_by_id: dict[str, list[str]] = {}
     footprints: list[BuildingFootprint] = []
     for way in root.findall("way"):
         way_id = way.get("id", "")
+        nd_refs = [nd.get("ref", "") for nd in way.findall("nd") if nd.get("ref", "") in nodes]
+        if way_id and nd_refs:
+            way_refs_by_id[way_id] = nd_refs
+
         if exclude_osm_ids and way_id in exclude_osm_ids:
             continue
 
@@ -208,11 +458,7 @@ def extract_osm_building_footprints(
         if not (has_building or has_part):
             continue
 
-        way_nodes: list[tuple[float, float]] = []
-        for nd in way.findall("nd"):
-            ref = nd.get("ref")
-            if ref and ref in nodes:
-                way_nodes.append(nodes[ref])
+        way_nodes = [nodes[r] for r in nd_refs]
 
         # Remove duplicate closing node if present
         if len(way_nodes) >= 4 and way_nodes[0] == way_nodes[-1]:
@@ -227,6 +473,63 @@ def extract_osm_building_footprints(
                     way_nodes,
                     min_height=min_h,
                     is_part=has_part,
+                )
+            )
+
+    # 3. Collect building multipolygon relations (outer rings + inner courtyard holes)
+    for rel in root.findall("relation"):
+        rel_id = rel.get("id", "")
+        if exclude_osm_ids and (rel_id in exclude_osm_ids or f"rel:{rel_id}" in exclude_osm_ids):
+            continue
+
+        tags = {tag.get("k", ""): tag.get("v", "") for tag in rel.findall("tag")}
+        if tags.get("type", "").strip().lower() != "multipolygon":
+            continue
+        bldg_val = tags.get("building", "").strip().lower()
+        part_val = tags.get("building:part", "").strip().lower()
+        has_building = bool(bldg_val and bldg_val != "no")
+        has_part = bool(part_val and part_val != "no")
+        if not (has_building or has_part):
+            continue
+
+        outer_ref_lists: list[list[str]] = []
+        inner_ref_lists: list[list[str]] = []
+        for member in rel.findall("member"):
+            if member.get("type") != "way":
+                continue
+            mref = member.get("ref", "")
+            if mref not in way_refs_by_id:
+                continue
+            role = member.get("role", "outer").strip().lower()
+            if role == "inner":
+                inner_ref_lists.append(way_refs_by_id[mref])
+            else:
+                outer_ref_lists.append(way_refs_by_id[mref])
+
+        outer_rings = _assemble_multipolygon_rings(outer_ref_lists, nodes)
+        inner_rings = _assemble_multipolygon_rings(inner_ref_lists, nodes)
+        if not outer_rings:
+            continue
+
+        min_h = parse_building_min_height(tags, level_height=level_height)
+        for o_idx, outer_ring in enumerate(outer_rings):
+            if len(outer_ring) < 3:
+                continue
+            assigned_holes: list[list[tuple[float, float]]] = []
+            for h_ring in inner_rings:
+                if len(h_ring) < 3:
+                    continue
+                if len(outer_rings) == 1 or _geo_point_in_ring(h_ring[0], outer_ring):
+                    assigned_holes.append(h_ring)
+            fp_id = rel_id if len(outer_rings) == 1 else f"{rel_id}_{o_idx}"
+            footprints.append(
+                BuildingFootprint(
+                    fp_id,
+                    tags,
+                    outer_ring,
+                    min_height=min_h,
+                    is_part=has_part,
+                    holes=assigned_holes,
                 )
             )
 
@@ -1206,9 +1509,11 @@ def extrude_building_mesh_multislot(
     roof_height: float | None = None,
     roof_orientation: str = "",
     foundation_depth_m: float = 0.0,
+    hole_coords: Sequence[Sequence[tuple[float, float]]] | None = None,
 ) -> dict[str, tuple[list[tuple[float, float, float]], list[tuple[int, int, int]], list[tuple[float, float, float]], list[tuple[float, float]]]]:
     """
-    Extrudes a 2D polygonal footprint into separate vertical facade walls, 3D roof
+    Extrudes a 2D polygonal footprint (with optional courtyard inner holes) into separate
+    vertical facade walls (outer + inward-facing courtyard walls), 3D roof
     (flat, gabled, hipped, mansard, pyramidal, dome, vault, jerkinhead, skillion),
     and (when min_height > 0.05) downward-facing underside/soffit meshes.
     Returns a dict with 'walls', 'roofs', and 'soffits' keys, each containing
@@ -1231,7 +1536,20 @@ def extrude_building_mesh_multislot(
     if n < 3:
         return {"walls": empty, "roofs": empty, "soffits": empty}
 
+    # Clean courtyard inner holes into CW winding (opposite of outer CCW) so walls face
+    # inward into the open courtyard and bridge-stitching triangulates cleanly.
+    clean_holes_cw: list[list[tuple[float, float]]] = []
+    if hole_coords:
+        for h_raw in hole_coords:
+            h_ccw = _clean_polygon_ccw(h_raw)
+            if len(h_ccw) >= 3 and abs(_polygon_signed_area(h_ccw)) >= 1.0:
+                clean_holes_cw.append(list(reversed(h_ccw)))
+
     shape_norm = (roof_shape or "flat").strip().lower()
+    # Keep courtyard-ring buildings flat-capped with exact hole cutouts so pitched roofs
+    # never bridge across open courtyards.
+    if clean_holes_cw:
+        shape_norm = "flat"
     roof_h = 0.0
     if include_roof and shape_norm not in ("", "flat"):
         _, _, _, _, short_w, _, _ = _compute_polygon_obb(clean_poly)
@@ -1301,7 +1619,7 @@ def extrude_building_mesh_multislot(
             eff_eave_h = eff_top_h
 
     # -------------------------------------------------------------------------
-    # 2. Extrude Vertical Facade Walls (from z_wall_bottom to z_eave)
+    # 2. Extrude Vertical Facade Walls (outer CCW ring + inner CW courtyard rings)
     # -------------------------------------------------------------------------
     # Extend ground-level buildings slightly below base_z when foundation_depth_m > 0
     # so sloped terrain never reveals a gap under the downhill facade.
@@ -1310,46 +1628,60 @@ def extrude_building_mesh_multislot(
     if z_eave - z_wall_bottom > 0.05:
         v0 = -(eff_min_h - eff_found) / uv_floor_height
         v1 = -eff_eave_h / uv_floor_height
-        for i in range(n):
-            j = (i + 1) % n
-            p0 = clean_poly[i]
-            p1 = clean_poly[j]
+        wall_rings: list[Sequence[tuple[float, float]]] = [clean_poly] + list(clean_holes_cw)
+        for ring in wall_rings:
+            rn = len(ring)
+            for i in range(rn):
+                j = (i + 1) % rn
+                p0 = ring[i]
+                p1 = ring[j]
 
-            dx = p1[0] - p0[0]
-            dy = p1[1] - p0[1]
-            edge_len = math.hypot(dx, dy)
-            if edge_len < 1e-4:
-                continue
+                dx = p1[0] - p0[0]
+                dy = p1[1] - p0[1]
+                edge_len = math.hypot(dx, dy)
+                if edge_len < 1e-4:
+                    continue
 
-            tx = dx / edge_len
-            ty = dy / edge_len
-            nx = ty
-            ny = -tx
-            nz = 0.0
+                tx = dx / edge_len
+                ty = dy / edge_len
+                nx = ty
+                ny = -tx
+                nz = 0.0
 
-            v_base = len(wall_verts)
-            v_bl = (p0[0], p0[1], z_wall_bottom)
-            v_br = (p1[0], p1[1], z_wall_bottom)
-            v_tr = (p1[0], p1[1], z_eave)
-            v_tl = (p0[0], p0[1], z_eave)
+                v_base = len(wall_verts)
+                v_bl = (p0[0], p0[1], z_wall_bottom)
+                v_br = (p1[0], p1[1], z_wall_bottom)
+                v_tr = (p1[0], p1[1], z_eave)
+                v_tl = (p0[0], p0[1], z_eave)
 
-            wall_verts.extend([v_bl, v_br, v_tr, v_tl])
-            wall_norms.extend([(nx, ny, nz)] * 4)
+                wall_verts.extend([v_bl, v_br, v_tr, v_tl])
+                wall_norms.extend([(nx, ny, nz)] * 4)
 
-            u0 = ((p0[0] - anc_x) * tx + (p0[1] - anc_y) * ty) / uv_tile_u
-            u1 = ((p1[0] - anc_x) * tx + (p1[1] - anc_y) * ty) / uv_tile_u
-            wall_uvs.extend([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+                u0 = ((p0[0] - anc_x) * tx + (p0[1] - anc_y) * ty) / uv_tile_u
+                u1 = ((p1[0] - anc_x) * tx + (p1[1] - anc_y) * ty) / uv_tile_u
+                wall_uvs.extend([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
 
-            wall_tris.append((v_base, v_base + 2, v_base + 1))
-            wall_tris.append((v_base, v_base + 3, v_base + 2))
+                wall_tris.append((v_base, v_base + 2, v_base + 1))
+                wall_tris.append((v_base, v_base + 3, v_base + 2))
 
     # -------------------------------------------------------------------------
-    # 3. Extrude Horizontal Flat Roof (when flat or 3D roof fell back)
+    # 3. Extrude Horizontal Flat Roof (with courtyard holes cut out when present)
     # -------------------------------------------------------------------------
     roof_scale = 5.0
-    roof_tris_2d = triangulate_polygon_2d(clean_poly)
+    if clean_holes_cw:
+        cap_pts_2d, roof_tris_2d = triangulate_polygon_with_holes_2d(clean_poly, clean_holes_cw)
+    else:
+        cap_pts_2d = clean_poly
+        roof_tris_2d = triangulate_polygon_2d(clean_poly)
+
     if include_roof and not built_3d_roof and roof_tris_2d:
-        _emit_flat_cap(roof_verts, roof_tris, roof_norms, roof_uvs, clean_poly, z_top, roof_scale=roof_scale)
+        base = len(roof_verts)
+        for p in cap_pts_2d:
+            roof_verts.append((p[0], p[1], z_top))
+            roof_norms.append((0.0, 0.0, 1.0))
+            roof_uvs.append((p[0] / roof_scale, p[1] / roof_scale))
+        for tri in roof_tris_2d:
+            roof_tris.append((base + tri[0], base + tri[2], base + tri[1]))
 
     # -------------------------------------------------------------------------
     # 4. Extrude Horizontal Underside / Soffit Cap (at z_bottom for elevated parts)
@@ -1360,7 +1692,7 @@ def extrude_building_mesh_multislot(
     soffit_uvs: list[tuple[float, float]] = []
 
     if eff_min_h > 0.05 and roof_tris_2d:
-        for p in clean_poly:
+        for p in cap_pts_2d:
             soffit_verts.append((p[0], p[1], z_bottom))
             soffit_norms.append((0.0, 0.0, -1.0))
             soffit_uvs.append((p[0] / roof_scale, p[1] / roof_scale))
@@ -1577,6 +1909,7 @@ def carve_building_road_portals(
     sidewalk_margin_m: float = 0.55,
     portal_road_ids: set[int] | None = None,
     out_overlapping_rids: set[int] | None = None,
+    hole_coords: Sequence[Sequence[tuple[float, float]]] | None = None,
 ) -> list[list[tuple[float, float]]] | None:
     """
     Tests whether ground-level building polygon `P` genuinely intrudes onto driving
@@ -1640,6 +1973,14 @@ def carve_building_road_portals(
         dtype=np.int32,
     )
     cv2.fillPoly(mask_bldg, [b_poly], 1)
+    if hole_coords:
+        for h_ring in hole_coords:
+            if len(h_ring) >= 3:
+                h_poly = np.array(
+                    [[int(round((px - x0) / res_m)), int(round((py - y0) / res_m))] for px, py in h_ring],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(mask_bldg, [h_poly], 0)
 
     mask_driving_raw = np.zeros((H, W), dtype=np.uint8)
     drv_by_road: dict[int, list[list[tuple[float, float]]]] = {}
@@ -2207,7 +2548,7 @@ def build_osm_buildings_multislot_layers(
     has_3d_elev = elevation_model is not None and getattr(elevation_model, "has_elevation", False)
     found_depth = 2.2 if has_3d_elev else 0.0
 
-    prepared: list[tuple[Any, float, float, list[tuple[float, float]], float, dict[str, Any], dict[str, Any]]] = []
+    prepared: list[tuple[Any, float, float, list[tuple[float, float]], list[list[tuple[float, float]]], float, dict[str, Any], dict[str, Any]]] = []
     for fp in footprints:
         min_height = parse_building_min_height(fp.tags, level_height)
         height = parse_building_height(fp.tags, default_height, level_height)
@@ -2220,6 +2561,14 @@ def build_osm_buildings_multislot_layers(
             xyz = project_coord_fn(lat, lon)
             local_coords.append((xyz[0], xyz[1]))
             base_z = xyz[2]
+        local_holes: list[list[tuple[float, float]]] = []
+        for h_ring in getattr(fp, "holes", ()):
+            lh: list[tuple[float, float]] = []
+            for lat, lon in h_ring:
+                xyz = project_coord_fn(lat, lon)
+                lh.append((xyz[0], xyz[1]))
+            if len(lh) >= 3:
+                local_holes.append(lh)
         if has_3d_elev and local_coords:
             cx_b = sum(p[0] for p in local_coords) / len(local_coords)
             cy_b = sum(p[1] for p in local_coords) / len(local_coords)
@@ -2241,7 +2590,7 @@ def build_osm_buildings_multislot_layers(
                 target_wall = layer_defs["walls"]
             target_roof = layer_defs["roofs"]
 
-        prepared.append((fp, min_height, height, local_coords, base_z, target_wall, target_roof))
+        prepared.append((fp, min_height, height, local_coords, local_holes, base_z, target_wall, target_roof))
 
     # Two-pass portal carving:
     # Pass 1: Carve ground-level buildings that intrude onto driving lanes and record their road_ids.
@@ -2251,25 +2600,27 @@ def build_osm_buildings_multislot_layers(
     carved_map: dict[int, list[list[tuple[float, float]]]] = {}
     portal_road_ids: set[int] = set()
     if road_grid:
-        for idx, (_, min_height, _, local_coords, _, _, _) in enumerate(prepared):
+        for idx, (_, min_height, _, local_coords, local_holes, _, _, _) in enumerate(prepared):
             if min_height >= 3.5:
                 continue
             piers = carve_building_road_portals(
                 local_coords,
                 road_grid,
                 out_overlapping_rids=portal_road_ids,
+                hole_coords=local_holes,
             )
             if piers is not None:
                 carved_map[idx] = piers
 
         if portal_road_ids:
-            for idx, (_, min_height, _, local_coords, _, _, _) in enumerate(prepared):
+            for idx, (_, min_height, _, local_coords, local_holes, _, _, _) in enumerate(prepared):
                 if idx in carved_map or min_height >= 3.5:
                     continue
                 piers = carve_building_road_portals(
                     local_coords,
                     road_grid,
                     portal_road_ids=portal_road_ids,
+                    hole_coords=local_holes,
                 )
                 if piers is not None:
                     carved_map[idx] = piers
@@ -2277,7 +2628,7 @@ def build_osm_buildings_multislot_layers(
     # Compute shared UV anchor per parent building group (e.g. `here:id` prefix before `_part_`)
     # so stacked / adjacent building:parts share the exact same horizontal UV phase.
     group_anchor_sum: dict[str, list[float]] = {}
-    for fp, _, _, local_coords, _, _, _ in prepared:
+    for fp, _, _, local_coords, _, _, _, _ in prepared:
         if not local_coords:
             continue
         here_id = fp.tags.get("here:id", "")
@@ -2292,7 +2643,7 @@ def build_osm_buildings_multislot_layers(
         k: (v[0] / v[2], v[1] / v[2]) for k, v in group_anchor_sum.items() if v[2] > 0.0
     }
 
-    for idx, (fp, min_height, height, local_coords, base_z, target_wall, target_roof) in enumerate(prepared):
+    for idx, (fp, min_height, height, local_coords, local_holes, base_z, target_wall, target_roof) in enumerate(prepared):
         carved_piers = carved_map.get(idx)
         tile_u = float(target_wall.get("tile_u", 8.0))
         tile_v = float(target_wall.get("tile_v", 7.0))
@@ -2337,6 +2688,7 @@ def build_osm_buildings_multislot_layers(
                     roof_shape=roof_shape,
                     roof_height=roof_h_val,
                     roof_orientation=roof_orient,
+                    hole_coords=local_holes,
                 )
                 append_geometry(target_wall, *u_slots["walls"])
                 append_geometry(target_roof, *u_slots["roofs"])
@@ -2379,6 +2731,7 @@ def build_osm_buildings_multislot_layers(
             roof_height=roof_h_val,
             roof_orientation=roof_orient,
             foundation_depth_m=found_depth,
+            hole_coords=local_holes,
         )
 
         wall_v, wall_t, wall_n, wall_uv = slots["walls"]

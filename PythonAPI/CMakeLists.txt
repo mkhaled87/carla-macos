@@ -226,10 +226,17 @@ else:
     if version in wheels:
         command = ['-m', 'pip', 'install', '--force-reinstall', '--no-deps', wheels[version]]
     else:
+        prefix_real = os.path.realpath(sys.prefix)
+        def _under_env(var):
+            val = os.environ.get(var)
+            if not val:
+                return False
+            env_real = os.path.realpath(val)
+            return prefix_real == env_real or prefix_real.startswith(env_real + os.sep)
         in_env = (
             sys.prefix != getattr(sys, 'base_prefix', sys.prefix)
-            or bool(os.environ.get('VIRTUAL_ENV'))
-            or bool(os.environ.get('CONDA_PREFIX'))
+            or _under_env('VIRTUAL_ENV')
+            or _under_env('CONDA_PREFIX')
         )
         if (not in_env) and main_executable and os.path.isfile(main_executable) and os.access(main_executable, os.X_OK):
             print(

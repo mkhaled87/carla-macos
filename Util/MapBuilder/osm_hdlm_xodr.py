@@ -215,6 +215,7 @@ class _HdLaneSpec:
     outer_marking: str = "solid"
     outer_color: str = "white"
     outer_marking_source: str = "assumed"
+    outer_mark_segments: list[tuple[float, float, str, str]] = field(default_factory=list)
     odr_lane_id: int = 0  # +1, +2... left; -1, -2... right
     taper_start_len: float = 0.0  # >0: smooth cubic S-curve 0.02m -> w over [0, taper_start_len]
     taper_end_len: float = 0.0    # >0: smooth cubic S-curve w -> 0.02m over [L - taper_end_len, L]
@@ -233,6 +234,7 @@ class _HdRoadSpec:
     center_marking: str = "solid"
     center_color: str = "white"
     center_marking_source: str = "assumed"
+    center_mark_segments: list[tuple[float, float, str, str]] = field(default_factory=list)
     reversed_from_lg: bool = False
     maxspeed_kph: float | None = None
     junction_id: int = -1
@@ -655,6 +657,86 @@ def _fit_planview_xml(
         s_cum += arc_len
 
     return s_cum, geom_xml
+
+
+def _project_point_to_polyline_s(
+    pt: tuple[float, float],
+    poly: Sequence[tuple[float, float]],
+) -> float:
+    """Projects a 2D point onto a polyline and returns arc-length distance `s` from poly[0]."""
+    if len(poly) < 2:
+        return 0.0
+    px, py = pt
+    cum_s = 0.0
+    best_d2 = float("inf")
+    best_s = 0.0
+    for i in range(len(poly) - 1):
+        ax, ay = poly[i]
+        bx, by = poly[i + 1]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        seg_l = math.sqrt(l2)
+        if l2 < 1e-12:
+            continue
+        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+        qx, qy = ax + t * dx, ay + t * dy
+        d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+        if d2 < best_d2:
+            best_d2 = d2
+            best_s = cum_s + t * seg_l
+        cum_s += seg_l
+    return best_s
+
+
+def _build_partial_roadmark_segments(
+    partial_segs_enu: Sequence[tuple[list[tuple[float, float]], dict[str, str]]],
+    ref_pts: Sequence[tuple[float, float]],
+    road_len: float,
+) -> list[tuple[float, float, str, str]]:
+    """
+    Converts HERE partial boundary marking segment ways (`here:boundary` children of a
+    `marking:source=partial` divider) into a sorted, non-overlapping list of
+    `(s_start, s_end, odr_type, odr_color)` intervals covering `[0.0, road_len]`.
+    Unpainted gaps between painted sub-segments receive explicit `type="none"` entries.
+    """
+    raw_spans: list[tuple[float, float, str, str]] = []
+    for seg_pts, seg_tags in partial_segs_enu:
+        if len(seg_pts) < 2:
+            continue
+        mk, col = _map_road_marking(seg_tags.get("road_marking", ""), seg_tags.get("marking:colour", ""))
+        if mk == "none":
+            continue
+        sa = _project_point_to_polyline_s(seg_pts[0], ref_pts)
+        sb = _project_point_to_polyline_s(seg_pts[-1], ref_pts)
+        s0 = max(0.0, min(road_len, min(sa, sb)))
+        s1 = max(0.0, min(road_len, max(sa, sb)))
+        if s1 - s0 >= 0.15:
+            raw_spans.append((s0, s1, mk, col))
+
+    if not raw_spans:
+        return []
+
+    raw_spans.sort(key=lambda item: (item[0], -item[1]))
+    # Merge/trim overlapping spans and fill gaps with explicit "none"
+    out: list[tuple[float, float, str, str]] = []
+    cur = 0.0
+    for s0, s1, mk, col in raw_spans:
+        if s1 <= cur + 0.05:
+            continue
+        if s0 > cur + 0.15:
+            out.append((cur, s0, "none", "white"))
+            cur = s0
+        else:
+            s0 = cur
+        if out and out[-1][2] == mk and out[-1][3] == col and abs(out[-1][1] - s0) <= 0.15:
+            prev = out[-1]
+            out[-1] = (prev[0], max(prev[1], s1), mk, col)
+        else:
+            out.append((s0, s1, mk, col))
+        cur = max(cur, s1)
+    if cur < road_len - 0.15:
+        out.append((cur, road_len, "none", "white"))
+    return out
 
 
 def _map_road_marking(raw_marking: str, raw_color: str) -> tuple[str, str]:
@@ -1124,6 +1206,7 @@ def convert_hdlm_osm_to_xodr(
     add_corridor_sidewalks: bool = True,
     default_sidewalk_width: float = 2.0,
     curb_gutter_buffer_width: float = 0.38,
+    synthesize_unmarked_dividers: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """
     Compiles a HERE HDLM-enriched OSM file into an OpenDRIVE 1.4 XML string.
@@ -1180,10 +1263,11 @@ def convert_hdlm_osm_to_xodr(
                 out[i] = float(raw[nearest])  # type: ignore[arg-type]
         return out
 
-    # 2. First pass over ways: collect HD lane_groups, lanes, boundaries, and vehicular SD ways
+    # 2. First pass over ways: collect HD lane_groups, lanes, boundaries, partial markings, and vehicular SD ways
     raw_lgs: dict[str, tuple[str, list[str], dict[str, str]]] = {}
     raw_lanes_by_lg: dict[str, list[tuple[str, list[str], dict[str, str]]]] = defaultdict(list)
     raw_bnds_by_lg: dict[str, dict[str, tuple[str, list[str], dict[str, str]]]] = defaultdict(dict)
+    raw_partial_marks_by_bnd: dict[str, list[tuple[list[str], dict[str, str]]]] = defaultdict(list)
     raw_sd_ways: list[tuple[str, list[str], dict[str, str]]] = []
 
     hd_lats: list[float] = []
@@ -1211,6 +1295,10 @@ def convert_hdlm_osm_to_xodr(
             bidx = tags.get("boundary:index", "")
             if lgid and bidx:
                 raw_bnds_by_lg[lgid][bidx] = (wid, nds, tags)
+        elif "here:boundary" in tags and "road_marking" in tags:
+            bnd_hid = tags.get("here:boundary", "").strip()
+            if bnd_hid:
+                raw_partial_marks_by_bnd[bnd_hid].append((nds, tags))
         elif hw in VEHICULAR_SD_HIGHWAYS:
             raw_sd_ways.append((wid, nds, tags))
 
@@ -1264,14 +1352,22 @@ def convert_hdlm_osm_to_xodr(
                             best_name = nm
         return best_name
 
-    # 3. Build _HdRoadSpec for each drivable lane_group
+    # 3. Build _HdRoadSpec for each drivable or car-restricted lane_group
+    ODR_CARRIAGEWAY_TYPES = ("driving", "restricted")
+    RESTRICTED_MV_VALUES = ("no", "delivery")
     roads: dict[int, _HdRoadSpec] = {}
     road_by_lgid: dict[str, int] = {}
     lane_way_to_odr: dict[str, tuple[int, int]] = {}  # osm_lane_way_id -> (road_id, odr_lane_id)
     hd_driving_polylines: list[list[tuple[float, float]]] = []
+    skipped_stub_lane_ways: set[str] = set()
+    skipped_stub_succ_ways: set[str] = set()
     next_road_id = 1
     skipped_nondriving = 0
     skipped_degenerate = 0
+    skipped_restricted_stubs = 0
+    skipped_orphan_stub_connectors = 0
+    partial_boundaries_compiled = 0
+    restricted_lanes_count = 0
 
     for lgid, (lg_wid, lg_nds, lg_tags) in raw_lgs.items():
         raw_lanes = raw_lanes_by_lg.get(lgid, [])
@@ -1286,7 +1382,8 @@ def convert_hdlm_osm_to_xodr(
             _node_zs(lg_nds),
             eps=0.05,
         )
-        if len(lg_pts_orig) < 2 or _polyline_length(lg_pts_orig) < 0.30:
+        lg_len_orig = _polyline_length(lg_pts_orig)
+        if len(lg_pts_orig) < 2 or lg_len_orig < 0.30:
             skipped_degenerate += 1
             continue
 
@@ -1308,16 +1405,25 @@ def convert_hdlm_osm_to_xodr(
 
         # Build _HdLaneSpec list (in left-to-right order)
         lane_specs: list[_HdLaneSpec] = []
-        has_driving = False
+        has_carriageway = False
+        all_cw_car_restricted = True
         bwd_indices: list[int] = []
         fwd_indices: list[int] = []
 
         for pos_i, (lwid, lnds, ltags) in enumerate(raw_lanes_sorted):
             ltype = ltags.get("lane:type", "driving").strip().lower()
             ldir = ltags.get("here:direction", "").strip().lower()
+            mv_access = ltags.get("motor_vehicle", "").strip().lower()
+            bus_access = ltags.get("bus", "").strip().lower()
             if ltype in DRIVABLE_HD_LANE_TYPES:
-                odr_type = "driving"
-                has_driving = True
+                if mv_access not in RESTRICTED_MV_VALUES:
+                    all_cw_car_restricted = False
+                # Keep delivery/bus-accessible paved streets as OpenDRIVE `driving` so CARLA's
+                # MeshFactory uses smooth road asphalt (`GenerateTesselated`) and plaza/elevation
+                # clippers cover them; reserve `restricted` strictly for non-motorized lanes
+                # (`motor_vehicle=no` without `bus=yes`).
+                odr_type = "restricted" if (mv_access == "no" and bus_access != "yes") else "driving"
+                has_carriageway = True
                 if ldir == "backward":
                     bwd_indices.append(pos_i)
                 else:
@@ -1356,9 +1462,27 @@ def convert_hdlm_osm_to_xodr(
                 width_end=w1,
             ))
 
-        if not has_driving:
+        if not has_carriageway:
             skipped_nondriving += 1
             continue
+
+        # Drop short dead-end car-restricted apron stubs (< 8 m where all carriageway lanes are
+        # closed to general passenger cars and at least one lane terminates at a dead end with no
+        # successor, e.g., 2-3 m pedestrian promenade aprons protruding toward embankments/rivers).
+        cw_lanes = [ln for ln in lane_specs if ln.odr_type in ODR_CARRIAGEWAY_TYPES]
+        if (
+            lg_len_orig < 8.0
+            and cw_lanes
+            and all_cw_car_restricted
+            and any(not ln.successors for ln in cw_lanes)
+        ):
+            skipped_restricted_stubs += 1
+            for ln in cw_lanes:
+                skipped_stub_lane_ways.add(ln.osm_way_id)
+                skipped_stub_succ_ways.update(ln.successors)
+            continue
+
+        restricted_lanes_count += sum(1 for ln in cw_lanes if ln.odr_type == "restricted")
 
         # Preserve physical lateral offsets when HERE HDLM skips an unlisted boundary
         # between adjacent lanes (e.g., lane_2 ends at bnd_3 and lane_3 starts at bnd_4,
@@ -1398,11 +1522,11 @@ def convert_hdlm_osm_to_xodr(
                 lane_specs = expanded_specs
                 bwd_indices = [
                     idx_s for idx_s, s in enumerate(lane_specs)
-                    if s.odr_type == "driving" and s.direction == "backward"
+                    if s.odr_type in ODR_CARRIAGEWAY_TYPES and s.direction == "backward"
                 ]
                 fwd_indices = [
                     idx_s for idx_s, s in enumerate(lane_specs)
-                    if s.odr_type == "driving" and s.direction == "forward"
+                    if s.odr_type in ODR_CARRIAGEWAY_TYPES and s.direction == "forward"
                 ]
 
         # Determine reference line & left/right lane split (ZERO <laneOffset> needed!)
@@ -1470,14 +1594,37 @@ def convert_hdlm_osm_to_xodr(
             skipped_degenerate += 1
             continue
 
+        # Helper to extract marking type, color, source, and piecewise partial segments for a boundary
+        def _resolve_bnd_marking(b_id: str) -> tuple[str, str, str, list[tuple[float, float, str, str]]]:
+            nonlocal partial_boundaries_compiled
+            if b_id not in bnds_enu:
+                return ("none", "white", "none", [])
+            bt = bnds_enu[b_id][1]
+            src = bt.get("marking:source", "assumed").strip().lower()
+            if src == "partial":
+                bnd_hid = bt.get("here:id", "").strip()
+                p_raw = raw_partial_marks_by_bnd.get(bnd_hid, [])
+                if p_raw:
+                    p_enu = [
+                        ([proj_enu(*nodes_latlon[r]) for r in seg_nds], seg_tags)
+                        for seg_nds, seg_tags in p_raw
+                    ]
+                    segs = _build_partial_roadmark_segments(p_enu, ref_pts, road_len)
+                    if segs:
+                        partial_boundaries_compiled += 1
+                        return ("none", "white", "partial", segs)
+                return ("none", "white", "none", [])
+            if src == "none":
+                return ("none", "white", "none", [])
+            mk, col = _map_road_marking(bt.get("road_marking", ""), bt.get("marking:colour", ""))
+            return (mk, col, src, [])
+
         # Assign OpenDRIVE lane IDs & outer markings
-        c_mark, c_col, c_src = ("solid", "white", "assumed")
+        c_mark, c_col, c_src, c_segs = ("none", "white", "none", [])
         if center_bnd_id in bnds_enu:
-            bt = bnds_enu[center_bnd_id][1]
-            c_mark, c_col = _map_road_marking(bt.get("road_marking", ""), bt.get("marking:colour", ""))
-            c_src = bt.get("marking:source", "assumed").strip().lower()
+            c_mark, c_col, c_src, c_segs = _resolve_bnd_marking(center_bnd_id)
         elif not left_lanes:
-            c_mark, c_col, c_src = ("solid", "white", "assumed")
+            c_mark, c_col, c_src, c_segs = ("solid", "white", "assumed", [])
 
         rid = next_road_id
         next_road_id += 1
@@ -1486,22 +1633,14 @@ def convert_hdlm_osm_to_xodr(
             ln.odr_lane_id = idx_l
             outer_b = ln.boundary_left
             if outer_b in bnds_enu:
-                bt = bnds_enu[outer_b][1]
-                ln.outer_marking, ln.outer_color = _map_road_marking(
-                    bt.get("road_marking", ""), bt.get("marking:colour", "")
-                )
-                ln.outer_marking_source = bt.get("marking:source", "assumed").strip().lower()
+                ln.outer_marking, ln.outer_color, ln.outer_marking_source, ln.outer_mark_segments = _resolve_bnd_marking(outer_b)
             lane_way_to_odr[ln.osm_way_id] = (rid, ln.odr_lane_id)
 
         for idx_r, ln in enumerate(right_lanes, start=1):
             ln.odr_lane_id = -idx_r
             outer_b = ln.boundary_left if reversed_from_lg else ln.boundary_right
             if outer_b in bnds_enu:
-                bt = bnds_enu[outer_b][1]
-                ln.outer_marking, ln.outer_color = _map_road_marking(
-                    bt.get("road_marking", ""), bt.get("marking:colour", "")
-                )
-                ln.outer_marking_source = bt.get("marking:source", "assumed").strip().lower()
+                ln.outer_marking, ln.outer_color, ln.outer_marking_source, ln.outer_mark_segments = _resolve_bnd_marking(outer_b)
             lane_way_to_odr[ln.osm_way_id] = (rid, ln.odr_lane_id)
 
         lg_speed = _parse_maxspeed_kph(lg_tags)
@@ -1519,11 +1658,43 @@ def convert_hdlm_osm_to_xodr(
             center_marking=c_mark,
             center_color=c_col,
             center_marking_source=c_src,
+            center_mark_segments=c_segs,
             reversed_from_lg=reversed_from_lg,
             maxspeed_kph=lg_speed,
             ref_zs=ref_zs,
         )
         road_by_lgid[lgid] = rid
+
+    # 3b. Prune orphan short junction-connector roads whose sole destination/origin was a
+    #     skipped dead-end restricted stub, so no dangling turn connectors point into embankments.
+    if skipped_stub_lane_ways:
+        orphan_rids: list[int] = []
+        for rid, rspec in roads.items():
+            if rspec.length > 35.0:
+                continue
+            cw = [ln for ln in (rspec.left_lanes + rspec.right_lanes) if ln.odr_type in ODR_CARRIAGEWAY_TYPES]
+            if not cw:
+                continue
+            # Every lane of this connector either leads exclusively into a skipped stub OR
+            # is an exit lane reachable solely from a skipped stub.
+            has_into_stub = False
+            all_stub_bound = True
+            for ln in cw:
+                if ln.successors and all(s in skipped_stub_lane_ways for s in ln.successors):
+                    has_into_stub = True
+                elif ln.osm_way_id in skipped_stub_succ_ways:
+                    continue
+                else:
+                    all_stub_bound = False
+                    break
+            if has_into_stub and all_stub_bound:
+                orphan_rids.append(rid)
+        for rid in orphan_rids:
+            rspec = roads.pop(rid)
+            road_by_lgid.pop(rspec.lane_group_id, None)
+            for ln in rspec.left_lanes + rspec.right_lanes:
+                lane_way_to_odr.pop(ln.osm_way_id, None)
+            skipped_orphan_stub_connectors += 1
 
     # 4. Build road-end connectivity graph from lane:successor
     # Contact convention in OpenDRIVE RHT:
@@ -1537,7 +1708,7 @@ def convert_hdlm_osm_to_xodr(
 
     for rid, rspec in roads.items():
         for ln in rspec.left_lanes + rspec.right_lanes:
-            if ln.odr_type != "driving" or not ln.successors:
+            if ln.odr_type not in ODR_CARRIAGEWAY_TYPES or not ln.successors:
                 continue
             src_contact = "end" if ln.odr_lane_id < 0 else "start"
             for swid in ln.successors:
@@ -1589,7 +1760,7 @@ def convert_hdlm_osm_to_xodr(
             continue
         polys: list[list[tuple[float, float]]] = [rspec.ref_pts]
         for ln in rspec.left_lanes + rspec.right_lanes:
-            if ln.odr_type == "driving" and len(ln.pts_enu) >= 2:
+            if ln.odr_type in ODR_CARRIAGEWAY_TYPES and len(ln.pts_enu) >= 2:
                 polys.append(ln.pts_enu)
         road_cross_polys[rid] = polys
 
@@ -1824,7 +1995,7 @@ def convert_hdlm_osm_to_xodr(
             end_neighbors[stub_inner_key].add(old_key)
             end_neighbors[old_key].add(stub_inner_key)
             for ln in stub_left + stub_right:
-                if ln.odr_type != "driving":
+                if ln.odr_type not in ODR_CARRIAGEWAY_TYPES:
                     continue
                 lid = ln.odr_lane_id
                 # Right lane (lid < 0): travels start -> end; Left lane (lid > 0): travels end -> start
@@ -2036,8 +2207,8 @@ def convert_hdlm_osm_to_xodr(
                     oth_side = cur_side if same_orient else ("right" if cur_side == "left" else "left")
                     cur_lanes = r_cur.left_lanes if cur_side == "left" else r_cur.right_lanes
                     oth_lanes = r_oth.left_lanes if oth_side == "left" else r_oth.right_lanes
-                    cur_drv = [ln for ln in cur_lanes if ln.odr_type == "driving"]
-                    oth_drv = [ln for ln in oth_lanes if ln.odr_type == "driving"]
+                    cur_drv = [ln for ln in cur_lanes if ln.odr_type in ODR_CARRIAGEWAY_TYPES]
+                    oth_drv = [ln for ln in oth_lanes if ln.odr_type in ODR_CARRIAGEWAY_TYPES]
                     # Only count lanes that are actually open/wide (>0.6m) at this seam; lanes
                     # that ALREADY tapered smoothly to ~0.05m in HERE HDLM (e.g., Wilhelmstraße
                     # merge/diverge wedges) must NOT trigger a second taper on the continuing lane!
@@ -2243,7 +2414,7 @@ def convert_hdlm_osm_to_xodr(
             drv_pairs = [
                 (ln.odr_lane_id, ln.odr_lane_id)
                 for ln in (rspec.left_lanes + rspec.right_lanes)
-                if ln.odr_type == "driving"
+                if ln.odr_type in ODR_CARRIAGEWAY_TYPES
             ]
             if drv_pairs:
                 junction_connections[rspec.junction_id].append((rid, rid, "start", drv_pairs))
@@ -2462,15 +2633,49 @@ def convert_hdlm_osm_to_xodr(
         sec_bounds.append(rspec.length)
         n_secs = len(sec_bounds) - 1
 
-        # Build unified lane descriptors: (lid, ltype, w0, w1, mk, col, spd, taper_start_len, taper_end_len)
-        # On junction roads, emit real HERE-observed painted guide markings (marking:source == "here")
-        # and suppress synthetic "assumed" placeholders so unmarked intersections stay uncluttered.
-        left_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float]] = []
-        for ln in rspec.left_lanes:
-            eff_mk = (
-                (ln.outer_marking if ln.outer_marking_source == "here" else "none")
+        # Build unified lane descriptors: (lid, ltype, w0, w1, mk, col, spd, taper_start_len, taper_end_len, mark_segs)
+        # Always preserve genuine HERE-observed markings (`marking:source` in ("here", "partial")).
+        # When `synthesize_unmarked_dividers` is True (default), unmarked lane-to-lane dividers on
+        # corridors and all unmarked lane boundaries inside intersections receive white dashed
+        # (`broken`) dividers while corridor curb edges stay clean unless HERE explicitly marked them.
+        # When False, only HERE-observed markings are emitted (`marking:source == "none"` stays "none").
+        def _resolve_lane_marking(
+            raw_mk: str,
+            raw_col: str,
+            raw_src: str,
+            raw_segs: list[tuple[float, float, str, str]],
+            is_interior_or_junc_divider: bool,
+        ) -> tuple[str, str, list[tuple[float, float, str, str]]]:
+            if raw_src == "partial" and raw_segs:
+                if synthesize_unmarked_dividers and is_interior_or_junc_divider:
+                    filled = [
+                        (a, b, "broken" if m == "none" else m, "white" if m == "none" else c)
+                        for a, b, m, c in raw_segs
+                    ]
+                    return ("none", raw_col, filled)
+                return ("none", raw_col, raw_segs)
+            if raw_src == "here":
+                return (raw_mk, raw_col, [])
+            if synthesize_unmarked_dividers and is_interior_or_junc_divider:
+                return ("broken", "white", [])
+            if not is_junc_road and raw_src == "assumed" and synthesize_unmarked_dividers:
+                return (raw_mk, raw_col, [])
+            return ("none", "white", [])
+
+        left_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]]] = []
+        n_left_hd = len(rspec.left_lanes)
+        for idx_l, ln in enumerate(rspec.left_lanes):
+            is_divider = (
+                (ln.odr_type in ("driving", "restricted", "biking"))
                 if is_junc_road
-                else ln.outer_marking
+                else (idx_l < n_left_hd - 1)
+            )
+            eff_mk, eff_col, eff_segs = _resolve_lane_marking(
+                ln.outer_marking,
+                ln.outer_color,
+                ln.outer_marking_source,
+                ln.outer_mark_segments,
+                is_divider,
             )
             left_xml_lanes.append((
                 ln.odr_lane_id,
@@ -2478,10 +2683,11 @@ def convert_hdlm_osm_to_xodr(
                 ln.width_start,
                 ln.width_end,
                 eff_mk,
-                ln.outer_color,
+                eff_col,
                 ln.maxspeed_kph,
                 ln.taper_start_len,
                 ln.taper_end_len,
+                eff_segs,
             ))
         if rspec.add_left_sidewalk:
             next_l_id = len(rspec.left_lanes) + 1
@@ -2502,16 +2708,25 @@ def convert_hdlm_osm_to_xodr(
                     None,
                     0.0,
                     0.0,
+                    [],
                 ))
                 next_l_id += 1
-            left_xml_lanes.append((next_l_id, "sidewalk", default_sidewalk_width, default_sidewalk_width, "none", "white", None, 0.0, 0.0))
+            left_xml_lanes.append((next_l_id, "sidewalk", default_sidewalk_width, default_sidewalk_width, "none", "white", None, 0.0, 0.0, []))
 
-        right_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float]] = []
-        for ln in rspec.right_lanes:
-            eff_mk = (
-                (ln.outer_marking if ln.outer_marking_source == "here" else "none")
+        right_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]]] = []
+        n_right_hd = len(rspec.right_lanes)
+        for idx_r, ln in enumerate(rspec.right_lanes):
+            is_divider = (
+                (ln.odr_type in ("driving", "restricted", "biking"))
                 if is_junc_road
-                else ln.outer_marking
+                else (idx_r < n_right_hd - 1)
+            )
+            eff_mk, eff_col, eff_segs = _resolve_lane_marking(
+                ln.outer_marking,
+                ln.outer_color,
+                ln.outer_marking_source,
+                ln.outer_mark_segments,
+                is_divider,
             )
             right_xml_lanes.append((
                 ln.odr_lane_id,
@@ -2519,10 +2734,11 @@ def convert_hdlm_osm_to_xodr(
                 ln.width_start,
                 ln.width_end,
                 eff_mk,
-                ln.outer_color,
+                eff_col,
                 ln.maxspeed_kph,
                 ln.taper_start_len,
                 ln.taper_end_len,
+                eff_segs,
             ))
         if rspec.add_right_sidewalk:
             next_r_id = -(len(rspec.right_lanes) + 1)
@@ -2543,9 +2759,38 @@ def convert_hdlm_osm_to_xodr(
                     None,
                     0.0,
                     0.0,
+                    [],
                 ))
                 next_r_id -= 1
-            right_xml_lanes.append((next_r_id, "sidewalk", default_sidewalk_width, default_sidewalk_width, "none", "white", None, 0.0, 0.0))
+            right_xml_lanes.append((next_r_id, "sidewalk", default_sidewalk_width, default_sidewalk_width, "none", "white", None, 0.0, 0.0, []))
+
+        def _emit_roadmarks_for_section(
+            mk: str,
+            col: str,
+            mark_segs: Sequence[tuple[float, float, str, str]],
+            s0: float,
+            s1: float,
+            always_emit: bool = False,
+        ) -> None:
+            if mark_segs:
+                emitted_any = False
+                for seg_a, seg_b, seg_mk, seg_col in mark_segs:
+                    if seg_b <= s0 + 0.02 or seg_a >= s1 - 0.02:
+                        continue
+                    s_off = max(0.0, seg_a - s0)
+                    xml_parts.append(
+                        f'                        <roadMark sOffset="{s_off:.4f}" type="{seg_mk}" color="{seg_col}" width="0.12" />'
+                    )
+                    emitted_any = True
+                if not emitted_any and always_emit:
+                    xml_parts.append(
+                        f'                        <roadMark sOffset="0" type="none" color="{col}" width="0.12" />'
+                    )
+                return
+            if always_emit or mk != "none":
+                xml_parts.append(
+                    f'                        <roadMark sOffset="0" type="{mk}" color="{col}" width="0.12" />'
+                )
 
         def _eval_taper_width(
             w0: float, w1: float, road_L: float, t_st: float, t_en: float, s_pos: float
@@ -2562,12 +2807,12 @@ def convert_hdlm_osm_to_xodr(
             return w_lin
 
         def _emit_lane_xml(
-            lane_desc: tuple[int, str, float, float, str, str, float | None, float, float],
+            lane_desc: tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]],
             sec_idx: int,
             s0: float,
             s1: float,
         ) -> None:
-            lid, ltype, w0, w1, mk, col, spd, t_st, t_en = lane_desc
+            lid, ltype, w0, w1, mk, col, spd, t_st, t_en, mark_segs = lane_desc
             sec_len = max(s1 - s0, 0.05)
             road_L = max(rspec.length, 0.1)
             w_s0 = _eval_taper_width(w0, w1, road_L, t_st, t_en, s0)
@@ -2590,18 +2835,19 @@ def convert_hdlm_osm_to_xodr(
             xml_parts.append(
                 f'                        <width sOffset="0" a="{a_c:.4f}" b="{b_c:.6f}" c="{c_c:.8f}" d="{d_c:.10f}" />'
             )
-            if ltype != "sidewalk" and mk != "none":
-                xml_parts.append(
-                    f'                        <roadMark sOffset="0" type="{mk}" color="{col}" width="0.12" />'
-                )
-            if spd is not None and ltype == "driving":
+            if ltype != "sidewalk":
+                _emit_roadmarks_for_section(mk, col, mark_segs, s0, s1, always_emit=False)
+            if spd is not None and ltype in ODR_CARRIAGEWAY_TYPES:
                 xml_parts.append(f'                        <speed sOffset="0" max="{spd:.0f}" unit="km/h" />')
             xml_parts.append("                    </lane>")
 
-        center_mk = (
-            (rspec.center_marking if rspec.center_marking_source == "here" else "none")
-            if is_junc_road
-            else rspec.center_marking
+        center_is_divider = is_junc_road or bool(rspec.left_lanes and rspec.right_lanes)
+        center_mk, center_col, center_segs = _resolve_lane_marking(
+            rspec.center_marking,
+            rspec.center_color,
+            rspec.center_marking_source,
+            rspec.center_mark_segments,
+            center_is_divider,
         )
         for sec_idx in range(n_secs):
             s0 = sec_bounds[sec_idx]
@@ -2614,10 +2860,7 @@ def convert_hdlm_osm_to_xodr(
                 xml_parts.append("                </left>")
             xml_parts.append("                <center>")
             xml_parts.append('                    <lane id="0" type="none" level="false">')
-            xml_parts.append(
-                f'                        <roadMark sOffset="0" type="{center_mk}" '
-                f'color="{rspec.center_color}" width="0.12" />'
-            )
+            _emit_roadmarks_for_section(center_mk, center_col, center_segs, s0, s1, always_emit=True)
             xml_parts.append("                    </lane>")
             xml_parts.append("                </center>")
             if right_xml_lanes:
@@ -2659,6 +2902,10 @@ def convert_hdlm_osm_to_xodr(
         "elevation_z_ref": z_ref,
         "skipped_nondriving_groups": skipped_nondriving,
         "skipped_degenerate_groups": skipped_degenerate,
+        "skipped_restricted_stubs": skipped_restricted_stubs,
+        "skipped_orphan_stub_connectors": skipped_orphan_stub_connectors,
+        "restricted_lanes": restricted_lanes_count,
+        "partial_boundaries_compiled": partial_boundaries_compiled,
         **sd_stats,
     }
     return "\n".join(xml_parts) + "\n", stats

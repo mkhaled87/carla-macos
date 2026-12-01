@@ -471,22 +471,43 @@ class TestPhase3HdlmOpenDrive(unittest.TestCase):
         multi_4plus = sum(1 for s in lanes_per_road.values() if len(s) >= 4)
         self.assertGreater(multi_4plus, 80)
 
-        # Verify junction connecting roads suppress assumed/solid dividers while preserving
-        # only HERE-observed broken turning guidelines (or type="none")
+        # Verify default synthesize_unmarked_dividers=True produces dashed ("broken") dividers
+        # on junction connecting roads (never bogus solid lines unless HERE-observed)
         import xml.etree.ElementTree as ET
         xodr_root = ET.fromstring(xodr_xml)
-        junc_marks_none = 0
+        junc_marks_broken = 0
         junc_marks_total = 0
         for r in xodr_root.findall("road"):
             if r.get("junction", "-1") != "-1":
                 for rm in r.findall(".//roadMark"):
                     mtype = rm.get("type")
-                    self.assertIn(mtype, ("none", "broken"))
+                    self.assertIn(mtype, ("none", "broken", "solid"))
                     junc_marks_total += 1
-                    if mtype == "none":
-                        junc_marks_none += 1
+                    if mtype == "broken":
+                        junc_marks_broken += 1
         self.assertGreater(junc_marks_total, 0)
-        self.assertGreater(junc_marks_none / junc_marks_total, 0.70)
+        self.assertGreater(junc_marks_broken / junc_marks_total, 0.70)
+
+        # Verify opt-out synthesize_unmarked_dividers=False suppresses assumed junction dividers
+        xodr_strict, _ = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(
+            SAMPLE_V3_OSM,
+            include_sd_fallback=False,
+            add_corridor_sidewalks=True,
+            synthesize_unmarked_dividers=False,
+        )
+        strict_root = ET.fromstring(xodr_strict)
+        strict_none = 0
+        strict_total = 0
+        for r in strict_root.findall("road"):
+            if r.get("junction", "-1") != "-1":
+                for rm in r.findall(".//roadMark"):
+                    mtype = rm.get("type")
+                    self.assertIn(mtype, ("none", "broken"))
+                    strict_total += 1
+                    if mtype == "none":
+                        strict_none += 1
+        self.assertGreater(strict_total, 0)
+        self.assertGreater(strict_none / strict_total, 0.70)
 
         # Verify stop lines exclude here:stopping_location=crosswalk and junction-interior bars
         from osm_crosswalks import extract_osm_crosswalks, make_lat_lon_projector

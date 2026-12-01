@@ -277,7 +277,8 @@ class ElevationModel:
         # 2. Parse ways: water polygons, bridge polylines, building ele tags
         water_polys: list[list[tuple[float, float]]] = []
         bridge_lines: list[list[tuple[float, float]]] = []
-        bldg_raw_ele: dict[str, tuple[float, float, float]] = {}  # way_id -> (cx, cy, abs_ele)
+        bldg_raw_ele: dict[str, tuple[float, float, float]] = {}  # way/rel_id -> (cx, cy, abs_ele)
+        way_pts_by_id: dict[str, list[tuple[float, float]]] = {}
 
         for w in root.findall("way"):
             wid = w.get("id", "")
@@ -286,6 +287,8 @@ class ElevationModel:
             if len(nds) < 2:
                 continue
             pts = [nodes_xy[r] for r in nds]
+            if wid:
+                way_pts_by_id[wid] = pts
 
             nat = tags.get("natural", "").strip().lower()
             ww = tags.get("waterway", "").strip().lower()
@@ -312,6 +315,26 @@ class ElevationModel:
                     bldg_raw_ele[wid] = (cx, cy, b_ele)
                 except ValueError:
                     pass
+
+        for rel in root.findall("relation"):
+            rid = rel.get("id", "")
+            tags = {t.get("k", ""): t.get("v", "") for t in rel.findall("tag")}
+            if (tags.get("building") or tags.get("building:part")) and "ele" in tags:
+                outer_pts: list[tuple[float, float]] = []
+                for m in rel.findall("member"):
+                    if m.get("type") == "way" and m.get("role", "outer") in ("outer", ""):
+                        mref = m.get("ref", "")
+                        if mref in way_pts_by_id:
+                            outer_pts.extend(way_pts_by_id[mref])
+                if outer_pts:
+                    try:
+                        b_ele = float(tags["ele"])
+                        cx = sum(p[0] for p in outer_pts) / len(outer_pts)
+                        cy = sum(p[1] for p in outer_pts) / len(outer_pts)
+                        bldg_raw_ele[rid] = (cx, cy, b_ele)
+                        bldg_raw_ele[f"rel:{rid}"] = (cx, cy, b_ele)
+                    except ValueError:
+                        pass
 
         all_ele_vals = list(nodes_ele.values())
         if len(all_ele_vals) < 10:

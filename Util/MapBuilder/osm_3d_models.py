@@ -268,14 +268,10 @@ def extract_osm_3d_models(
             )
         )
 
-    # 2. Ways
+    # 2. Ways (also cache node lists for relation multipolygon landmarks)
+    way_pts_by_id: dict[str, list[tuple[float, float]]] = {}
     for way in root.findall("way"):
         wid = way.get("id", "")
-        tags = {t.get("k", ""): t.get("v", "") for t in way.findall("tag")}
-        model_ref = (tags.get("3d:model") or tags.get("model") or "").strip()
-        if not model_ref:
-            continue
-
         pts: list[tuple[float, float]] = []
         for nd in way.findall("nd"):
             ref = nd.get("ref")
@@ -283,7 +279,12 @@ def extract_osm_3d_models(
                 pts.append(nodes[ref])
         if len(pts) >= 4 and pts[0] == pts[-1]:
             pts.pop()
-        if not pts:
+        if wid and pts:
+            way_pts_by_id[wid] = pts
+
+        tags = {t.get("k", ""): t.get("v", "") for t in way.findall("tag")}
+        model_ref = (tags.get("3d:model") or tags.get("model") or "").strip()
+        if not model_ref or not pts:
             continue
 
         c_lat = sum(p[0] for p in pts) / len(pts)
@@ -328,6 +329,70 @@ def extract_osm_3d_models(
                 name=str(tags.get("name") or (m_entry.get("name") if m_entry else "") or Path(model_ref).stem),
                 tags=tags,
                 footprint_geo=pts,
+                resolved_path=resolved,
+                manifest_entry=m_entry,
+            )
+        )
+
+    # 3. Relations (e.g., OSM multipolygon landmarks with courtyards)
+    for rel in root.findall("relation"):
+        rid = rel.get("id", "")
+        tags = {t.get("k", ""): t.get("v", "") for t in rel.findall("tag")}
+        model_ref = (tags.get("3d:model") or tags.get("model") or "").strip()
+        if not model_ref:
+            continue
+
+        outer_pts: list[tuple[float, float]] = []
+        for member in rel.findall("member"):
+            if member.get("type") == "way" and member.get("role", "outer") in ("outer", ""):
+                mref = member.get("ref", "")
+                if mref in way_pts_by_id:
+                    outer_pts.extend(way_pts_by_id[mref])
+        if not outer_pts:
+            continue
+
+        c_lat = sum(p[0] for p in outer_pts) / len(outer_pts)
+        c_lon = sum(p[1] for p in outer_pts) / len(outer_pts)
+
+        m_entry = _lookup_manifest(model_ref)
+        use_lat = _parse_float(m_entry.get("lat"), c_lat) if m_entry and "lat" in m_entry else c_lat
+        use_lon = _parse_float(m_entry.get("lon"), c_lon) if m_entry and "lon" in m_entry else c_lon
+        heading = (
+            _parse_float(m_entry.get("heading_deg"), 0.0)
+            if m_entry and "heading_deg" in m_entry
+            else _parse_float(tags.get("direction"), 0.0)
+        )
+        orient = (
+            str(m_entry.get("coordinate_frame") or tags.get("orientation") or "ENU").strip().upper()
+            if m_entry
+            else str(tags.get("orientation") or "ENU").strip().upper()
+        )
+        hag = (
+            _parse_float(m_entry.get("height_above_ground"))
+            if m_entry and m_entry.get("height_above_ground") is not None
+            else None
+        )
+        resolved = resolve_model_file(
+            model_ref,
+            osm_path=osm_path,
+            models_dir=m_dir,
+            manifest_dir=manifest_dir,
+            project_dir=p_dir,
+        )
+        refs.append(
+            Osm3DModelRef(
+                osm_type="relation",
+                osm_id=rid,
+                model_ref=model_ref,
+                lat=use_lat,
+                lon=use_lon,
+                heading_deg=heading,
+                orientation=orient,
+                height_above_ground=hag,
+                min_height=parse_building_min_height(tags),
+                name=str(tags.get("name") or (m_entry.get("name") if m_entry else "") or Path(model_ref).stem),
+                tags=tags,
+                footprint_geo=outer_pts,
                 resolved_path=resolved,
                 manifest_entry=m_entry,
             )
@@ -490,8 +555,10 @@ def import_and_pack_osm_3d_models(
             )
             obstacle_surfaces.append((w_verts, sp.triangles))
 
-        if ref.osm_type == "way":
+        if ref.osm_type in ("way", "relation"):
             loaded_way_ids.add(ref.osm_id)
+            if ref.osm_type == "relation":
+                loaded_way_ids.add(f"rel:{ref.osm_id}")
             if ref.footprint_geo and ref.min_height < 2.5:
                 poly = [
                     (project_coord_fn(lat, lon)[0], project_coord_fn(lat, lon)[1])

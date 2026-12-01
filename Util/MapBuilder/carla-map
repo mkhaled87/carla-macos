@@ -361,12 +361,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 def cmd_init(args: argparse.Namespace) -> int:
     """Scaffolds a new map creation project directory."""
-    map_name = args.name.strip()
+    raw_name = args.name.strip()
+    if not raw_name:
+        print("[carla-map] ERROR: Map name cannot be empty.")
+        return 1
+
+    name_path = Path(raw_name)
+    map_name = name_path.name
     if not map_name:
         print("[carla-map] ERROR: Map name cannot be empty.")
         return 1
 
-    out_dir = Path(args.output or ".").resolve() / map_name
+    if name_path.is_absolute() or len(name_path.parts) > 1:
+        out_dir = name_path.resolve() if name_path.is_absolute() else (Path(args.output or ".").resolve() / name_path)
+    else:
+        out_dir = Path(args.output or ".").resolve() / map_name
     if out_dir.exists() and not args.force:
         print(f"[carla-map] ERROR: Directory '{out_dir}' already exists. Use --force to overwrite.")
         return 1
@@ -409,8 +418,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             "generate_road_mesh": False if args.xodr else True,
             "generate_ground_mesh": False,
             "generate_traffic_signals": True,
-            "generate_street_furniture": True,
+            "generate_street_furniture": False,
             "wall_height": 0.0,
+            "synthesize_unmarked_dividers": True,
         },
         "osm_buildings": {
             "enabled": True,
@@ -779,13 +789,17 @@ def cmd_build(args: argparse.Namespace) -> int:
         )
         if road_source in ("auto", "hd") and has_hdlm_lanes(osm_path):
             include_sd = road_source == "auto"
+            synth_div = recipe_dict.get("opendrive_parameters", {}).get("synthesize_unmarked_dividers", True)
+            if getattr(args, "no_synthesize_dividers", False):
+                synth_div = False
             mode_label = "HD-first + clipped SD fallback" if include_sd else "HD-only"
-            print(f"[carla-map] Detected HERE HDLM lane network in {osm_path.name}; compiling OpenDRIVE ({mode_label})...")
+            print(f"[carla-map] Detected HERE HDLM lane network in {osm_path.name}; compiling OpenDRIVE ({mode_label}, synthesize_unmarked_dividers={synth_div})...")
             xodr_xml_content, hdlm_stats = convert_hdlm_osm_to_xodr(
                 osm_path,
                 include_sd_fallback=include_sd,
                 add_corridor_sidewalks=True,
                 default_sidewalk_width=2.0,
+                synthesize_unmarked_dividers=synth_div,
             )
             used_hdlm_roads = True
             print(
@@ -2648,10 +2662,28 @@ def cmd_build(args: argparse.Namespace) -> int:
             if osm_path
             else []
         )
+        _prop_bridge_lines: list[list[tuple[float, float]]] = []
+        _prop_water_polys: list[list[tuple[float, float]]] = []
+        _pt_on_bridge_or_water = None
+        if osm_path:
+            try:
+                try:
+                    from Util.MapBuilder.osm_bridges import extract_bridge_exclusion_zones, point_on_bridge_or_water as _pobw
+                except ImportError:
+                    from osm_bridges import extract_bridge_exclusion_zones, point_on_bridge_or_water as _pobw  # type: ignore
+                _prop_bridge_lines, _prop_water_polys = extract_bridge_exclusion_zones(
+                    osm_path, lambda la, lo: project_lat_lon(la, lo)[:2]
+                )
+                _pt_on_bridge_or_water = _pobw
+            except Exception:
+                _pt_on_bridge_or_water = None
         _filtered_props = 0
         for grp in prop_placements:
             ap = grp.get("asset_path", "")
-            is_veg_grp = "/Vegetation/" in ap
+            ap_low = ap.lower()
+            is_veg_grp = ("/vegetation/" in ap_low) or ("plantpot" in ap_low)
+            is_lamp_grp = "streetlight" in ap_low
+            is_no_bridge_prop = is_veg_grp or ("hydrant" in ap_low) or ("hdrant" in ap_low) or ("busstop" in ap_low) or ("bench" in ap_low)
             rad_chk = 0.35 if is_veg_grp else 0.25
             rail_hw = 4.5 if is_veg_grp else 3.6
             clean_tfs: list[dict[str, Any]] = []
@@ -2678,6 +2710,17 @@ def cmd_build(args: argparse.Namespace) -> int:
                     project_to_road=False,
                     lane_type=carla.LaneType.Sidewalk,
                 )
+                # Exclude vegetation / planters / hydrants / benches / bus stops on bridge decks
+                # or over water, and reject any prop (even street lamps) floating over water off-sidewalk.
+                if _pt_on_bridge_or_water is not None and (_prop_bridge_lines or _prop_water_polys):
+                    if is_no_bridge_prop:
+                        if _pt_on_bridge_or_water(px, py, _prop_bridge_lines, _prop_water_polys, bridge_half_width_m=15.0):
+                            _filtered_props += 1
+                            continue
+                    elif wp_sw is None:
+                        if _pt_on_bridge_or_water(px, py, [], _prop_water_polys, bridge_half_width_m=0.0):
+                            _filtered_props += 1
+                            continue
                 if wp_sw is not None:
                     z_snap = float(wp_sw.transform.location.z) + 0.152
                 else:
@@ -2696,7 +2739,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 clean_tfs.append(tf)
             grp["transforms"] = clean_tfs
         if _filtered_props:
-            print(f"[carla-map] Filtered {_filtered_props} prop placements encroaching roadways/elevated viaducts.")
+            print(f"[carla-map] Filtered {_filtered_props} prop placements encroaching roadways/bridges/water/elevated viaducts.")
     placements.extend([g for g in prop_placements if g.get("transforms")])
 
     # -------------------------------------------------------------------------
@@ -3548,6 +3591,7 @@ def main() -> int:
     p_build.add_argument("--models-manifest", help="Optional manifest.json describing OSM-referenced 3D model placements")
     p_build.add_argument("--no-osm-3d-models", action="store_true", help="Disable ingestion of OSM 3d:model / model references")
     p_build.add_argument("--road-source", choices=["auto", "hd", "sd"], default="auto", help="Road OpenDRIVE source: auto (HD-first + clipped SD fallback), hd (HD-only), or sd (legacy Osm2Odr)")
+    p_build.add_argument("--no-synthesize-dividers", action="store_true", help="Disable synthesizing dashed lane dividers on unmarked corridor and intersection boundaries (emit only observed HERE markings)")
     p_build.add_argument("--layer-elevation", type=float, default=None, help="Height separating OSM layers in meters (default: 0.0 or from recipe)")
     p_build.add_argument("--no-terrain", action="store_true", help="Disable procedural OSM terrain and landuse polygon generation")
     p_build.add_argument("--no-subbase", action="store_true", help="Disable continuous sub-base ground plane generation")

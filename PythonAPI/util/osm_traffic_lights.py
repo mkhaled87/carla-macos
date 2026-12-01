@@ -208,9 +208,44 @@ def extract_osm_traffic_signals(
     root = tree.getroot()
     signals: list[TrafficSignal] = []
 
+    # Pre-index OSM nodes, HD stop lines, and HD lanes by `here:id` so traffic signals
+    # carrying `here:controls:lane_group_id` / `here:controls:lanes` / `here:controls:stop_line`
+    # bind directly to their exact controlled corridor approach and stop line.
+    osm_nodes_ll: dict[str, tuple[float, float]] = {}
+    for n in root.findall("node"):
+        nid = n.get("id", "")
+        lat_s = n.get("lat")
+        lon_s = n.get("lon")
+        if nid and lat_s and lon_s:
+            osm_nodes_ll[nid] = (float(lat_s), float(lon_s))
+
+    stop_lines_by_hid: dict[str, list[tuple[float, float]]] = {}
+    lanes_by_hid: dict[str, tuple[list[tuple[float, float]], str]] = {}
+    for w in root.findall("way"):
+        wtags = {t.get("k", ""): t.get("v", "") for t in w.findall("tag")}
+        hid = wtags.get("here:id", "").strip()
+        if not hid:
+            continue
+        is_sl = wtags.get("road_marking") == "stop_line"
+        is_ln = wtags.get("highway") == "lane"
+        if not (is_sl or is_ln):
+            continue
+        pts_xy: list[tuple[float, float]] = []
+        for nd in w.findall("nd"):
+            ref = nd.get("ref", "")
+            if ref in osm_nodes_ll:
+                px_w, py_w, _ = project_coord_fn(*osm_nodes_ll[ref])
+                pts_xy.append((px_w, py_w))
+        if len(pts_xy) < 2:
+            continue
+        if is_sl:
+            stop_lines_by_hid[hid] = pts_xy
+        elif is_ln:
+            lanes_by_hid[hid] = (pts_xy, wtags.get("here:direction", "forward").strip().lower())
+
     hw_candidates: list[dict[str, Any]] = []
     ped_candidates: list[dict[str, Any]] = []
-    seen_hw_coords: set[tuple[int, int]] = set()
+    seen_hw_keys: set[Any] = set()
     seen_ped_coords: set[tuple[int, int]] = set()
 
     for node in root.findall("node"):
@@ -227,17 +262,27 @@ def extract_osm_traffic_signals(
 
         proj_x, proj_y, proj_z = project_coord_fn(lat, lon)
 
-        # Filter out interior nodes inside buildings
-        if building_polygons:
+        ctrl_lg = tags.get("here:controls:lane_group_id", "").strip()
+        ctrl_dir = tags.get("here:controls:direction", "").strip().lower()
+        ctrl_lanes = [x.strip() for x in tags.get("here:controls:lanes", "").split(";") if x.strip()]
+        ctrl_sl = tags.get("here:controls:stop_line", "").strip()
+
+        # Filter out interior nodes inside buildings (skip when explicit approach target is provided)
+        if building_polygons and not ctrl_lg:
             if any(point_in_polygon(proj_x, proj_y, poly) for poly in building_polygons):
                 continue
 
+        dir_raw = tags.get("direction", "").strip()
         item = {
             "node_id": node_id,
             "is_hw": is_hw_signal,
             "is_cr": is_cr_signal,
             "proj_pos": (proj_x, proj_y, proj_z),
-            "direction": tags.get("direction", "").strip(),
+            "direction": dir_raw,
+            "ctrl_lg": ctrl_lg,
+            "ctrl_dir": ctrl_dir,
+            "ctrl_lanes": ctrl_lanes,
+            "ctrl_sl": ctrl_sl,
             "wp": None,
         }
 
@@ -247,9 +292,19 @@ def extract_osm_traffic_signals(
             item["wp"] = wp
 
         if is_hw_signal:
-            coord_key = (int(round(proj_x / 3.0)), int(round(proj_y / 3.0)))
-            if coord_key not in seen_hw_coords:
-                seen_hw_coords.add(coord_key)
+            if ctrl_lg:
+                # Preserve distinct controlled approaches even when multiple signal nodes share a junction node
+                dedup_key: Any = ("here_ctrl", ctrl_lg, ctrl_dir, ctrl_sl)
+            elif dir_raw:
+                try:
+                    dir_bucket = int(round(float(dir_raw) / 30.0)) % 12
+                except ValueError:
+                    dir_bucket = -1
+                dedup_key = (int(round(proj_x / 3.0)), int(round(proj_y / 3.0)), dir_bucket)
+            else:
+                dedup_key = (int(round(proj_x / 3.0)), int(round(proj_y / 3.0)))
+            if dedup_key not in seen_hw_keys:
+                seen_hw_keys.add(dedup_key)
                 hw_candidates.append(item)
         else:
             coord_key = (int(round(proj_x / 3.0)), int(round(proj_y / 3.0)))
@@ -291,12 +346,132 @@ def extract_osm_traffic_signals(
         except Exception:
             corridor_grid = {}
 
+    def _yaw_diff_deg(a: float, b: float) -> float:
+        return abs((a - b + 180.0) % 360.0 - 180.0)
+
+    def _find_nearest_corridor_wp(
+        tx: float,
+        ty: float,
+        target_yaw: float | None,
+        max_r: float,
+        max_yaw_deg: float = 45.0,
+    ) -> Any:
+        if not corridor_grid:
+            return None
+        gx0, gy0 = int(math.floor(tx / 25.0)), int(math.floor(ty / 25.0))
+        best_wp = None
+        best_score = 1e9
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for cwp in corridor_grid.get((gx0 + dx, gy0 + dy), ()):
+                    d = math.hypot(cwp.transform.location.x - tx, cwp.transform.location.y - ty)
+                    if d > max_r:
+                        continue
+                    if target_yaw is not None:
+                        ad = _yaw_diff_deg(cwp.transform.rotation.yaw, target_yaw)
+                        if ad > max_yaw_deg:
+                            continue
+                        score = d + 0.15 * ad
+                    else:
+                        score = d
+                    if score < best_score:
+                        best_score = score
+                        best_wp = cwp
+        return best_wp
+
+    def _resolve_here_controlled_approach(cand_item: dict[str, Any]) -> Any:
+        """Uses explicit HERE v5 `here:controls:*` stop-line and lane references when available."""
+        ctrl_sl = cand_item.get("ctrl_sl", "")
+        ctrl_lanes = cand_item.get("ctrl_lanes") or []
+        ctrl_dir = cand_item.get("ctrl_dir", "")
+
+        # Compute exact approach heading and exit anchor from the controlled HD lane way(s)
+        lane_yaws: list[float] = []
+        lane_anchors: list[tuple[float, float]] = []
+        for lhid in ctrl_lanes:
+            entry = lanes_by_hid.get(lhid)
+            if entry is None:
+                continue
+            pts, ldir = entry
+            eff_dir = ctrl_dir or ldir
+            ordered = list(reversed(pts)) if eff_dir == "backward" else list(pts)
+            if len(ordered) < 2:
+                continue
+            # Exit segment tangent (travel heading approaching the intersection)
+            p_prev, p_end = ordered[-2], ordered[-1]
+            dx, dy = p_end[0] - p_prev[0], p_end[1] - p_prev[1]
+            seg_l = math.hypot(dx, dy)
+            if seg_l > 1e-4:
+                lane_yaws.append(math.degrees(math.atan2(dy, dx)))
+                # Pull 1.5 m back from the junction mouth onto the incoming corridor
+                pull = min(1.5, seg_l * 0.45)
+                lane_anchors.append((p_end[0] - (dx / seg_l) * pull, p_end[1] - (dy / seg_l) * pull))
+            else:
+                lane_anchors.append(p_end)
+
+        target_yaw: float | None = None
+        if lane_yaws:
+            sx_y = sum(math.cos(math.radians(a)) for a in lane_yaws)
+            sy_y = sum(math.sin(math.radians(a)) for a in lane_yaws)
+            if math.hypot(sx_y, sy_y) > 1e-4:
+                target_yaw = math.degrees(math.atan2(sy_y, sx_y))
+        elif cand_item.get("direction"):
+            try:
+                target_yaw = float(cand_item["direction"]) - 90.0
+            except ValueError:
+                target_yaw = None
+
+        # Priority 1: explicit stop-line midpoint
+        if ctrl_sl and ctrl_sl in stop_lines_by_hid:
+            sl_pts = stop_lines_by_hid[ctrl_sl]
+            sx = sum(p[0] for p in sl_pts) / len(sl_pts)
+            sy = sum(p[1] for p in sl_pts) / len(sl_pts)
+            wp_direct = carla_map.get_waypoint(
+                carla.Location(x=sx, y=sy, z=0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if (
+                wp_direct is not None
+                and not wp_direct.is_junction
+                and math.hypot(wp_direct.transform.location.x - sx, wp_direct.transform.location.y - sy) <= 8.0
+                and (target_yaw is None or _yaw_diff_deg(wp_direct.transform.rotation.yaw, target_yaw) <= 45.0)
+            ):
+                return wp_direct
+            wp_grid = _find_nearest_corridor_wp(sx, sy, target_yaw, max_r=14.0, max_yaw_deg=45.0)
+            if wp_grid is not None:
+                return wp_grid
+
+        # Priority 2: controlled lane approach anchor
+        if lane_anchors:
+            ax = sum(p[0] for p in lane_anchors) / len(lane_anchors)
+            ay = sum(p[1] for p in lane_anchors) / len(lane_anchors)
+            wp_direct = carla_map.get_waypoint(
+                carla.Location(x=ax, y=ay, z=0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if (
+                wp_direct is not None
+                and not wp_direct.is_junction
+                and math.hypot(wp_direct.transform.location.x - ax, wp_direct.transform.location.y - ay) <= 8.0
+                and (target_yaw is None or _yaw_diff_deg(wp_direct.transform.rotation.yaw, target_yaw) <= 45.0)
+            ):
+                return wp_direct
+            wp_grid = _find_nearest_corridor_wp(ax, ay, target_yaw, max_r=16.0, max_yaw_deg=45.0)
+            if wp_grid is not None:
+                return wp_grid
+
+        return None
+
     def _snap_to_corridor_approach(cand_item: dict[str, Any]) -> Any:
+        if cand_item.get("ctrl_lg"):
+            wp_ctrl = _resolve_here_controlled_approach(cand_item)
+            if wp_ctrl is not None:
+                return wp_ctrl
         wp_in = cand_item["wp"]
         if wp_in is not None and not wp_in.is_junction:
             return wp_in
-        if not corridor_grid:
-            return None
         px, py, _ = cand_item["proj_pos"]
         dir_str = cand_item.get("direction", "")
         target_yaw: float | None = None
@@ -306,28 +481,8 @@ def extract_osm_traffic_signals(
                 target_yaw = float(dir_str) - 90.0
             except ValueError:
                 target_yaw = None
-
-        gx0, gy0 = int(math.floor(px / 25.0)), int(math.floor(py / 25.0))
-        best_wp = None
-        best_score = 1e9
         max_r = 24.0 if target_yaw is not None else 16.0
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for cwp in corridor_grid.get((gx0 + dx, gy0 + dy), ()):
-                    d = math.hypot(cwp.transform.location.x - px, cwp.transform.location.y - py)
-                    if d > max_r:
-                        continue
-                    if target_yaw is not None:
-                        ad = abs((cwp.transform.rotation.yaw - target_yaw + 180.0) % 360.0 - 180.0)
-                        if ad > 40.0:
-                            continue
-                        score = d + 0.15 * ad
-                    else:
-                        score = d
-                    if score < best_score:
-                        best_score = score
-                        best_wp = cwp
-        return best_wp
+        return _find_nearest_corridor_wp(px, py, target_yaw, max_r=max_r, max_yaw_deg=40.0)
 
     def _find_clear_pole_pos(wp_in: Any, base_setback: float) -> tuple[Any, float, Any, list[int]] | None:
         for sb in (base_setback, base_setback + 0.6, base_setback + 1.3):
