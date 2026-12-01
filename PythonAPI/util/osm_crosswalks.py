@@ -154,24 +154,102 @@ def extract_osm_crosswalks(
             raw_crossings.append((nid or "", float(lat_s), float(lon_s), tags))
 
     # 1b. Parse HERE HDLM pedestrian crossing stopping locations (here:stopping_location=crosswalk)
+    #     and collect authentic HDLM stop lines so junction-mouth crosswalks keep crisp separation.
+    hdlm_stop_lines_ll: list[tuple[float, float, float, float]] = []
     for way in root.findall("way"):
         tags = {t.get("k"): t.get("v") for t in way.findall("tag")}
-        if tags.get("here:stopping_location", "").strip().lower() != "crosswalk":
-            continue
+        stop_loc = tags.get("here:stopping_location", "").strip().lower()
         nd_refs = [nd.get("ref", "") for nd in way.findall("nd") if nd.get("ref", "") in nodes_latlon]
         if len(nd_refs) < 2:
             continue
         lat0, lon0 = nodes_latlon[nd_refs[0]]
         lat1, lon1 = nodes_latlon[nd_refs[-1]]
+        if stop_loc == "stop_line":
+            hdlm_stop_lines_ll.append((lat0, lon0, lat1, lon1))
+            continue
+        if stop_loc != "crosswalk":
+            continue
         cw_tags = dict(tags)
         cw_tags["_hdlm_crosswalk"] = "yes"
+        cw_tags["_bar_p0_ll"] = (lat0, lon0)
+        cw_tags["_bar_p1_ll"] = (lat1, lon1)
         cw_tags.setdefault("crossing", "zebra")
         raw_crossings.append((f"hdlm_{way.get('id', '')}", 0.5 * (lat0 + lat1), 0.5 * (lon0 + lon1), cw_tags))
 
     if not raw_crossings:
         return []
 
+    # Pre-index corridor junction-mouth waypoints once so HDLM crosswalks sitting right at
+    # an intersection mouth (between the stop line and crossing traffic) can be recovered
+    # cleanly while deep intersection-interior stopping markers are still rejected.
+    corridor_end_grid: dict[tuple[int, int], list[tuple[Any, float, float]]] = {}
+    has_hdlm_crossings = any(t.get("_hdlm_crosswalk") == "yes" for _, _, _, t in raw_crossings)
+    if carla_map is not None and has_hdlm_crossings:
+        try:
+            for cwp in carla_map.generate_waypoints(1.0):
+                if cwp.is_junction or cwp.lane_type != carla.LaneType.Driving:
+                    continue
+                enters_fwd = any(nw.is_junction for nw in cwp.next(2.0))
+                exits_bwd = any(pw.is_junction for pw in cwp.previous(2.0))
+                if not (enters_fwd or exits_bwd):
+                    continue
+                ryaw = math.radians(cwp.transform.rotation.yaw)
+                # Unit vector pointing from this corridor end OUTWARD into the adjacent junction
+                if enters_fwd and not exits_bwd:
+                    jx, jy = math.cos(ryaw), math.sin(ryaw)
+                elif exits_bwd and not enters_fwd:
+                    jx, jy = -math.cos(ryaw), -math.sin(ryaw)
+                else:
+                    jx, jy = math.cos(ryaw), math.sin(ryaw)
+                gx = int(math.floor(cwp.transform.location.x / 15.0))
+                gy = int(math.floor(cwp.transform.location.y / 15.0))
+                corridor_end_grid.setdefault((gx, gy), []).append((cwp, jx, jy))
+        except Exception:
+            corridor_end_grid = {}
+
+    def _find_nearest_corridor_mouth(
+        px: float,
+        py: float,
+        bar_ux: float | None,
+        bar_uy: float | None,
+        max_r: float = 6.0,
+    ) -> tuple[Any, float, float, float] | None:
+        if not corridor_end_grid:
+            return None
+        gx0, gy0 = int(math.floor(px / 15.0)), int(math.floor(py / 15.0))
+        best: tuple[Any, float, float, float] | None = None
+        best_d = max_r
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ew, jx, jy in corridor_end_grid.get((gx0 + dx, gy0 + dy), ()):
+                    d = math.hypot(ew.transform.location.x - px, ew.transform.location.y - py)
+                    if d >= best_d:
+                        continue
+                    if bar_ux is not None and bar_uy is not None:
+                        # Crosswalk bar runs across the road -> perpendicular to corridor axis (<=30 deg)
+                        if abs(bar_ux * jx + bar_uy * jy) > 0.50:
+                            continue
+                    # Must sit on the junction side of the corridor seam (not deep past 5.0m)
+                    along = (px - ew.transform.location.x) * jx + (py - ew.transform.location.y) * jy
+                    if along < -1.0 or along > 5.0:
+                        continue
+                    best_d = d
+                    best = (ew, jx, jy, d)
+        return best
+
+    # Project authentic HDLM stop lines to CARLA XY for stop-line clearance on junction-mouth crosswalks
+    hdlm_sl_xy: list[tuple[float, float]] = []
+    if carla_map is not None and hdlm_stop_lines_ll:
+        for lat0, lon0, lat1, lon1 in hdlm_stop_lines_ll:
+            if project_coord_fn is not None:
+                p0 = project_coord_fn(lat0, lon0)
+                p1 = project_coord_fn(lat1, lon1)
+                hdlm_sl_xy.append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])))
+
     # 2. Road Network Association
+    # Resolve all candidates into (priority, wp, junc_shift_xy, node_id, tags, cx, cy, cz)
+    # so corridor crossings take precedence over junction-mouth crossings (and closer mouths win first).
+    resolved_candidates: list[tuple[tuple[int, float], Any, tuple[float, float], str, dict[str, Any], float, float, float]] = []
     crosswalks: list[CrosswalkItem] = []
     processed_locations: list[tuple[int, float, float]] = []  # (road_id, s, t) or (x, y)
 
@@ -219,30 +297,69 @@ def extract_osm_crosswalks(
             continue
 
         # If wp is inside an internal junction connecting road:
-        # - For HDLM crosswalk stopping locations, skip junction-interior bars completely
-        #   (corridor approach crosswalks already sit directly on non-junction corridor roads).
+        # - For HDLM crosswalk stopping locations, recover genuine intersection-mouth crosswalks
+        #   that sit immediately adjacent to a non-junction corridor arm (<= 6m, perpendicular to arm),
+        #   while still rejecting deep intersection-interior stopping markers.
         # - For standard OSM crossing nodes, snap to nearest non-junction approach road.
+        junc_shift = (0.0, 0.0)
+        prio = (0, dist)
         if wp.is_junction:
             if is_hdlm_cw:
-                continue
-            best_wp = None
-            best_dist = 999.0
-            for r in range(2, int(max_road_dist) + 1, 2):
-                for ang in range(0, 360, 20):
-                    rad = math.radians(ang)
-                    test_loc = carla.Location(c_loc.x + r * math.cos(rad), c_loc.y + r * math.sin(rad), c_loc.z)
-                    w = carla_map.get_waypoint(test_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
-                    if w and not w.is_junction:
-                        d = c_loc.distance(w.transform.location)
-                        if d < best_dist and d <= max_road_dist:
-                            best_dist = d
-                            best_wp = w
-                if best_wp is not None and best_dist < 6.0:
-                    break
-            if best_wp is None:
-                # No approach road nearby; internal junction turning tracks must not have crosswalks
-                continue
-            wp = best_wp
+                bar_ux: float | None = None
+                bar_uy: float | None = None
+                if project_coord_fn is not None and "_bar_p0_ll" in tags and "_bar_p1_ll" in tags:
+                    bp0 = project_coord_fn(*tags["_bar_p0_ll"])
+                    bp1 = project_coord_fn(*tags["_bar_p1_ll"])
+                    blen = math.hypot(bp1[0] - bp0[0], bp1[1] - bp0[1])
+                    if blen >= 1.0:
+                        bar_ux = (bp1[0] - bp0[0]) / blen
+                        bar_uy = (bp1[1] - bp0[1]) / blen
+                mouth = _find_nearest_corridor_mouth(cx, cy, bar_ux, bar_uy, max_r=6.0)
+                if mouth is None:
+                    continue
+                ew, jx, jy, d_end = mouth
+                # Keep crosswalk centered at its true junction-mouth longitudinal position
+                # (ahead of the corridor stop bar, right between the rounded sidewalk corners).
+                along = (cx - ew.transform.location.x) * jx + (cy - ew.transform.location.y) * jy
+                shift_m = max(1.2, min(4.2, along))
+                # Keep crisp clearance ahead of any authentic HDLM stop line sitting behind the crossing
+                if hdlm_sl_xy:
+                    for slx, sly in hdlm_sl_xy:
+                        if math.hypot(slx - ew.transform.location.x, sly - ew.transform.location.y) <= 7.0:
+                            sl_along = (slx - ew.transform.location.x) * jx + (sly - ew.transform.location.y) * jy
+                            if -2.5 <= sl_along <= shift_m + 0.5:
+                                # Ensure back edge of 2.6m zebra (shift_m - 1.3) clears stop bar (+0.25 + 0.45 gap)
+                                shift_m = max(shift_m, min(4.5, sl_along + 2.0))
+                wp = ew
+                junc_shift = (shift_m * jx, shift_m * jy)
+                prio = (1, d_end)
+            else:
+                best_wp = None
+                best_dist = 999.0
+                for r in range(2, int(max_road_dist) + 1, 2):
+                    for ang in range(0, 360, 20):
+                        rad = math.radians(ang)
+                        test_loc = carla.Location(c_loc.x + r * math.cos(rad), c_loc.y + r * math.sin(rad), c_loc.z)
+                        w = carla_map.get_waypoint(test_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+                        if w and not w.is_junction:
+                            d = c_loc.distance(w.transform.location)
+                            if d < best_dist and d <= max_road_dist:
+                                best_dist = d
+                                best_wp = w
+                    if best_wp is not None and best_dist < 6.0:
+                        break
+                if best_wp is None:
+                    # No approach road nearby; internal junction turning tracks must not have crosswalks
+                    continue
+                wp = best_wp
+                prio = (1, best_dist)
+
+        resolved_candidates.append((prio, wp, junc_shift, node_id, tags, cx, cy, cz))
+
+    resolved_candidates.sort(key=lambda item: item[0])
+
+    for _prio, wp, junc_shift, node_id, tags, cx, cy, cz in resolved_candidates:
+        is_hdlm_cw = tags.get("_hdlm_crosswalk") == "yes"
 
         # Helper: collect all carriageway lanes (driving + wide non-driving/tram/parking/biking
         # shoulders, excluding only <=0.60 m curb-gutter buffers) across a single OpenDRIVE road
@@ -361,9 +478,20 @@ def extract_osm_crosswalks(
         # True geometric center and curb-to-curb width from outermost carriageway lane edges
         total_width = max(3.5, t_max - t_min)
         t_mid = 0.5 * (t_min + t_max)
-        cw_cx = ref_x + t_mid * nx_c
-        cw_cy = ref_y + t_mid * ny_c
+        cw_cx = ref_x + t_mid * nx_c + junc_shift[0]
+        cw_cy = ref_y + t_mid * ny_c + junc_shift[1]
         cw_cz = ref_z
+        if junc_shift != (0.0, 0.0):
+            try:
+                wp_z = carla_map.get_waypoint(
+                    carla.Location(x=cw_cx, y=cw_cy, z=ref_z),
+                    project_to_road=True,
+                    lane_type=carla.LaneType.Driving,
+                )
+                if wp_z is not None and abs(float(wp_z.transform.location.z) - ref_z) <= 1.2:
+                    cw_cz = float(wp_z.transform.location.z)
+            except Exception:
+                pass
 
         # Deduplicate crossings that map to nearly the same spot on any spanned road
         is_dup = False
@@ -501,6 +629,18 @@ def generate_crosswalk_meshes(
 
             center_x = cx + t_offset * nx
             center_y = cy + t_offset * ny
+
+            # Guard against spilling outer stripes onto flared sidewalk corners on junction mouths
+            if carla_map is not None and carla is not None:
+                try:
+                    if carla_map.get_waypoint(
+                        carla.Location(x=center_x, y=center_y, z=cz),
+                        project_to_road=False,
+                        lane_type=carla.LaneType.Sidewalk,
+                    ) is not None:
+                        continue
+                except Exception:
+                    pass
 
             # 4 vertices of rectangular stripe draped individually to exact road surface Z
             x0, y0 = center_x - half_L * tx - half_sw * nx, center_y - half_L * ty - half_sw * ny

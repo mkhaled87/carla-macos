@@ -355,6 +355,7 @@ def extract_osm_traffic_signals(
         target_yaw: float | None,
         max_r: float,
         max_yaw_deg: float = 45.0,
+        require_approaching: bool = False,
     ) -> Any:
         if not corridor_grid:
             return None
@@ -364,13 +365,33 @@ def extract_osm_traffic_signals(
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 for cwp in corridor_grid.get((gx0 + dx, gy0 + dy), ()):
-                    d = math.hypot(cwp.transform.location.x - tx, cwp.transform.location.y - ty)
+                    wx = cwp.transform.location.x
+                    wy = cwp.transform.location.y
+                    d = math.hypot(wx - tx, wy - ty)
                     if d > max_r:
                         continue
+                    wyaw = cwp.transform.rotation.yaw
                     if target_yaw is not None:
-                        ad = _yaw_diff_deg(cwp.transform.rotation.yaw, target_yaw)
+                        ad = _yaw_diff_deg(wyaw, target_yaw)
                         if ad > max_yaw_deg:
                             continue
+                    else:
+                        ad = 0.0
+                    if require_approaching:
+                        # An approaching lane lies behind (tx, ty) along its travel heading,
+                        # so the vector from wp -> (tx, ty) points roughly forward (along >= -4m).
+                        fx = math.cos(math.radians(wyaw))
+                        fy = math.sin(math.radians(wyaw))
+                        along = (tx - wx) * fx + (ty - wy) * fy
+                        lateral = abs((tx - wx) * (-fy) + (ty - wy) * fx)
+                        if along < -4.0 or lateral > 14.0:
+                            continue
+                        try:
+                            enters_junc = any(nw.is_junction for nw in cwp.next(8.0))
+                        except Exception:
+                            enters_junc = False
+                        score = d + 0.5 * lateral + 0.15 * ad + (0.0 if enters_junc else 8.0)
+                    elif target_yaw is not None:
                         score = d + 0.15 * ad
                     else:
                         score = d
@@ -380,34 +401,65 @@ def extract_osm_traffic_signals(
         return best_wp
 
     def _resolve_here_controlled_approach(cand_item: dict[str, Any]) -> Any:
-        """Uses explicit HERE v5 `here:controls:*` stop-line and lane references when available."""
+        """Uses explicit HERE v5 `here:controls:*` stop-line and lane references when geometrically valid."""
         ctrl_sl = cand_item.get("ctrl_sl", "")
         ctrl_lanes = cand_item.get("ctrl_lanes") or []
-        ctrl_dir = cand_item.get("ctrl_dir", "")
+        px, py, _ = cand_item["proj_pos"]
 
-        # Compute exact approach heading and exit anchor from the controlled HD lane way(s)
+        # Compass bearing on the traffic_signals node (0=N, 90=E, 180=S, 270=W -> CARLA yaw = deg - 90)
+        node_dir_yaw: float | None = None
+        if cand_item.get("direction"):
+            try:
+                node_dir_yaw = float(cand_item["direction"]) - 90.0
+            except ValueError:
+                node_dir_yaw = None
+
+        # Compute exact approach heading and exit anchor from geometrically validated controlled lanes.
+        # NOTE: HERE HDLM `highway=lane` ways are already oriented in travel direction (pts[0] -> pts[-1])
+        # even when `here:direction=backward` (which only indicates opposite direction to the parent lane_group).
+        # Never blindly reverse `pts`; instead validate against node_dir_yaw and signal proximity so both
+        # travel-ordered HDLM lanes and any reversed datasets work cleanly, while rejecting mis-linked
+        # exiting or perpendicular cross-street lanes (e.g. `here:controls:source=nearest_approach`).
         lane_yaws: list[float] = []
         lane_anchors: list[tuple[float, float]] = []
         for lhid in ctrl_lanes:
             entry = lanes_by_hid.get(lhid)
             if entry is None:
                 continue
-            pts, ldir = entry
-            eff_dir = ctrl_dir or ldir
-            ordered = list(reversed(pts)) if eff_dir == "backward" else list(pts)
-            if len(ordered) < 2:
+            pts, _ldir = entry
+            if len(pts) < 2:
                 continue
-            # Exit segment tangent (travel heading approaching the intersection)
-            p_prev, p_end = ordered[-2], ordered[-1]
-            dx, dy = p_end[0] - p_prev[0], p_end[1] - p_prev[1]
+            ordered = list(pts)
+            d_start = math.hypot(ordered[0][0] - px, ordered[0][1] - py)
+            d_end = math.hypot(ordered[-1][0] - px, ordered[-1][1] - py)
+            # Check travel tangent at exit end
+            dx, dy = ordered[-1][0] - ordered[-2][0], ordered[-1][1] - ordered[-2][1]
             seg_l = math.hypot(dx, dy)
-            if seg_l > 1e-4:
-                lane_yaws.append(math.degrees(math.atan2(dy, dx)))
-                # Pull 1.5 m back from the junction mouth onto the incoming corridor
-                pull = min(1.5, seg_l * 0.45)
-                lane_anchors.append((p_end[0] - (dx / seg_l) * pull, p_end[1] - (dy / seg_l) * pull))
-            else:
-                lane_anchors.append(p_end)
+            if seg_l <= 1e-4:
+                continue
+            lyaw = math.degrees(math.atan2(dy, dx))
+            if node_dir_yaw is not None:
+                ang_fwd = _yaw_diff_deg(lyaw, node_dir_yaw)
+                if ang_fwd > 135.0 and d_start < d_end:
+                    # Dataset stored backward lane geometry opposite to travel direction -> reverse it
+                    ordered = list(reversed(pts))
+                    d_start, d_end = d_end, d_start
+                    dx, dy = ordered[-1][0] - ordered[-2][0], ordered[-1][1] - ordered[-2][1]
+                    seg_l = math.hypot(dx, dy)
+                    if seg_l <= 1e-4:
+                        continue
+                    lyaw = math.degrees(math.atan2(dy, dx))
+                    ang_fwd = _yaw_diff_deg(lyaw, node_dir_yaw)
+                if ang_fwd > 45.0:
+                    # Mis-linked cross-street lane; skip so we fall back to node direction
+                    continue
+            # Reject exiting lanes that start near the intersection and drive far away from the signal
+            if d_end > 22.0 and d_end > d_start + 4.0:
+                continue
+            lane_yaws.append(lyaw)
+            # Pull 1.5 m back from the junction mouth onto the incoming corridor
+            pull = min(1.5, seg_l * 0.45)
+            lane_anchors.append((ordered[-1][0] - (dx / seg_l) * pull, ordered[-1][1] - (dy / seg_l) * pull))
 
         target_yaw: float | None = None
         if lane_yaws:
@@ -415,17 +467,19 @@ def extract_osm_traffic_signals(
             sy_y = sum(math.sin(math.radians(a)) for a in lane_yaws)
             if math.hypot(sx_y, sy_y) > 1e-4:
                 target_yaw = math.degrees(math.atan2(sy_y, sx_y))
-        elif cand_item.get("direction"):
-            try:
-                target_yaw = float(cand_item["direction"]) - 90.0
-            except ValueError:
-                target_yaw = None
+        elif node_dir_yaw is not None:
+            target_yaw = node_dir_yaw
 
         # Priority 1: explicit stop-line midpoint
         if ctrl_sl and ctrl_sl in stop_lines_by_hid:
             sl_pts = stop_lines_by_hid[ctrl_sl]
             sx = sum(p[0] for p in sl_pts) / len(sl_pts)
             sy = sum(p[1] for p in sl_pts) / len(sl_pts)
+            wp_grid = _find_nearest_corridor_wp(
+                sx, sy, target_yaw, max_r=16.0, max_yaw_deg=45.0, require_approaching=True
+            )
+            if wp_grid is not None:
+                return wp_grid
             wp_direct = carla_map.get_waypoint(
                 carla.Location(x=sx, y=sy, z=0.0),
                 project_to_road=True,
@@ -438,14 +492,16 @@ def extract_osm_traffic_signals(
                 and (target_yaw is None or _yaw_diff_deg(wp_direct.transform.rotation.yaw, target_yaw) <= 45.0)
             ):
                 return wp_direct
-            wp_grid = _find_nearest_corridor_wp(sx, sy, target_yaw, max_r=14.0, max_yaw_deg=45.0)
-            if wp_grid is not None:
-                return wp_grid
 
-        # Priority 2: controlled lane approach anchor
+        # Priority 2: validated controlled lane approach anchor
         if lane_anchors:
             ax = sum(p[0] for p in lane_anchors) / len(lane_anchors)
             ay = sum(p[1] for p in lane_anchors) / len(lane_anchors)
+            wp_grid = _find_nearest_corridor_wp(
+                ax, ay, target_yaw, max_r=18.0, max_yaw_deg=45.0, require_approaching=True
+            )
+            if wp_grid is not None:
+                return wp_grid
             wp_direct = carla_map.get_waypoint(
                 carla.Location(x=ax, y=ay, z=0.0),
                 project_to_road=True,
@@ -458,7 +514,12 @@ def extract_osm_traffic_signals(
                 and (target_yaw is None or _yaw_diff_deg(wp_direct.transform.rotation.yaw, target_yaw) <= 45.0)
             ):
                 return wp_direct
-            wp_grid = _find_nearest_corridor_wp(ax, ay, target_yaw, max_r=16.0, max_yaw_deg=45.0)
+
+        # Priority 3: signal node position + compass direction -> approaching corridor arm
+        if node_dir_yaw is not None:
+            wp_grid = _find_nearest_corridor_wp(
+                px, py, node_dir_yaw, max_r=30.0, max_yaw_deg=45.0, require_approaching=True
+            )
             if wp_grid is not None:
                 return wp_grid
 
@@ -481,16 +542,33 @@ def extract_osm_traffic_signals(
                 target_yaw = float(dir_str) - 90.0
             except ValueError:
                 target_yaw = None
-        max_r = 24.0 if target_yaw is not None else 16.0
+        max_r = 30.0 if target_yaw is not None else 16.0
+        wp_app = _find_nearest_corridor_wp(
+            px, py, target_yaw, max_r=max_r, max_yaw_deg=45.0, require_approaching=(target_yaw is not None)
+        )
+        if wp_app is not None:
+            return wp_app
         return _find_nearest_corridor_wp(px, py, target_yaw, max_r=max_r, max_yaw_deg=40.0)
 
     def _find_clear_pole_pos(wp_in: Any, base_setback: float) -> tuple[Any, float, Any, list[int]] | None:
-        for sb in (base_setback, base_setback + 0.6, base_setback + 1.3):
-            outer_l, t_p, p_pos, drv_ids = _find_carriageway_curb(wp_in, valid_road_lanes, setback=sb)
-            if roadway_mask is None:
-                return outer_l, t_p, p_pos, drv_ids
-            if carla_map.get_waypoint(p_pos, project_to_road=False, lane_type=roadway_mask) is None:
-                return outer_l, t_p, p_pos, drv_ids
+        # Try at wp_in and, if the junction-mouth curb is tight, slightly upstream on the same road.
+        cand_wps = [wp_in]
+        for back_m in (1.5, 3.0):
+            try:
+                prevs = wp_in.previous(back_m)
+                for pw in prevs:
+                    if pw.road_id == wp_in.road_id and not pw.is_junction:
+                        cand_wps.append(pw)
+                        break
+            except Exception:
+                pass
+        for w_try in cand_wps:
+            for sb in (base_setback, base_setback + 0.6, base_setback + 1.3):
+                outer_l, t_p, p_pos, drv_ids = _find_carriageway_curb(w_try, valid_road_lanes, setback=sb)
+                if roadway_mask is None:
+                    return outer_l, t_p, p_pos, drv_ids
+                if carla_map.get_waypoint(p_pos, project_to_road=False, lane_type=roadway_mask) is None:
+                    return outer_l, t_p, p_pos, drv_ids
         return None
 
     if carla_map is not None:
@@ -523,13 +601,18 @@ def extract_osm_traffic_signals(
             clusters.append(cur_cluster)
 
             for cluster in clusters:
-                # Pick earliest stop line on this approach
-                rep = cluster[0]
+                # Pick stop-line anchor closest to the junction entrance (preferring explicit ctrl_sl):
+                # in OpenDRIVE RHT, lane_sign < 0 travels in +s (junction mouth at max s),
+                # while lane_sign > 0 travels in -s (junction mouth at min s).
+                sl_members = [c for c in cluster if c.get("ctrl_sl")]
+                pool = sl_members if sl_members else cluster
+                rep = pool[-1] if lane_sign < 0 else pool[0]
                 wp = rep["wp"]
                 placed = _find_clear_pole_pos(wp, base_setback=0.8)
                 if placed is None:
                     continue
-                _, t_pole, pole_pos, driving_lane_ids = placed
+                outer_l, t_pole, pole_pos, driving_lane_ids = placed
+                wp_s = outer_l.s if outer_l is not None else wp.s
 
                 yaw = wp.transform.rotation.yaw + 90.0
                 if yaw > 180.0:
@@ -551,7 +634,7 @@ def extract_osm_traffic_signals(
                         lane_id=wp.lane_id,
                         from_lane=from_l,
                         to_lane=to_l,
-                        s=wp.s,
+                        s=wp_s,
                         t=t_pole,
                         location=(pole_pos.x, pole_pos.y, pole_pos.z),
                         rotation=(0.0, yaw, 0.0),

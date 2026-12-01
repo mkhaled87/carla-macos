@@ -1890,8 +1890,11 @@ def convert_hdlm_osm_to_xodr(
             for c_rid in conn_nbs[1:]:
                 _union(first, c_rid)
 
+    # Keep junction IDs strictly disjoint from road IDs (HD and SD fallback):
+    # LibCarla's MapBuilder::GetNextRoad checks `!_map_data.ContainsRoad(id)`
+    # to distinguish junctions from roads, so colliding IDs sever corridor->junction links.
     cluster_to_jid: dict[int, int] = {}
-    next_junc_id = 1
+    next_junc_id = 100001
     for rid in sorted(is_connecting):
         root_c = _find(rid)
         if root_c not in cluster_to_jid:
@@ -3343,8 +3346,12 @@ def generate_hdlm_stop_line_meshes(
         if nid and lat and lon:
             nodes[nid] = (float(lat), float(lon))
 
-    # 1. Collect candidate stop-line segments (prefer wider full-carriageway bars when deduplicating)
-    raw_bars: list[tuple[float, tuple[float, float, float], tuple[float, float, float], float]] = []
+    # 1. Collect candidate stop-line segments.
+    #    Prioritize authentic HERE HDLM (`here:source=hdlm` / `here:stopping_location=stop_line`)
+    #    bars ahead of synthetic full-carriageway exporter bars (`width=0.40`, no `here:source`),
+    #    so synthetic bars never duplicate authentic HDLM stop lines on the same approach.
+    # Tuple: (is_hdlm, seg_len, p0, p1, w_m)
+    raw_bars: list[tuple[bool, float, tuple[float, float, float], tuple[float, float, float], float]] = []
     for w in root.findall("way"):
         tags = {t.get("k", ""): t.get("v", "") for t in w.findall("tag")}
         if tags.get("road_marking") != "stop_line":
@@ -3367,10 +3374,11 @@ def generate_hdlm_stop_line_meshes(
             w_m = max(0.28, min(0.65, w_m))
         except ValueError:
             w_m = default_width_m
-        raw_bars.append((seg_len, p0, p1, w_m))
+        is_hdlm = (tags.get("here:source", "").strip().lower() == "hdlm") or (stop_loc == "stop_line")
+        raw_bars.append((is_hdlm, seg_len, p0, p1, w_m))
 
-    # Sort longest first so full-carriageway stop bars take precedence over overlapping per-lane bars
-    raw_bars.sort(key=lambda item: -item[0])
+    # Process authentic HDLM stop bars FIRST (longest first), then synthetic bars (longest first).
+    raw_bars.sort(key=lambda item: (0 if item[0] else 1, -item[1]))
 
     road_asphalt_mask = (
         (
@@ -3386,14 +3394,33 @@ def generate_hdlm_stop_line_meshes(
         else None
     )
 
-    def _sample_asphalt_z(px: float, py: float, fallback_z: float) -> float | None:
-        """Returns road surface Z if (px, py) lies on drivable road asphalt (not sidewalk/off-road)."""
+    def _sample_asphalt_z(
+        px: float,
+        py: float,
+        fallback_z: float,
+        approaching_driving_only: bool = False,
+        driving_only: bool = False,
+    ) -> float | None:
+        """Returns road surface Z if (px, py) lies on valid road asphalt (not sidewalk/off-road)."""
         if carla_map is None or carla is None:
             return fallback_z
         loc = carla.Location(x=px, y=py, z=0.0)
         wp_sw = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
         if wp_sw is not None:
             return None
+        if approaching_driving_only or driving_only:
+            wp_drv = carla_map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Driving)
+            if wp_drv is None:
+                return None
+            if approaching_driving_only:
+                if wp_drv.is_junction:
+                    return float(wp_drv.transform.location.z)
+                try:
+                    if not any(nw.is_junction for nw in wp_drv.next(14.0)):
+                        return None
+                except Exception:
+                    return None
+            return float(wp_drv.transform.location.z)
         wp_exact = carla_map.get_waypoint(loc, project_to_road=False, lane_type=road_asphalt_mask)
         if wp_exact is not None:
             return float(wp_exact.transform.location.z)
@@ -3405,31 +3432,34 @@ def generate_hdlm_stop_line_meshes(
                 return float(wp_near.transform.location.z)
         return None
 
-    # Deduplicate overlapping collinear stop bars: list of (p0_xy, p1_xy, dir_xy, len)
-    placed_bars: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]] = []
+    # Deduplicate overlapping collinear stop bars: list of (p0_xy, p1_xy, dir_xy, len, is_hdlm)
+    placed_bars: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], float, bool]] = []
 
-    def _overlaps_existing_bar(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    def _overlaps_existing_bar(a: tuple[float, float], b: tuple[float, float], is_hdlm_cand: bool) -> bool:
         abx, aby = b[0] - a[0], b[1] - a[1]
         L_ab = math.hypot(abx, aby)
         if L_ab < 0.2:
             return True
         ux, uy = abx / L_ab, aby / L_ab
-        for pa, pb, (vx, vy), L_v in placed_bars:
-            # Must be nearly parallel (|dot| >= 0.88 -> <= ~28 deg)
-            if abs(ux * vx + uy * vy) < 0.88:
+        for pa, pb, (vx, vy), L_v, bar_is_hdlm in placed_bars:
+            # Must be nearly parallel (|dot| >= 0.85 -> <= ~32 deg)
+            if abs(ux * vx + uy * vy) < 0.85:
                 continue
-            # Perpendicular distance from bar midpoint to existing bar line <= 0.90m
             mx = 0.5 * (a[0] + b[0]) - pa[0]
             my = 0.5 * (a[1] + b[1]) - pa[1]
             perp = abs(mx * (-vy) + my * vx)
-            if perp > 0.90:
+            # Suppress synthetic bars when an authentic HDLM bar already sits within 10 m on the same approach;
+            # otherwise deduplicate collinear bars within 0.90 m.
+            max_perp = 10.0 if (not is_hdlm_cand and bar_is_hdlm) else 0.90
+            if perp > max_perp:
                 continue
             # Lateral interval overlap along existing bar axis
             t0 = (a[0] - pa[0]) * vx + (a[1] - pa[1]) * vy
             t1 = (b[0] - pa[0]) * vx + (b[1] - pa[1]) * vy
             lo, hi = min(t0, t1), max(t0, t1)
             ov = min(hi, L_v) - max(lo, 0.0)
-            if ov > 0.45 * min(L_ab, L_v):
+            min_ov_frac = 0.25 if (not is_hdlm_cand and bar_is_hdlm) else 0.45
+            if ov > min_ov_frac * min(L_ab, L_v):
                 return True
         return False
 
@@ -3439,16 +3469,45 @@ def generate_hdlm_stop_line_meshes(
     uvs: list[tuple[float, float]] = []
     count = 0
 
-    for seg_len, p0, p1, w_m in raw_bars:
-        # Sample along the stop bar every ~0.45m, keeping only contiguous runs on drivable asphalt
+    for is_hdlm, seg_len, p0, p1, w_m in raw_bars:
+        # Early approach-level suppression for synthetic bars shadowed by an authentic HDLM bar
+        if not is_hdlm and _overlaps_existing_bar((p0[0], p0[1]), (p1[0], p1[1]), is_hdlm_cand=False):
+            continue
+
+        # Sample along the stop bar every ~0.45m, keeping only contiguous runs on valid asphalt.
+        # Synthetic full-carriageway bars are clipped to approaching driving lanes so they never
+        # paint across oncoming lanes, bike lanes, or parking strips.
         n_sub = max(2, int(math.ceil(seg_len / 0.45)))
         sampled: list[tuple[float, float, float | None]] = []
-        for k in range(n_sub + 1):
-            t = k / n_sub
-            sx = p0[0] + t * (p1[0] - p0[0])
-            sy = p0[1] + t * (p1[1] - p0[1])
-            sz_fb = p0[2] + t * (p1[2] - p0[2])
-            sampled.append((sx, sy, _sample_asphalt_z(sx, sy, sz_fb)))
+        if not is_hdlm and carla_map is not None:
+            for k in range(n_sub + 1):
+                t = k / n_sub
+                sx = p0[0] + t * (p1[0] - p0[0])
+                sy = p0[1] + t * (p1[1] - p0[1])
+                sz_fb = p0[2] + t * (p1[2] - p0[2])
+                sampled.append((sx, sy, _sample_asphalt_z(sx, sy, sz_fb, approaching_driving_only=True)))
+            if not any(sz is not None for _, _, sz in sampled):
+                # Mid-block pedestrian crossing stop bar (no junction within 14m): fall back to Driving lanes only
+                sampled = [
+                    (
+                        p0[0] + (k / n_sub) * (p1[0] - p0[0]),
+                        p0[1] + (k / n_sub) * (p1[1] - p0[1]),
+                        _sample_asphalt_z(
+                            p0[0] + (k / n_sub) * (p1[0] - p0[0]),
+                            p0[1] + (k / n_sub) * (p1[1] - p0[1]),
+                            p0[2] + (k / n_sub) * (p1[2] - p0[2]),
+                            driving_only=True,
+                        ),
+                    )
+                    for k in range(n_sub + 1)
+                ]
+        else:
+            for k in range(n_sub + 1):
+                t = k / n_sub
+                sx = p0[0] + t * (p1[0] - p0[0])
+                sy = p0[1] + t * (p1[1] - p0[1])
+                sz_fb = p0[2] + t * (p1[2] - p0[2])
+                sampled.append((sx, sy, _sample_asphalt_z(sx, sy, sz_fb)))
 
         # Extract contiguous on-asphalt runs >= 1.1m
         runs: list[list[tuple[float, float, float]]] = []
@@ -3471,11 +3530,11 @@ def generate_hdlm_stop_line_meshes(
             r_len = math.hypot(r_dx, r_dy)
             if r_len < 1.1:
                 continue
-            if _overlaps_existing_bar((r_start[0], r_start[1]), (r_end[0], r_end[1])):
+            if _overlaps_existing_bar((r_start[0], r_start[1]), (r_end[0], r_end[1]), is_hdlm_cand=is_hdlm):
                 continue
 
             ux, uy = r_dx / r_len, r_dy / r_len
-            placed_bars.append(((r_start[0], r_start[1]), (r_end[0], r_end[1]), (ux, uy), r_len))
+            placed_bars.append(((r_start[0], r_start[1]), (r_end[0], r_end[1]), (ux, uy), r_len, is_hdlm))
             nx, ny = -uy, ux
 
             # Emit 3D-draped multi-segment quad strip following road crown/slope smoothly

@@ -897,6 +897,10 @@ class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
         )
         self.assertGreater(stats.get("junc_pinched_decomposed", 0), 0)
         root = ET.fromstring(xodr_xml)
+        # Road IDs and junction IDs must be strictly disjoint for LibCarla's MapBuilder::GetNextRoad
+        road_ids = {r.get("id") for r in root.findall("road")}
+        junc_ids = {j.get("id") for j in root.findall("junction")}
+        self.assertEqual(len(road_ids & junc_ids), 0, "Road and junction IDs must not collide")
         cmap = carla.Map("PinchedMergeTest", xodr_xml)
 
         for r in root.findall("road"):
@@ -943,6 +947,182 @@ class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
                                             nxt.transform.location.y - wp_e.transform.location.y,
                                         )
                                         self.assertLessEqual(d, 1.5)
+
+    def test_stop_line_dedup_suppresses_shadowed_synthetic_bars(self):
+        """Authentic HDLM stop lines take priority over shadowed synthetic full-carriageway bars."""
+        from osm_hdlm_xodr import generate_hdlm_stop_line_meshes
+
+        osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version='0.6'>
+  <node id='1' lat='0.00000' lon='0.00000'/>
+  <node id='2' lat='0.00008' lon='0.00000'/>
+  <node id='3' lat='0.00000' lon='-0.00005'/>
+  <node id='4' lat='0.00010' lon='-0.00005'/>
+  <node id='5' lat='0.00000' lon='0.00025'/>
+  <node id='6' lat='0.00008' lon='0.00025'/>
+  <way id='100'>
+    <nd ref='1'/><nd ref='2'/>
+    <tag k='road_marking' v='stop_line'/>
+    <tag k='here:source' v='hdlm'/>
+    <tag k='here:stopping_location' v='stop_line'/>
+  </way>
+  <way id='101'>
+    <nd ref='3'/><nd ref='4'/>
+    <tag k='road_marking' v='stop_line'/>
+    <tag k='width' v='0.40'/>
+  </way>
+  <way id='102'>
+    <nd ref='5'/><nd ref='6'/>
+    <tag k='road_marking' v='stop_line'/>
+    <tag k='width' v='0.40'/>
+  </way>
+</osm>"""
+        # Flat equirectangular projector (~111 km/deg): way 101 is ~5.5m behind authentic HDLM way 100
+        # (must be suppressed), while way 102 is ~27.8m away (must be preserved).
+        proj = lambda lat, lon: (lon * 111000.0, -lat * 111000.0, 0.0)
+        verts, tris, _norms, _uvs, count = generate_hdlm_stop_line_meshes(
+            osm_xml, project_coord_fn=proj, carla_map=None
+        )
+        self.assertEqual(count, 2, "Shadowed synthetic bar within 10m of HDLM bar must be suppressed")
+        self.assertGreater(len(verts), 0)
+        self.assertGreater(len(tris), 0)
+
+    def test_hdlm_backward_signal_and_junction_mouth_crosswalk(self):
+        """Validates HERE backward-lane signal extraction and junction-mouth crosswalk recovery."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla Python API not available")
+
+        from osm_crosswalks import extract_osm_crosswalks
+        from osm_traffic_lights import extract_osm_traffic_signals
+
+        # Build a clean T/cross OpenDRIVE with corridor road 1 (x=0..40) entering junction 100001 (x=40..56)
+        xodr_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="SignalCwTest" version="1.0">
+    <geoReference>+proj=tmerc +lat_0=52.5 +lon_0=13.4 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs</geoReference>
+  </header>
+  <road name="WestArm" length="40.0" id="1" junction="-1" rule="RHT">
+    <link><successor elementType="junction" elementId="100001"/></link>
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0.0" a="2.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="1" type="driving" level="false"><link><successor id="1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </left>
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><link><successor id="-1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <road name="EastArm" length="40.0" id="2" junction="-1" rule="RHT">
+    <link><predecessor elementType="junction" elementId="100001"/></link>
+    <planView><geometry s="0.0" x="56.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0.0" a="2.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="1" type="driving" level="false"><link><predecessor id="1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </left>
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><link><predecessor id="-1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <road name="JuncConn" length="16.0" id="10" junction="100001" rule="RHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView><geometry s="0.0" x="40.0" y="0.0" hdg="0.0" length="16.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </left>
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <junction id="100001" name="J1">
+    <connection id="1" incomingRoad="1" connectingRoad="10" contactPoint="start"><laneLink from="-1" to="-1"/></connection>
+    <connection id="2" incomingRoad="2" connectingRoad="10" contactPoint="end"><laneLink from="1" to="1"/></connection>
+  </junction>
+</OpenDRIVE>"""
+        cmap = carla.Map("SignalCwTest", xodr_xml)
+
+        # Direct linear projector where (lon, lat) encode CARLA (x, y) meters * 1e-4
+        proj = lambda lat, lon: (lon * 1e4, lat * 1e4, 0.0)
+        # OSM contains:
+        #  - backward-labeled westbound lane on EastArm (x=96->56, y=-1.75) ALREADY in travel direction
+        #  - traffic_signals node at junction center (x=48, y=0) facing West (compass 270 -> CARLA yaw 180)
+        #  - junction-mouth HDLM crosswalk bar at x=42.5 (2.5m into junction from WestArm seam x=40)
+        #  - deep junction-interior HDLM crosswalk bar at x=48.0 (8m from both seams -> must be rejected)
+        osm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version='0.6'>
+  <node id='1' lat='-0.000175' lon='0.0096'/>
+  <node id='2' lat='-0.000175' lon='0.0056'/>
+  <node id='3' lat='0.000000' lon='0.0048'>
+    <tag k='highway' v='traffic_signals'/>
+    <tag k='direction' v='270'/>
+    <tag k='here:controls:lane_group_id' v='lg_east'/>
+    <tag k='here:controls:direction' v='backward'/>
+    <tag k='here:controls:lanes' v='lg_east_lane_1'/>
+  </node>
+  <node id='10' lat='-0.000300' lon='0.00425'/>
+  <node id='11' lat='0.000300' lon='0.00425'/>
+  <node id='12' lat='-0.000300' lon='0.00480'/>
+  <node id='13' lat='0.000300' lon='0.00480'/>
+  <way id='200'>
+    <nd ref='1'/><nd ref='2'/>
+    <tag k='highway' v='lane'/>
+    <tag k='here:id' v='lg_east_lane_1'/>
+    <tag k='here:direction' v='backward'/>
+    <tag k='lane:type' v='driving'/>
+  </way>
+  <way id='300'>
+    <nd ref='10'/><nd ref='11'/>
+    <tag k='road_marking' v='stop_line'/>
+    <tag k='here:source' v='hdlm'/>
+    <tag k='here:stopping_location' v='crosswalk'/>
+  </way>
+  <way id='301'>
+    <nd ref='12'/><nd ref='13'/>
+    <tag k='road_marking' v='stop_line'/>
+    <tag k='here:source' v='hdlm'/>
+    <tag k='here:stopping_location' v='crosswalk'/>
+  </way>
+</osm>"""
+        with tempfile.NamedTemporaryFile("w", suffix=".osm", delete=False) as tf:
+            tf.write(osm_xml)
+            osm_tmp = Path(tf.name)
+        try:
+            sigs = extract_osm_traffic_signals(osm_tmp, project_coord_fn=proj, carla_map=cmap)
+            self.assertEqual(len(sigs), 1, "Backward travel-ordered lane signal must resolve cleanly")
+            self.assertEqual(sigs[0].road_id, 2)
+            self.assertEqual(sigs[0].lane_id, 1)
+
+            cws = extract_osm_crosswalks(osm_tmp, project_coord_fn=proj, carla_map=cmap)
+            self.assertEqual(len(cws), 1, "Junction-mouth HDLM crosswalk must be recovered and interior marker skipped")
+            self.assertEqual(cws[0].road_id, 1)
+            self.assertGreater(cws[0].location[0], 40.5, "Junction-mouth crosswalk must sit ahead of corridor seam")
+            self.assertLess(cws[0].location[0], 45.0, "Junction-mouth crosswalk must stay at junction mouth")
+        finally:
+            osm_tmp.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
