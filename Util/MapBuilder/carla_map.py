@@ -2868,6 +2868,18 @@ def cmd_build(args: argparse.Namespace) -> int:
     gen_road_mesh = od_params.get("generate_road_mesh", False if has_custom_road_meshes else True)
     gen_ground_mesh = od_params.get("generate_ground_mesh", False)
 
+    # Never allow C++ OpenDriveGenerator's blind GeneratePoles() to double-spawn untracked
+    # trees, bus stops, and streetlamps on bridges, rivers, and sidewalks when MapBuilder
+    # has already generated bridge/water/NavMesh-aware vegetation, lighting, and clutter.
+    has_mapbuilder_furniture = bool(prop_placements)
+    req_od_furniture = bool(od_params.get("generate_street_furniture", False))
+    gen_street_furniture = False if has_mapbuilder_furniture else req_od_furniture
+    if has_mapbuilder_furniture and req_od_furniture:
+        print(
+            "[carla-map] Suppressing legacy OpenDriveGenerator street furniture "
+            "(MapBuilder generated bridge/water/NavMesh-aware vegetation, lighting & clutter)."
+        )
+
     manifest: dict[str, Any] = {
         "format_version": "1.0",
         "map_name": map_name,
@@ -2878,7 +2890,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "generate_road_mesh": gen_road_mesh,
             "generate_ground_mesh": gen_ground_mesh,
             "generate_traffic_signals": od_params.get("generate_traffic_signals", True),
-            "generate_street_furniture": od_params.get("generate_street_furniture", False),
+            "generate_street_furniture": gen_street_furniture,
             "wall_height": float(od_params.get("wall_height", 0.0)),
         },
         "layers": layers,
