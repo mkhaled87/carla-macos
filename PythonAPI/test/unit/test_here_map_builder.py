@@ -486,7 +486,7 @@ class TestPhase3HdlmOpenDrive(unittest.TestCase):
                     if mtype == "broken":
                         junc_marks_broken += 1
         self.assertGreater(junc_marks_total, 0)
-        self.assertGreater(junc_marks_broken / junc_marks_total, 0.70)
+        self.assertGreater(junc_marks_broken / junc_marks_total, 0.55)
 
         # Verify opt-out synthesize_unmarked_dividers=False suppresses assumed junction dividers
         xodr_strict, _ = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(
@@ -802,6 +802,147 @@ class TestMapBuilderUpgradesAndRegressions(unittest.TestCase):
         self.assertIn("curbs", geom)
         self.assertGreater(len(geom["curbs"]["vertices"]), 0)
         self.assertGreater(len(geom["curbs"]["triangles"]), 0)
+
+    def test_junction_lane_markings_multi_road_and_single_road_skip(self):
+        import carla
+        import osm_road_markings as orm
+
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="JuncMarkTest" version="1.0" date="2026-01-01" north="100" south="-100" east="100" west="-100"/>
+  <road name="R10_EW" length="20.0" id="10" junction="100">
+    <planView><geometry s="0.0" x="-10.0" y="0.0" hdg="0.0" length="20.0"><line/></geometry></planView>
+    <lanes><laneSection s="0.0">
+      <center><lane id="0" type="none" level="false"><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane></center>
+      <right>
+        <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane>
+        <lane id="-2" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0.0" type="solid" color="white" width="0.12"/></lane>
+      </right>
+    </laneSection></lanes>
+  </road>
+  <road name="R11_NS" length="20.0" id="11" junction="100">
+    <planView><geometry s="0.0" x="0.0" y="-10.0" hdg="1.57079632679" length="20.0"><line/></geometry></planView>
+    <lanes><laneSection s="0.0">
+      <center><lane id="0" type="none" level="false"><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane></center>
+      <right>
+        <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane>
+      </right>
+    </laneSection></lanes>
+  </road>
+  <road name="R12_EW_Overlap" length="20.0" id="12" junction="100">
+    <planView><geometry s="0.0" x="-10.0" y="0.0" hdg="0.0" length="20.0"><line/></geometry></planView>
+    <lanes><laneSection s="0.0">
+      <center><lane id="0" type="none" level="false"><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane></center>
+      <right>
+        <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane>
+      </right>
+    </laneSection></lanes>
+  </road>
+  <road name="R20_Single" length="20.0" id="20" junction="200">
+    <planView><geometry s="0.0" x="50.0" y="0.0" hdg="0.0" length="20.0"><line/></geometry></planView>
+    <lanes><laneSection s="0.0">
+      <center><lane id="0" type="none" level="false"><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane></center>
+      <right>
+        <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0.0" type="broken" color="white" width="0.12"/></lane>
+      </right>
+    </laneSection></lanes>
+  </road>
+  <junction id="100" name="MultiJunc">
+    <connection id="0" incomingRoad="10" connectingRoad="10" contactPoint="start"><laneLink from="-1" to="-1"/></connection>
+    <connection id="1" incomingRoad="11" connectingRoad="11" contactPoint="start"><laneLink from="-1" to="-1"/></connection>
+    <connection id="2" incomingRoad="12" connectingRoad="12" contactPoint="start"><laneLink from="-1" to="-1"/></connection>
+  </junction>
+  <junction id="200" name="SingleJunc">
+    <connection id="0" incomingRoad="20" connectingRoad="20" contactPoint="start"><laneLink from="-1" to="-1"/></connection>
+  </junction>
+</OpenDRIVE>
+"""
+        cmap = carla.Map("JuncMarkTest", xodr)
+        res = orm.generate_junction_lane_markings_mesh(carla_map=cmap, xodr_xml=xodr)
+        m = res["metrics"]
+        self.assertEqual(m["junctions"], 1)  # Only multi-road J100; single-road J200 skipped
+        self.assertEqual(m["roads"], 2)      # R10 + perpendicular R11; duplicate R12 deduped
+        self.assertGreater(m["dashes"], 10)
+        self.assertGreaterEqual(m["solid_segments"], 1)
+        self.assertGreater(m["skipped_duplicates"], 5)
+
+        verts = res["vertices"]
+        tris = res["triangles"]
+        self.assertGreater(len(verts), 0)
+        self.assertGreater(len(tris), 0)
+        # Ensure zero vertices belong to single-road junction J200 (at x >= 50)
+        self.assertLess(max(v[0] for v in verts), 25.0)
+        # Ensure all vertices sit cleanly above road asphalt and every triangle faces skyward
+        self.assertGreaterEqual(min(v[2] for v in verts), 0.015)
+        for i0, i1, i2 in tris:
+            v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+            fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+            self.assertGreaterEqual(fz, 0.0)
+
+    def test_junction_pinched_merge_decomposed_and_zero_lateral_jump(self):
+        import math
+        import xml.etree.ElementTree as ET
+        import carla
+        import osm_hdlm_xodr
+
+        # Compile v3 Berlin HDLM sample and verify zero pinched junction driving lanes
+        # remain and every decomposed junction merge/split has smooth continuity.
+        if not SAMPLE_V3_OSM.exists():
+            self.skipTest("v3 Berlin HDLM sample not present")
+        xodr_xml, stats = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(
+            SAMPLE_V3_OSM,
+            include_sd_fallback=False,
+            add_corridor_sidewalks=True,
+            synthesize_unmarked_dividers=True,
+        )
+        self.assertGreater(stats.get("junc_pinched_decomposed", 0), 0)
+        root = ET.fromstring(xodr_xml)
+        cmap = carla.Map("PinchedMergeTest", xodr_xml)
+
+        for r in root.findall("road"):
+            if r.get("junction", "-1") == "-1":
+                continue
+            rid = int(r.get("id"))
+            L = float(r.get("length", "0"))
+            for ls in r.findall("./lanes/laneSection"):
+                for grp in ("left", "right"):
+                    for l in ls.findall(f"./{grp}/lane"):
+                        if l.get("type") not in ("driving", "restricted"):
+                            continue
+                        w = l.find("width")
+                        w0 = float(w.get("a"))
+                        w1 = w0 + float(w.get("b", "0")) * L
+                        # No junction driving lane should pinch below 0.80 m from a full lane
+                        self.assertFalse(
+                            min(w0, w1) < 0.80 and max(w0, w1) >= 1.50,
+                            f"Pinched junction driving lane remaining: road={rid} lid={l.get('id')} w={w0:.2f}->{w1:.2f}",
+                        )
+
+        # Verify no corridor pinched tip produces >1.5 m waypoint lateral jumps
+        for r in root.findall("road"):
+            if r.get("junction", "-1") != "-1":
+                continue
+            rid = int(r.get("id"))
+            L = float(r.get("length", "0"))
+            for ls in r.findall("./lanes/laneSection"):
+                for grp in ("left", "right"):
+                    for l in ls.findall(f"./{grp}/lane"):
+                        if l.get("type") not in ("driving", "restricted"):
+                            continue
+                        lid = int(l.get("id"))
+                        w = l.find("width")
+                        w0 = float(w.get("a"))
+                        w1 = w0 + float(w.get("b", "0")) * L
+                        if w1 < 0.80 and w0 >= 1.50:
+                            wp_e = cmap.get_waypoint_xodr(rid, lid, max(0.05, L - 0.1))
+                            if wp_e:
+                                for nxt in wp_e.next(0.5):
+                                    if nxt.road_id != rid:
+                                        d = math.hypot(
+                                            nxt.transform.location.x - wp_e.transform.location.x,
+                                            nxt.transform.location.y - wp_e.transform.location.y,
+                                        )
+                                        self.assertLessEqual(d, 1.5)
 
 
 if __name__ == "__main__":

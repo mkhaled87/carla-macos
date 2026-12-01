@@ -387,6 +387,44 @@ def _offset_polyline_left(pts: Sequence[tuple[float, float]], offset_m: float) -
     return out
 
 
+def _offset_polyline_left_varying(
+    pts: Sequence[tuple[float, float]],
+    offset_start_m: float,
+    offset_end_m: float,
+) -> list[tuple[float, float]]:
+    """Offsets an ENU polyline to its left with a linearly varying offset along arc length."""
+    n = len(pts)
+    if n < 2 or (abs(offset_start_m) < 1e-6 and abs(offset_end_m) < 1e-6):
+        return list(pts)
+    cum = [0.0]
+    for i in range(1, n):
+        cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    tot = cum[-1]
+    if tot < 1e-6:
+        return list(pts)
+    out: list[tuple[float, float]] = []
+    for i in range(n):
+        if i == 0:
+            dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+        elif i == n - 1:
+            dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+        else:
+            dx1, dy1 = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+            dx2, dy2 = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+            l1 = math.hypot(dx1, dy1) or 1.0
+            l2 = math.hypot(dx2, dy2) or 1.0
+            dx, dy = dx1 / l1 + dx2 / l2, dy1 / l1 + dy2 / l2
+        L = math.hypot(dx, dy)
+        if L < 1e-6:
+            nx, ny = 0.0, 1.0
+        else:
+            nx, ny = -dy / L, dx / L
+        frac = cum[i] / tot
+        off = offset_start_m + (offset_end_m - offset_start_m) * frac
+        out.append((pts[i][0] + nx * off, pts[i][1] + ny * off))
+    return out
+
+
 def _point_to_polyline_dist(pt: tuple[float, float], poly: Sequence[tuple[float, float]]) -> float:
     px, py = pt
     best = float("inf")
@@ -2013,9 +2051,297 @@ def convert_hdlm_osm_to_xodr(
             already_split_ends.add((nb_rid, nb_contact))
         ysplit_promoted += 1
 
+    # 5b. Decompose pinched merging/splitting driving lanes inside junctions into
+    #     separate full-width overlapping connecting roads following HERE's true
+    #     `highway=lane` centerlines (ASAM OpenDRIVE standard for junction merges/splits).
+    #     Prevents 2-into-1 merges (e.g., 4.12 m -> 0.05 m) from squeezing driving lanes
+    #     into bike lanes and eliminates 1.5-2.7 m lateral waypoint jumps at junction seams.
+    def _lane_width_at_end(rid_q: int, lid_q: int, contact_q: str) -> float | None:
+        rq = roads.get(rid_q)
+        if rq is None:
+            return None
+        for ln_q in rq.left_lanes + rq.right_lanes:
+            if ln_q.odr_lane_id == lid_q:
+                return ln_q.width_start if contact_q == "start" else ln_q.width_end
+        return None
+
+    def _interp_zs_for_pts(
+        src_pts: Sequence[tuple[float, float]],
+        src_zs: Sequence[float],
+        dst_pts: Sequence[tuple[float, float]],
+        reverse_src: bool = False,
+    ) -> list[float]:
+        if not src_zs or len(src_zs) < 2 or not dst_pts:
+            return []
+        s_zs = list(reversed(src_zs)) if reverse_src else list(src_zs)
+        s_pts = list(reversed(src_pts)) if reverse_src else list(src_pts)
+        if len(s_pts) != len(s_zs):
+            # Fallback: uniform index interpolation
+            n_d = len(dst_pts)
+            n_s = len(s_zs)
+            return [
+                s_zs[0] + (s_zs[-1] - s_zs[0]) * (i / max(1, n_d - 1))
+                for i in range(n_d)
+            ]
+        cum_s = [0.0]
+        for i in range(1, len(s_pts)):
+            cum_s.append(cum_s[-1] + math.hypot(s_pts[i][0] - s_pts[i - 1][0], s_pts[i][1] - s_pts[i - 1][1]))
+        tot_s = max(cum_s[-1], 1e-6)
+        cum_d = [0.0]
+        for i in range(1, len(dst_pts)):
+            cum_d.append(cum_d[-1] + math.hypot(dst_pts[i][0] - dst_pts[i - 1][0], dst_pts[i][1] - dst_pts[i - 1][1]))
+        tot_d = max(cum_d[-1], 1e-6)
+        out_z: list[float] = []
+        j = 0
+        for cd in cum_d:
+            target = (cd / tot_d) * tot_s
+            while j + 1 < len(cum_s) - 1 and cum_s[j + 1] < target:
+                j += 1
+            seg = max(cum_s[j + 1] - cum_s[j], 1e-6)
+            u = max(0.0, min(1.0, (target - cum_s[j]) / seg))
+            out_z.append(s_zs[j] + u * (s_zs[j + 1] - s_zs[j]))
+        return out_z
+
+    junc_pinched_decomposed = 0
+    for rid in list(roads.keys()):
+        rspec = roads[rid]
+        if rspec.junction_id == -1:
+            continue
+        all_cw = [ln for ln in (rspec.left_lanes + rspec.right_lanes) if ln.odr_type in ODR_CARRIAGEWAY_TYPES]
+        if len(all_cw) < 2:
+            continue
+
+        for side_name, side_lanes in (("right", rspec.right_lanes), ("left", rspec.left_lanes)):
+            is_right = side_name == "right"
+            entry_contact = "start" if is_right else "end"
+            exit_contact = "end" if is_right else "start"
+
+            # Iterate outermost -> innermost so outermost pinched lanes can be popped cleanly
+            for idx_s in range(len(side_lanes) - 1, -1, -1):
+                ln = side_lanes[idx_s]
+                if ln.odr_type not in ODR_CARRIAGEWAY_TYPES or len(ln.pts_enu) < 2:
+                    continue
+                w_entry = ln.width_start if is_right else ln.width_end
+                w_exit = ln.width_end if is_right else ln.width_start
+                pinched_merge = (w_exit < 0.80 and w_entry >= 1.50)
+                pinched_split = (w_entry < 0.80 and w_exit >= 1.50)
+                if not (pinched_merge or pinched_split):
+                    continue
+                # Ensure at least one other active carriageway lane remains on the parent road
+                other_active_cw = [
+                    ol for ol in (rspec.left_lanes + rspec.right_lanes)
+                    if ol is not ln and ol.odr_type in ODR_CARRIAGEWAY_TYPES
+                ]
+                if not other_active_cw:
+                    continue
+
+                # Determine full-width start/end widths from linked incoming/outgoing lanes
+                if pinched_merge:
+                    new_w_entry = max(2.2, min(5.2, w_entry))
+                    tgt_w: float | None = None
+                    for dst_rid, dst_contact in end_outgoing.get((rid, exit_contact), ()):
+                        for sl, dl in lane_links_dir.get((rid, exit_contact, dst_rid, dst_contact), ()):
+                            if sl == ln.odr_lane_id:
+                                cand_w = _lane_width_at_end(dst_rid, dl, dst_contact)
+                                if cand_w is not None and cand_w >= 1.80:
+                                    tgt_w = cand_w
+                                    break
+                        if tgt_w is not None:
+                            break
+                    new_w_exit = max(2.2, min(5.2, tgt_w if tgt_w is not None else new_w_entry))
+                else:
+                    new_w_exit = max(2.2, min(5.2, w_exit))
+                    src_w: float | None = None
+                    for src_rid, src_contact in end_incoming.get((rid, entry_contact), ()):
+                        for sl, dl in lane_links_dir.get((src_rid, src_contact, rid, entry_contact), ()):
+                            if dl == ln.odr_lane_id:
+                                cand_w = _lane_width_at_end(src_rid, sl, src_contact)
+                                if cand_w is not None and cand_w >= 1.80:
+                                    src_w = cand_w
+                                    break
+                        if src_w is not None:
+                            break
+                    new_w_entry = max(2.2, min(5.2, src_w if src_w is not None else new_w_exit))
+
+                # Orient HERE's ground-truth lane centerline in travel direction (entry -> exit)
+                ref_entry = rspec.ref_pts[0] if is_right else rspec.ref_pts[-1]
+                ref_exit = rspec.ref_pts[-1] if is_right else rspec.ref_pts[0]
+                pts_travel = _ensure_same_direction(list(ln.pts_enu), ref_entry, ref_exit)
+                new_ref_pts = _offset_polyline_left_varying(
+                    pts_travel, 0.5 * new_w_entry, 0.5 * new_w_exit
+                )
+                new_len, new_pv = _fit_planview_xml(new_ref_pts)
+                if new_len < 0.30 or not new_pv:
+                    continue
+
+                new_ref_zs = _interp_zs_for_pts(
+                    rspec.ref_pts, rspec.ref_zs, new_ref_pts, reverse_src=(not is_right)
+                )
+
+                new_rid = next_road_id
+                next_road_id += 1
+                old_lid = ln.odr_lane_id
+                new_ln = _HdLaneSpec(
+                    osm_way_id=ln.osm_way_id,
+                    lane_index=ln.lane_index,
+                    lane_type=ln.lane_type,
+                    odr_type=ln.odr_type,
+                    direction="forward",
+                    boundary_left="",
+                    boundary_right="",
+                    successors=list(ln.successors),
+                    maxspeed_kph=ln.maxspeed_kph,
+                    turn_direction=ln.turn_direction,
+                    pts_enu=pts_travel,
+                    width_start=new_w_entry,
+                    width_end=new_w_exit,
+                    outer_marking="none",
+                    outer_color="white",
+                    outer_marking_source="none",
+                    outer_mark_segments=[],
+                    odr_lane_id=-1,
+                )
+                roads[new_rid] = _HdRoadSpec(
+                    road_id=new_rid,
+                    lane_group_id=f"{rspec.lane_group_id}_l{abs(old_lid)}",
+                    name=rspec.name,
+                    ref_pts=new_ref_pts,
+                    length=new_len,
+                    planview_xml=new_pv,
+                    left_lanes=[],
+                    right_lanes=[new_ln],
+                    center_marking="none",
+                    center_color="white",
+                    center_marking_source="none",
+                    center_mark_segments=[],
+                    reversed_from_lg=False,
+                    maxspeed_kph=rspec.maxspeed_kph,
+                    junction_id=rspec.junction_id,
+                    ref_zs=new_ref_zs,
+                )
+                lane_way_to_odr[ln.osm_way_id] = (new_rid, -1)
+
+                # Rewire incoming edges for old_lid -> (new_rid, "start", -1)
+                for src_rid, src_contact in list(end_incoming.get((rid, entry_contact), ())):
+                    lkey_old = (src_rid, src_contact, rid, entry_contact)
+                    old_pairs = lane_links_dir.get(lkey_old, [])
+                    moved = [(sl, -1) for sl, dl in old_pairs if dl == old_lid]
+                    kept = [(sl, dl) for sl, dl in old_pairs if dl != old_lid]
+                    if moved:
+                        lkey_new = (src_rid, src_contact, new_rid, "start")
+                        for p_mv in moved:
+                            if p_mv not in lane_links_dir[lkey_new]:
+                                lane_links_dir[lkey_new].append(p_mv)
+                        end_outgoing[(src_rid, src_contact)].add((new_rid, "start"))
+                        end_incoming[(new_rid, "start")].add((src_rid, src_contact))
+                        end_neighbors[(src_rid, src_contact)].add((new_rid, "start"))
+                        end_neighbors[(new_rid, "start")].add((src_rid, src_contact))
+                        if kept:
+                            lane_links_dir[lkey_old] = kept
+                        else:
+                            lane_links_dir.pop(lkey_old, None)
+                            end_outgoing[(src_rid, src_contact)].discard((rid, entry_contact))
+                            end_incoming[(rid, entry_contact)].discard((src_rid, src_contact))
+                            if (src_rid, src_contact) not in end_outgoing.get((rid, entry_contact), ()):
+                                end_neighbors[(src_rid, src_contact)].discard((rid, entry_contact))
+                                end_neighbors[(rid, entry_contact)].discard((src_rid, src_contact))
+
+                # Rewire outgoing edges for old_lid -> (new_rid, "end", -1)
+                for dst_rid, dst_contact in list(end_outgoing.get((rid, exit_contact), ())):
+                    lkey_old = (rid, exit_contact, dst_rid, dst_contact)
+                    old_pairs = lane_links_dir.get(lkey_old, [])
+                    moved = [(-1, dl) for sl, dl in old_pairs if sl == old_lid]
+                    kept = [(sl, dl) for sl, dl in old_pairs if sl != old_lid]
+                    if moved:
+                        lkey_new = (new_rid, "end", dst_rid, dst_contact)
+                        for p_mv in moved:
+                            if p_mv not in lane_links_dir[lkey_new]:
+                                lane_links_dir[lkey_new].append(p_mv)
+                        end_outgoing[(new_rid, "end")].add((dst_rid, dst_contact))
+                        end_incoming[(dst_rid, dst_contact)].add((new_rid, "end"))
+                        end_neighbors[(new_rid, "end")].add((dst_rid, dst_contact))
+                        end_neighbors[(dst_rid, dst_contact)].add((new_rid, "end"))
+                        if kept:
+                            lane_links_dir[lkey_old] = kept
+                        else:
+                            lane_links_dir.pop(lkey_old, None)
+                            end_outgoing[(rid, exit_contact)].discard((dst_rid, dst_contact))
+                            end_incoming[(dst_rid, dst_contact)].discard((rid, exit_contact))
+                            if (rid, exit_contact) not in end_outgoing.get((dst_rid, dst_contact), ()):
+                                end_neighbors[(rid, exit_contact)].discard((dst_rid, dst_contact))
+                                end_neighbors[(dst_rid, dst_contact)].discard((rid, exit_contact))
+
+                # If outermost on this side, pop cleanly; otherwise neutralize in-place as a
+                # non-drivable `type="none"` asphalt spacer so outer lanes (e.g. bike lanes)
+                # preserve their exact 0.000 m lateral position without renumbering IDs.
+                if idx_s == len(side_lanes) - 1:
+                    side_lanes.pop(idx_s)
+                else:
+                    ln.lane_type = "boundary_gap"
+                    ln.odr_type = "none"
+                    ln.outer_marking = "none"
+                    ln.outer_marking_source = "none"
+                    ln.outer_mark_segments = []
+                    ln.successors = []
+                    ln.osm_way_id = f"{ln.osm_way_id}_spacer"
+
+                junc_pinched_decomposed += 1
+
     # 6. Wire OpenDRIVE <road><link>, <lane><link>, and <junction><connection>
     # junction_id -> list of (incoming_road, connecting_road, contact_point, list[(from_lid, to_lid)])
     junction_connections: dict[int, list[tuple[int, int, str, list[tuple[int, int]]]]] = defaultdict(list)
+
+    def _is_pinched_corridor_tip(rid_q: int, lid_q: int, contact_q: str) -> bool:
+        rq = roads.get(rid_q)
+        if rq is None or rq.junction_id != -1:
+            return False
+        for ln_q in rq.left_lanes + rq.right_lanes:
+            if ln_q.odr_lane_id == lid_q:
+                if ln_q.odr_type not in ODR_CARRIAGEWAY_TYPES:
+                    return False
+                w_here = ln_q.width_start if contact_q == "start" else ln_q.width_end
+                w_other = ln_q.width_end if contact_q == "start" else ln_q.width_start
+                return w_here < 0.80 and w_other >= 1.50
+        return False
+
+    corridor_pinched_links_pruned = 0
+
+    def _assign_corridor_seam_links(
+        rid_a: int,
+        contact_a: str,
+        rid_b: int,
+        contact_b: str,
+        l_map_a: dict[int, int],
+    ) -> None:
+        nonlocal corridor_pinched_links_pruned
+        # Gather all directed pairs (a_lid, b_lid) across this corridor seam
+        pairs: list[tuple[int, int]] = []
+        for sl, dl in lane_links_dir.get((rid_a, contact_a, rid_b, contact_b), ()):
+            pairs.append((sl, dl))
+        for sl, dl in lane_links_dir.get((rid_b, contact_b, rid_a, contact_a), ()):
+            pairs.append((dl, sl))
+
+        # Group by a_lid and by b_lid to detect when a wider continuing sibling
+        # shares the seam target with a pinched (<0.80m) lane drop or turn-pocket start.
+        wide_a_for_b: dict[int, list[int]] = defaultdict(list)
+        wide_b_for_a: dict[int, list[int]] = defaultdict(list)
+        for al, bl in pairs:
+            if not _is_pinched_corridor_tip(rid_a, al, contact_a):
+                wide_a_for_b[bl].append(al)
+            if not _is_pinched_corridor_tip(rid_b, bl, contact_b):
+                wide_b_for_a[al].append(bl)
+
+        # Sort so widest continuing pairs are written last (never overwritten by a pinched tip)
+        for al, bl in pairs:
+            a_pinched = _is_pinched_corridor_tip(rid_a, al, contact_a)
+            b_pinched = _is_pinched_corridor_tip(rid_b, bl, contact_b)
+            if a_pinched and wide_a_for_b.get(bl):
+                corridor_pinched_links_pruned += 1
+                continue
+            if b_pinched and wide_b_for_a.get(al):
+                corridor_pinched_links_pruned += 1
+                continue
+            l_map_a[al] = bl
 
     for rid, rspec in roads.items():
         for contact in ("start", "end"):
@@ -2042,12 +2368,8 @@ def convert_hdlm_osm_to_xodr(
                         rspec.pred_element = ("road", nr, nc)
                     else:
                         rspec.succ_element = ("road", nr, nc)
-                    # Collect lane links in BOTH directions at this contact point
                     l_map = rspec.lane_pred_links if contact == "start" else rspec.lane_succ_links
-                    for src_l, dst_l in lane_links_dir.get((rid, contact, nr, nc), ()):
-                        l_map[src_l] = dst_l
-                    for src_l, dst_l in lane_links_dir.get((nr, nc, rid, contact), ()):
-                        l_map[dst_l] = src_l
+                    _assign_corridor_seam_links(rid, contact, nr, nc, l_map)
                 else:
                     # Multiple non-junction neighbors: pick the closest-collinear single road link
                     nr, nc = nbs[0]
@@ -2056,10 +2378,7 @@ def convert_hdlm_osm_to_xodr(
                     else:
                         rspec.succ_element = ("road", nr, nc)
                     l_map = rspec.lane_pred_links if contact == "start" else rspec.lane_succ_links
-                    for src_l, dst_l in lane_links_dir.get((rid, contact, nr, nc), ()):
-                        l_map[src_l] = dst_l
-                    for src_l, dst_l in lane_links_dir.get((nr, nc, rid, contact), ()):
-                        l_map[dst_l] = src_l
+                    _assign_corridor_seam_links(rid, contact, nr, nc, l_map)
             else:
                 # Connecting road inside junction J: link directly to its corridor road neighbor (if any)
                 corridor_nbs = [(nr, nc) for nr, nc in nbs if roads[nr].junction_id == -1]
@@ -2071,14 +2390,39 @@ def convert_hdlm_osm_to_xodr(
                     rspec.succ_element = ("road", nr, nc)
                 l_map = rspec.lane_pred_links if contact == "start" else rspec.lane_succ_links
                 for src_l, dst_l in lane_links_dir.get((rid, contact, nr, nc), ()):
+                    if _is_pinched_corridor_tip(nr, dst_l, nc):
+                        # Prefer a wider continuing sibling on nr if one exists for src_l
+                        w_sibs = [
+                            d2 for s2, d2 in lane_links_dir.get((rid, contact, nr, nc), ())
+                            if s2 == src_l and not _is_pinched_corridor_tip(nr, d2, nc)
+                        ]
+                        if w_sibs:
+                            corridor_pinched_links_pruned += 1
+                            continue
                     l_map[src_l] = dst_l
                 for src_l, dst_l in lane_links_dir.get((nr, nc, rid, contact), ()):
+                    if _is_pinched_corridor_tip(nr, src_l, nc):
+                        w_sibs = [
+                            s2 for s2, d2 in lane_links_dir.get((nr, nc, rid, contact), ())
+                            if d2 == dst_l and not _is_pinched_corridor_tip(nr, s2, nc)
+                        ]
+                        if w_sibs:
+                            corridor_pinched_links_pruned += 1
+                            continue
                     l_map[dst_l] = src_l
 
                 # Emit <junction><connection> for EVERY incoming corridor road entering this connecting road
                 for in_rid, in_contact in end_incoming.get((rid, contact), ()):
                     if roads[in_rid].junction_id == -1:
-                        l_pairs = lane_links_dir.get((in_rid, in_contact, rid, contact), [])
+                        raw_pairs = lane_links_dir.get((in_rid, in_contact, rid, contact), [])
+                        wide_in_for_to = {
+                            to_l for fr_l, to_l in raw_pairs
+                            if not _is_pinched_corridor_tip(in_rid, fr_l, in_contact)
+                        }
+                        l_pairs = [
+                            (fr_l, to_l) for fr_l, to_l in raw_pairs
+                            if not (_is_pinched_corridor_tip(in_rid, fr_l, in_contact) and to_l in wide_in_for_to)
+                        ]
                         if l_pairs:
                             junction_connections[rspec.junction_id].append((in_rid, rid, contact, l_pairs))
 
@@ -2662,13 +3006,40 @@ def convert_hdlm_osm_to_xodr(
                 return (raw_mk, raw_col, [])
             return ("none", "white", [])
 
+        # Classify junction turning angle (|delta heading|):
+        #   > 130 deg: U-turn loop (keep clean — never synthesize dividers)
+        #   25..130 deg: left/right turning connecting road (synthesize single
+        #     inner `center` lid=0 dashed turning guide, i.e. Abbiege-Leitlinie)
+        is_uturn_junc = False
+        is_turn_junc = False
+        if is_junc_road and len(rspec.ref_pts) >= 2:
+            p0, p1 = rspec.ref_pts[0], rspec.ref_pts[1]
+            pe0, pe1 = rspec.ref_pts[-2], rspec.ref_pts[-1]
+            h0 = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+            h1 = math.atan2(pe1[1] - pe0[1], pe1[0] - pe0[0])
+            dh = abs(math.degrees((h1 - h0 + math.pi) % (2.0 * math.pi) - math.pi))
+            if dh > 130.0:
+                is_uturn_junc = True
+            elif dh > 25.0:
+                is_turn_junc = True
+
+        _ACTIVE_DIVIDER_TYPES = ("driving", "restricted", "biking")
         left_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]]] = []
         n_left_hd = len(rspec.left_lanes)
         for idx_l, ln in enumerate(rspec.left_lanes):
-            is_divider = (
-                (ln.odr_type in ("driving", "restricted", "biking"))
-                if is_junc_road
-                else (idx_l < n_left_hd - 1)
+            # Synthesize unmarked lane-to-lane dividers between active drivable/biking
+            # lanes (both corridors and non-U-turn junctions) plus inner/outer borders of
+            # bike crossings inside junctions; leave `type="none"` spacers and outer edges
+            # of 1-lane turning/U-turn trajectories clean unless HERE explicitly marked them.
+            nxt_l = rspec.left_lanes[idx_l + 1] if (idx_l + 1 < n_left_hd) else None
+            is_divider = (not is_uturn_junc) and (
+                (
+                    nxt_l is not None
+                    and ln.odr_type in _ACTIVE_DIVIDER_TYPES
+                    and nxt_l.odr_type in _ACTIVE_DIVIDER_TYPES
+                )
+                or (is_junc_road and ln.odr_type == "biking")
+                or (is_junc_road and nxt_l is not None and nxt_l.odr_type == "biking")
             )
             eff_mk, eff_col, eff_segs = _resolve_lane_marking(
                 ln.outer_marking,
@@ -2716,10 +3087,15 @@ def convert_hdlm_osm_to_xodr(
         right_xml_lanes: list[tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]]] = []
         n_right_hd = len(rspec.right_lanes)
         for idx_r, ln in enumerate(rspec.right_lanes):
-            is_divider = (
-                (ln.odr_type in ("driving", "restricted", "biking"))
-                if is_junc_road
-                else (idx_r < n_right_hd - 1)
+            nxt_r = rspec.right_lanes[idx_r + 1] if (idx_r + 1 < n_right_hd) else None
+            is_divider = (not is_uturn_junc) and (
+                (
+                    nxt_r is not None
+                    and ln.odr_type in _ACTIVE_DIVIDER_TYPES
+                    and nxt_r.odr_type in _ACTIVE_DIVIDER_TYPES
+                )
+                or (is_junc_road and ln.odr_type == "biking")
+                or (is_junc_road and nxt_r is not None and nxt_r.odr_type == "biking")
             )
             eff_mk, eff_col, eff_segs = _resolve_lane_marking(
                 ln.outer_marking,
@@ -2841,7 +3217,14 @@ def convert_hdlm_osm_to_xodr(
                 xml_parts.append(f'                        <speed sOffset="0" max="{spd:.0f}" unit="km/h" />')
             xml_parts.append("                    </lane>")
 
-        center_is_divider = is_junc_road or bool(rspec.left_lanes and rspec.right_lanes)
+        has_active_inner_lane = any(
+            ln.odr_type in _ACTIVE_DIVIDER_TYPES
+            for ln in (rspec.right_lanes[:1] + rspec.left_lanes[:1])
+        )
+        center_is_divider = (not is_uturn_junc) and (
+            bool(rspec.left_lanes and rspec.right_lanes)
+            or (is_turn_junc and has_active_inner_lane)
+        )
         center_mk, center_col, center_segs = _resolve_lane_marking(
             rspec.center_marking,
             rspec.center_color,
@@ -2906,6 +3289,8 @@ def convert_hdlm_osm_to_xodr(
         "skipped_orphan_stub_connectors": skipped_orphan_stub_connectors,
         "restricted_lanes": restricted_lanes_count,
         "partial_boundaries_compiled": partial_boundaries_compiled,
+        "junc_pinched_decomposed": junc_pinched_decomposed,
+        "corridor_pinched_links_pruned": corridor_pinched_links_pruned,
         **sd_stats,
     }
     return "\n".join(xml_parts) + "\n", stats

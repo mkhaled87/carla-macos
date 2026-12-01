@@ -2349,4 +2349,695 @@ def generate_divided_medians_mesh(
     }
 
 
+# =============================================================================
+# 1.6 Multi-Road Intersection Lane Dividers & Guidance Markings
+# =============================================================================
+
+
+@dataclass
+class JunctionLaneMarkingConfig:
+    enabled: bool = True
+    # Sits strictly above road asphalt (0.000 m) and red junction bike lanes
+    # (0.011..0.0126 m), while staying cleanly below zebra crosswalks (0.020 m)
+    # and HDLM stop lines (0.028 m).
+    z_offset_m: float = 0.016
+    z_layer_step_m: float = 0.0003
+    z_layer_buckets: int = 4
+    default_line_width_m: float = 0.12
+    min_line_width_m: float = 0.08
+    max_line_width_m: float = 0.28
+    double_line_gap_m: float = 0.08
+    dash_length_m: float = 1.25
+    gap_length_m: float = 1.25
+    min_dash_length_m: float = 0.40
+    end_margin_m: float = 0.25
+    sample_step_m: float = 0.50
+    dedup_dist_m: float = 0.55
+    dedup_cos_tol: float = 0.88
+    max_asphalt_dz_m: float = 0.50
+    smooth_junction_z: bool = True
+    smooth_iterations: int = 60
+    min_road_length_m: float = 0.8
+    material_preset: str = "marking_white"
+
+
+def _expand_roadmark_strokes(
+    rm_type: str,
+    width_m: float,
+    double_gap_m: float,
+) -> list[tuple[str, float, float]]:
+    """
+    Expands an OpenDRIVE `<roadMark type="...">` string into one or two
+    `(style, lateral_offset_m, line_width_m)` stroke specifications where
+    `style` is `"solid"` or `"broken"` and `lateral_offset_m` is measured
+    outward from the road reference line (`t = 0`).
+    """
+    norm = " ".join(rm_type.lower().split())
+    if not norm or norm == "none":
+        return []
+    off = 0.5 * width_m + 0.5 * double_gap_m
+    if norm == "broken":
+        return [("broken", 0.0, width_m)]
+    if norm == "solid":
+        return [("solid", 0.0, width_m)]
+    if norm == "solid solid":
+        return [("solid", -off, width_m), ("solid", +off, width_m)]
+    if norm == "broken broken":
+        return [("broken", -off, width_m), ("broken", +off, width_m)]
+    if norm == "solid broken":
+        return [("solid", -off, width_m), ("broken", +off, width_m)]
+    if norm == "broken solid":
+        return [("broken", -off, width_m), ("solid", +off, width_m)]
+    if "solid" in norm:
+        return [("solid", 0.0, width_m)]
+    if "broken" in norm:
+        return [("broken", 0.0, width_m)]
+    return []
+
+
+def generate_junction_lane_markings_mesh(
+    carla_map: Any,
+    xodr_xml: str,
+    output_cmesh_path: str | Path | None = None,
+    config: JunctionLaneMarkingConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Generates crisp, 3D-draped painted lane dividers and turning guidance lines
+    inside multi-road OpenDRIVE intersections.
+
+    CARLA's native OpenDRIVE mesh generator (`LibCarla/source/carla/road/Map.cpp`)
+    skips `<roadMark>` mesh generation for every junction that has more than one
+    connecting road (`!HasSingleConnectingRoad`), leaving complex intersections
+    completely bare even when `<roadMark>` elements exist in the OpenDRIVE XML.
+    This generator reads those exact OpenDRIVE `<roadMark>` entries on multi-road
+    junctions (honoring piecewise `sOffset` intervals, solid/broken/double styles,
+    and the `synthesize_unmarked_dividers` toggle baked into the XODR), drapes
+    every stroke onto the local maximum junction asphalt elevation envelope so
+    crossing roads never bury dashes, and deduplicates parallel shared edges
+    across diverging connecting roads without suppressing perpendicular crossings.
+    """
+    if config is None:
+        config = JunctionLaneMarkingConfig()
+
+    empty_res: dict[str, Any] = {
+        "vertices": [],
+        "triangles": [],
+        "normals": [],
+        "uvs": [],
+        "metrics": {
+            "junctions": 0,
+            "roads": 0,
+            "dashes": 0,
+            "solid_segments": 0,
+            "skipped_duplicates": 0,
+            "vertices": 0,
+            "triangles": 0,
+        },
+    }
+    if not config.enabled or carla_map is None or not xodr_xml:
+        return empty_res
+
+    root = ET.fromstring(xodr_xml)
+
+    # Match LibCarla Map.cpp's exact HasSingleConnectingRoad rule so trivial
+    # 1-road junctions (already painted by CARLA C++) are never double-painted.
+    junc_croads: dict[str, set[str]] = defaultdict(set)
+    for junc in root.findall("junction"):
+        jid = junc.get("id", "")
+        if not jid:
+            continue
+        for conn in junc.findall("connection"):
+            cr = conn.get("connectingRoad")
+            if cr:
+                junc_croads[jid].add(cr)
+
+    multi_road_jids = {jid for jid, cr_set in junc_croads.items() if len(cr_set) > 1}
+    if not multi_road_jids:
+        return empty_res
+
+    # Pre-index junction roadway heights so dashes never sink beneath a slightly
+    # higher crossing road's asphalt mesh OR CARLA's `MeshFactory::MergeAndSmooth`
+    # Laplacian-smoothed junction surface on sloped intersections. Bounded by
+    # max_asphalt_dz_m so grade-separated overpasses above a junction are never
+    # pulled into the surface envelope.
+    junc_z_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+    for wp_j in carla_map.generate_waypoints(1.5):
+        if wp_j.is_junction:
+            jl = wp_j.transform.location
+            jhw = max(1.6, 0.5 * float(wp_j.lane_width) + 0.8)
+            junc_z_grid[(int(math.floor(jl.x / 4.0)), int(math.floor(jl.y / 4.0)))].append(
+                (float(jl.x), float(jl.y), float(jl.z), jhw)
+            )
+
+    # Mirror LibCarla's MeshFactory::MergeAndSmooth (resolution=2.0m, r=5.0m,
+    # top-20 neighbors, same-lane x2, static-end x2, lambda=0.5) for sloped
+    # multi-road junctions (z_span >= 1.5 cm). Flat junctions are skipped in O(1).
+    smooth_z_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    if config.smooth_junction_z:
+        roads_by_id: dict[str, ET.Element] = {
+            r.get("id", ""): r for r in root.findall("road")
+        }
+        junc_conn_list: dict[str, list[str]] = defaultdict(list)
+        for junc in root.findall("junction"):
+            jid = junc.get("id", "")
+            if jid not in multi_road_jids:
+                continue
+            for conn in junc.findall("connection"):
+                cr = conn.get("connectingRoad")
+                if cr and cr in roads_by_id:
+                    junc_conn_list[jid].append(cr)
+
+        for jid, crids in junc_conn_list.items():
+            j_verts: list[list[Any]] = []
+            z_min_j = 1e9
+            z_max_j = -1e9
+            lane_mesh_idx = 0
+            for crid in crids:
+                road_el = roads_by_id[crid]
+                rid_i = int(crid)
+                rlen = float(road_el.get("length", "0.0"))
+                if rlen < 0.5:
+                    continue
+                for ls_el in road_el.findall("./lanes/laneSection"):
+                    for ln_el in ls_el.findall("./left/lane") + ls_el.findall("./right/lane"):
+                        if (ln_el.get("type") or "").lower() == "sidewalk":
+                            continue
+                        lid_i = int(ln_el.get("id", "0"))
+                        if lid_i == 0:
+                            continue
+                        n_st = max(2, int(math.ceil(rlen / 2.0)))
+                        lv: list[list[Any]] = []
+                        for si in range(n_st + 1):
+                            sv = min(max(float(si) * (rlen / n_st), 0.002), max(0.002, rlen - 0.002))
+                            wp_s = carla_map.get_waypoint_xodr(rid_i, lid_i, sv)
+                            if wp_s is None or wp_s.lane_width < 0.05:
+                                continue
+                            loc_s = wp_s.transform.location
+                            rad_s = math.radians(wp_s.transform.rotation.yaw)
+                            rx_s, ry_s = -math.sin(rad_s), math.cos(rad_s)
+                            hw_s = 0.5 * float(wp_s.lane_width)
+                            zs_raw = float(loc_s.z)
+                            if zs_raw < z_min_j:
+                                z_min_j = zs_raw
+                            if zs_raw > z_max_j:
+                                z_max_j = zs_raw
+                            is_st = (si == 0 or si == n_st)
+                            lv.append([float(loc_s.x) - hw_s * rx_s, float(loc_s.y) - hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
+                            lv.append([float(loc_s.x) + hw_s * rx_s, float(loc_s.y) + hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
+                        if lv:
+                            j_verts.extend(lv)
+                            lane_mesh_idx += 1
+
+            # Skip Laplacian solve on essentially flat intersections (< 1.5 cm variation)
+            if len(j_verts) < 6 or (z_max_j - z_min_j) < 0.015:
+                continue
+
+            lgrid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for vi, vv in enumerate(j_verts):
+                lgrid[(int(math.floor(vv[0] / 2.5)), int(math.floor(vv[1] / 2.5)))].append(vi)
+
+            nbr_rows: list[tuple[int, list[tuple[int, float]], float]] = []
+            for vi, vv in enumerate(j_verts):
+                if vv[4]:
+                    continue
+                vx, vy, vz, v_lidx, _ = vv
+                gx, gy = int(math.floor(vx / 2.5)), int(math.floor(vy / 2.5))
+                cands: list[tuple[float, int]] = []
+                for ix in range(gx - 2, gx + 3):
+                    for iy in range(gy - 2, gy + 3):
+                        for vj in lgrid.get((ix, iy), ()):
+                            if vj == vi:
+                                continue
+                            nv = j_verts[vj]
+                            dx = vx - nv[0]
+                            dy = vy - nv[1]
+                            dz = vz - nv[2]
+                            d2 = dx * dx + dy * dy + dz * dz
+                            if 1e-10 < d2 <= 25.0:
+                                cands.append((d2, vj))
+                if not cands:
+                    continue
+                cands.sort(key=lambda x: x[0])
+                w_list: list[tuple[int, float]] = []
+                w_sum = 0.0
+                for d2, vj in cands[:20]:
+                    nv = j_verts[vj]
+                    w = 1.0 / math.sqrt(d2)
+                    if nv[3] == v_lidx:
+                        w *= 2.0
+                        if nv[4]:
+                            w *= 2.0
+                    w_list.append((vj, w))
+                    w_sum += w
+                if w_sum > 0.0:
+                    nbr_rows.append((vi, w_list, 0.5 / w_sum))
+
+            zs_arr = [vv[2] for vv in j_verts]
+            for _ in range(max(1, config.smooth_iterations)):
+                for vi, w_list, sc in nbr_rows:
+                    zi = zs_arr[vi]
+                    acc = 0.0
+                    for vj, w in w_list:
+                        acc += (zs_arr[vj] - zi) * w
+                    zs_arr[vi] = zi + sc * acc
+
+            for vi, vv in enumerate(j_verts):
+                sx, sy = vv[0], vv[1]
+                smooth_z_grid[(int(math.floor(sx / 3.0)), int(math.floor(sy / 3.0)))].append(
+                    (sx, sy, zs_arr[vi])
+                )
+
+    max_dz = float(config.max_asphalt_dz_m)
+
+    def _max_junction_asphalt_z(px: float, py: float, base_z: float) -> float:
+        if smooth_z_grid:
+            sgx, sgy = int(math.floor(px / 3.0)), int(math.floor(py / 3.0))
+            idw_n = 0.0
+            idw_d = 0.0
+            s_max = -1e9
+            for ix in (sgx - 1, sgx, sgx + 1):
+                for iy in (sgy - 1, sgy, sgy + 1):
+                    for sx, sy, sz in smooth_z_grid.get((ix, iy), ()):
+                        if abs(sz - base_z) > max_dz:
+                            continue
+                        d2 = (px - sx) ** 2 + (py - sy) ** 2
+                        if d2 <= 4.84:  # r = 2.2 m
+                            d = math.sqrt(d2)
+                            w = 1.0 / ((d + 0.15) ** 2)
+                            idw_n += w * sz
+                            idw_d += w
+                            if sz > s_max:
+                                s_max = sz
+            if idw_d > 0.0:
+                s_idw = idw_n / idw_d
+                return 0.35 * s_idw + 0.65 * s_max
+
+        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+        best_z = base_z
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for jx, jy, jz, jhw in junc_z_grid.get((ix, iy), ()):
+                    if jz > best_z and (jz - base_z) <= max_dz:
+                        if (px - jx) ** 2 + (py - jy) ** 2 <= jhw * jhw:
+                            best_z = jz
+        return best_z
+
+    # Collect all stroke tasks across multi-road junctions:
+    # (priority, jid, rid, lane_id, ref_lid, fallback_lid, is_center, road_len,
+    #  s_start, s_end, style, lat_offset, width_m)
+    tasks: list[
+        tuple[int, str, int, int, int, int | None, bool, float, float, float, str, float, float]
+    ] = []
+
+    _SKIP_LANE_TYPES = frozenset({"sidewalk", "curb"})
+
+    for road in root.findall("road"):
+        jid = road.get("junction", "-1")
+        if jid == "-1" or jid not in multi_road_jids:
+            continue
+        rid = int(road.get("id", "0"))
+        road_len = float(road.get("length", "0.0"))
+        if road_len < config.min_road_length_m:
+            continue
+
+        lane_secs = road.findall("./lanes/laneSection")
+        if not lane_secs:
+            continue
+        sec_starts = [float(ls.get("s", "0.0")) for ls in lane_secs]
+
+        for sec_idx, ls in enumerate(lane_secs):
+            sec_s0 = sec_starts[sec_idx]
+            sec_s1 = sec_starts[sec_idx + 1] if (sec_idx + 1) < len(sec_starts) else road_len
+            if sec_s1 - sec_s0 < 0.25:
+                continue
+
+            right_lanes = ls.findall("./right/lane")
+            left_lanes = ls.findall("./left/lane")
+            right_ids = sorted(
+                (int(l.get("id", "0")) for l in right_lanes if int(l.get("id", "0")) < 0),
+                reverse=True,
+            )  # [-1, -2, ...]
+            left_ids = sorted(
+                int(l.get("id", "0")) for l in left_lanes if int(l.get("id", "0")) > 0
+            )  # [1, 2, ...]
+
+            candidates: list[tuple[ET.Element, int, int, int | None, bool]] = []
+            center_lane = ls.find("./center/lane")
+            if center_lane is not None:
+                c_ref: int | None = None
+                c_fb: int | None = None
+                if right_ids:
+                    c_ref = right_ids[0]
+                    c_fb = left_ids[0] if left_ids else None
+                elif left_ids:
+                    c_ref = left_ids[0]
+                if c_ref is not None:
+                    candidates.append((center_lane, 0, c_ref, c_fb, True))
+
+            for l_elem in right_lanes + left_lanes:
+                lid = int(l_elem.get("id", "0"))
+                if lid == 0:
+                    continue
+                if l_elem.get("type", "").lower() in _SKIP_LANE_TYPES:
+                    continue
+                candidates.append((l_elem, lid, lid, None, False))
+
+            for l_elem, lid, ref_lid, fb_lid, is_center in candidates:
+                rms = l_elem.findall("roadMark")
+                if not rms:
+                    continue
+                parsed_rms: list[tuple[float, str, float]] = []
+                for rm in rms:
+                    try:
+                        so = float(rm.get("sOffset", "0.0"))
+                    except ValueError:
+                        so = 0.0
+                    rm_type = (rm.get("type") or "none").strip()
+                    try:
+                        raw_w = float(rm.get("width", str(config.default_line_width_m)))
+                    except ValueError:
+                        raw_w = config.default_line_width_m
+                    if raw_w <= 0.0:
+                        raw_w = config.default_line_width_m
+                    w_clamped = max(config.min_line_width_m, min(config.max_line_width_m, raw_w))
+                    parsed_rms.append((so, rm_type, w_clamped))
+                parsed_rms.sort(key=lambda x: x[0])
+
+                # Build and merge adjacent identical intervals so piecewise
+                # sOffset splits with the same marking type keep smooth dash cadence.
+                merged_intervals: list[list[Any]] = []
+                for idx_rm, (so, rm_type, w_m) in enumerate(parsed_rms):
+                    a = max(sec_s0, min(sec_s1, sec_s0 + so))
+                    if idx_rm + 1 < len(parsed_rms):
+                        b = max(sec_s0, min(sec_s1, sec_s0 + parsed_rms[idx_rm + 1][0]))
+                    else:
+                        b = sec_s1
+                    if b - a < 0.15:
+                        continue
+                    norm_t = " ".join(rm_type.lower().split())
+                    if not norm_t or norm_t == "none":
+                        continue
+                    if (
+                        merged_intervals
+                        and merged_intervals[-1][2] == norm_t
+                        and abs(merged_intervals[-1][3] - w_m) < 0.005
+                        and abs(a - merged_intervals[-1][1]) < 0.05
+                    ):
+                        merged_intervals[-1][1] = b
+                    else:
+                        merged_intervals.append([a, b, norm_t, w_m])
+
+                for a, b, norm_t, w_m in merged_intervals:
+                    # Trim slightly at road entry/exit boundaries so junction
+                    # markings meet corridor markings cleanly without overhanging.
+                    s_a = a
+                    s_b = b
+                    if (s_b - s_a) > 1.2:
+                        if s_a <= 0.05:
+                            s_a = min(s_b - 0.5, s_a + config.end_margin_m)
+                        if (road_len - s_b) <= 0.05:
+                            s_b = max(s_a + 0.5, s_b - config.end_margin_m)
+                    if s_b - s_a < 0.20:
+                        continue
+
+                    for style, lat_off, sw_m in _expand_roadmark_strokes(
+                        norm_t, w_m, config.double_line_gap_m
+                    ):
+                        prio = 0 if style == "solid" else 1
+                        tasks.append((
+                            prio,
+                            jid,
+                            rid,
+                            lid,
+                            ref_lid,
+                            fb_lid,
+                            is_center,
+                            road_len,
+                            s_a,
+                            s_b,
+                            style,
+                            lat_off,
+                            sw_m,
+                        ))
+
+    if not tasks:
+        return empty_res
+
+    # Process solid markings before broken markings so solid lane edges always
+    # win spatial deduplication over synthesized broken lines on shared edges.
+    tasks.sort(key=lambda t: (t[0], t[2], t[3], t[8]))
+
+    def _sample_edge(
+        rid: int,
+        ref_lid: int,
+        fb_lid: int | None,
+        is_center: bool,
+        road_len: float,
+        s_val: float,
+        lat_off: float,
+        z_bias: float,
+    ) -> tuple[float, float, float, float, float] | None:
+        s_q = min(max(s_val, 0.002), max(0.002, road_len - 0.002))
+        wp = carla_map.get_waypoint_xodr(rid, ref_lid, s_q)
+        if wp is None and fb_lid is not None:
+            wp = carla_map.get_waypoint_xodr(rid, fb_lid, s_q)
+        if wp is None or wp.lane_width < 0.05:
+            return None
+        loc = wp.transform.location
+        rad = math.radians(wp.transform.rotation.yaw)
+        # In CARLA's left-handed frame, (-sin(yaw), cos(yaw)) points OUTWARD
+        # from the road reference line t=0 for BOTH right (lid < 0) and left (lid > 0) lanes.
+        rx, ry = -math.sin(rad), math.cos(rad)
+        edge_sign = -1.0 if is_center else 1.0
+        off = edge_sign * 0.5 * float(wp.lane_width) + lat_off
+        ex = float(loc.x) + off * rx
+        ey = float(loc.y) + off * ry
+        z_base = _max_junction_asphalt_z(ex, ey, float(loc.z))
+        return (ex, ey, z_base + config.z_offset_m + z_bias, rx, ry)
+
+    # Spatial deduplication grid (0.5 m cells): stores (x, y, ux, uy, owner_key)
+    # where owner_key = (rid, lid). Parallel shared edges from other connecting
+    # roads are suppressed while perpendicular crossing guidelines are preserved.
+    dedup_cell = 0.5
+    dedup_r2 = config.dedup_dist_m ** 2
+    dedup_cos = config.dedup_cos_tol
+    dedup_grid: dict[tuple[int, int], list[tuple[float, float, float, float, tuple[int, int]]]] = defaultdict(list)
+
+    def _is_parallel_duplicate(
+        px: float,
+        py: float,
+        ux: float,
+        uy: float,
+        owner: tuple[int, int],
+    ) -> bool:
+        gx = int(math.floor(px / dedup_cell))
+        gy = int(math.floor(py / dedup_cell))
+        for ix in (gx - 1, gx, gx + 1):
+            for iy in (gy - 1, gy, gy + 1):
+                for ox, oy, oux, ouy, o_owner in dedup_grid.get((ix, iy), ()):
+                    if o_owner == owner:
+                        continue
+                    dx = px - ox
+                    dy = py - oy
+                    if dx * dx + dy * dy <= dedup_r2:
+                        if abs(ux * oux + uy * ouy) >= dedup_cos:
+                            return True
+        return False
+
+    def _register_claimed_polyline(
+        pts: list[tuple[float, float, float, float, float]],
+        owner: tuple[int, int],
+    ) -> None:
+        if len(pts) < 2:
+            return
+        for i in range(len(pts)):
+            p0 = pts[max(0, i - 1)]
+            p1 = pts[min(len(pts) - 1, i + 1)]
+            dx = p1[0] - p0[0]
+            dy = p1[1] - p0[1]
+            mag = math.hypot(dx, dy)
+            if mag < 1e-5:
+                continue
+            ux, uy = dx / mag, dy / mag
+            px, py = pts[i][0], pts[i][1]
+            dedup_grid[(int(math.floor(px / dedup_cell)), int(math.floor(py / dedup_cell)))].append(
+                (px, py, ux, uy, owner)
+            )
+
+    all_v: list[tuple[float, float, float]] = []
+    all_t: list[tuple[int, int, int]] = []
+    all_n: list[tuple[float, float, float]] = []
+    all_uv: list[tuple[float, float]] = []
+
+    def _append_ribbon(
+        pts: list[tuple[float, float, float, float, float]],
+        half_w: float,
+    ) -> None:
+        if len(pts) < 2:
+            return
+        base_idx = len(all_v)
+        for ex, ey, ez, rx, ry in pts:
+            lx = ex - half_w * rx
+            ly = ey - half_w * ry
+            rx_p = ex + half_w * rx
+            ry_p = ey + half_w * ry
+            all_v.append((lx, ly, ez))
+            all_v.append((rx_p, ry_p, ez))
+            all_n.append((0.0, 0.0, 1.0))
+            all_n.append((0.0, 0.0, 1.0))
+            all_uv.append((lx * 0.5, ly * 0.5))
+            all_uv.append((rx_p * 0.5, ry_p * 0.5))
+        for i in range(len(pts) - 1):
+            i0 = base_idx + 2 * i
+            i1 = base_idx + 2 * i + 1
+            i2 = base_idx + 2 * i + 3
+            i3 = base_idx + 2 * i + 2
+            v0, v1, v2 = all_v[i0], all_v[i1], all_v[i2]
+            fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+            if fz >= 0.0:
+                all_t.append((i0, i1, i2))
+                all_t.append((i0, i2, i3))
+            else:
+                all_t.append((i0, i2, i1))
+                all_t.append((i0, i3, i2))
+
+    def _sample_span(
+        rid: int,
+        ref_lid: int,
+        fb_lid: int | None,
+        is_center: bool,
+        road_len: float,
+        s0: float,
+        s1: float,
+        lat_off: float,
+        z_bias: float,
+    ) -> list[tuple[float, float, float, float, float]]:
+        span = s1 - s0
+        if span < 0.05:
+            return []
+        n_steps = max(2, int(math.ceil(span / max(config.sample_step_m, 0.20))))
+        pts: list[tuple[float, float, float, float, float]] = []
+        for i in range(n_steps + 1):
+            sv = s0 + (float(i) / n_steps) * span
+            pt = _sample_edge(rid, ref_lid, fb_lid, is_center, road_len, sv, lat_off, z_bias)
+            if pt is not None:
+                pts.append(pt)
+        return pts
+
+    junctions_touched: set[str] = set()
+    roads_touched: set[int] = set()
+    dashes_count = 0
+    solid_segments_count = 0
+    dedup_skipped = 0
+    cycle_len = config.dash_length_m + config.gap_length_m
+
+    for (
+        _prio,
+        jid,
+        rid,
+        lid,
+        ref_lid,
+        fb_lid,
+        is_center,
+        road_len,
+        s_a,
+        s_b,
+        style,
+        lat_off,
+        width_m,
+    ) in tasks:
+        half_w = 0.5 * width_m
+        z_bias = config.z_layer_step_m * (rid % max(1, config.z_layer_buckets))
+        owner = (rid, lid)
+
+        if style == "broken":
+            s_cur = s_a
+            while s_cur < s_b:
+                d_end = min(s_cur + config.dash_length_m, s_b)
+                if (d_end - s_cur) >= config.min_dash_length_m:
+                    dash_pts = _sample_span(
+                        rid, ref_lid, fb_lid, is_center, road_len, s_cur, d_end, lat_off, z_bias
+                    )
+                    if len(dash_pts) >= 2:
+                        dx = dash_pts[-1][0] - dash_pts[0][0]
+                        dy = dash_pts[-1][1] - dash_pts[0][1]
+                        mag = math.hypot(dx, dy)
+                        if mag >= 0.15:
+                            ux, uy = dx / mag, dy / mag
+                            mid = dash_pts[len(dash_pts) // 2]
+                            if _is_parallel_duplicate(mid[0], mid[1], ux, uy, owner):
+                                dedup_skipped += 1
+                            else:
+                                _append_ribbon(dash_pts, half_w)
+                                # Claim both the dash AND its trailing gap along this trajectory
+                                # so an out-of-phase overlapping road cannot fill our gaps.
+                                claim_end = min(s_cur + cycle_len, s_b)
+                                claim_pts = _sample_span(
+                                    rid, ref_lid, fb_lid, is_center, road_len, s_cur, claim_end, lat_off, z_bias
+                                )
+                                _register_claimed_polyline(claim_pts if len(claim_pts) >= 2 else dash_pts, owner)
+                                dashes_count += 1
+                                junctions_touched.add(jid)
+                                roads_touched.add(rid)
+                s_cur += cycle_len
+        else:
+            # Solid line: sample smoothly across [s_a, s_b], split only where
+            # overlapping another parallel already-claimed boundary.
+            full_pts = _sample_span(
+                rid, ref_lid, fb_lid, is_center, road_len, s_a, s_b, lat_off, z_bias
+            )
+            if len(full_pts) < 2:
+                continue
+            cur_run: list[tuple[float, float, float, float, float]] = []
+
+            def _flush_solid() -> None:
+                nonlocal solid_segments_count
+                if len(cur_run) >= 2:
+                    _append_ribbon(cur_run, half_w)
+                    _register_claimed_polyline(cur_run, owner)
+                    solid_segments_count += 1
+                    junctions_touched.add(jid)
+                    roads_touched.add(rid)
+                cur_run.clear()
+
+            for i in range(len(full_pts)):
+                p_prev = full_pts[max(0, i - 1)]
+                p_next = full_pts[min(len(full_pts) - 1, i + 1)]
+                dx = p_next[0] - p_prev[0]
+                dy = p_next[1] - p_prev[1]
+                mag = math.hypot(dx, dy)
+                if mag < 1e-5:
+                    continue
+                ux, uy = dx / mag, dy / mag
+                pt = full_pts[i]
+                if _is_parallel_duplicate(pt[0], pt[1], ux, uy, owner):
+                    dedup_skipped += 1
+                    _flush_solid()
+                else:
+                    cur_run.append(pt)
+            _flush_solid()
+
+    if output_cmesh_path is not None and write_cmesh_file is not None and all_v:
+        p = Path(output_cmesh_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(p, vertices=all_v, triangles=all_t, normals=all_n, uvs=all_uv)
+
+    return {
+        "vertices": all_v,
+        "triangles": all_t,
+        "normals": all_n,
+        "uvs": all_uv,
+        "metrics": {
+            "junctions": len(junctions_touched),
+            "roads": len(roads_touched),
+            "dashes": dashes_count,
+            "solid_segments": solid_segments_count,
+            "skipped_duplicates": dedup_skipped,
+            "vertices": len(all_v),
+            "triangles": len(all_t),
+        },
+    }
+
+
+
 

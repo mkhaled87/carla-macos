@@ -2609,6 +2609,53 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"[carla-map] Warning: Divided median generation notice: {exc}")
 
     # -------------------------------------------------------------------------
+    # 8.10 Multi-Road Intersection Lane Dividers & Guidance Markings
+    # -------------------------------------------------------------------------
+    osm_junc_marks_cfg = recipe_dict.get("osm_junction_lane_markings", {"enabled": True})
+    if osm_junc_marks_cfg.get("enabled", True):
+        try:
+            try:
+                from Util.MapBuilder.osm_road_markings import (
+                    JunctionLaneMarkingConfig,
+                    generate_junction_lane_markings_mesh,
+                )
+            except ImportError:
+                from osm_road_markings import (  # type: ignore
+                    JunctionLaneMarkingConfig,
+                    generate_junction_lane_markings_mesh,
+                )
+
+            jlm_cfg = JunctionLaneMarkingConfig(
+                z_offset_m=float(osm_junc_marks_cfg.get("z_offset_m", 0.016)),
+                dash_length_m=float(osm_junc_marks_cfg.get("dash_length_m", 1.25)),
+                gap_length_m=float(osm_junc_marks_cfg.get("gap_length_m", 1.25)),
+                material_preset=str(osm_junc_marks_cfg.get("material_preset", "marking_white")),
+            )
+            jlm_cmesh_path = bundle_dir / "Meshes" / "osm_junction_lane_markings.cmesh"
+            jlm_res = generate_junction_lane_markings_mesh(
+                carla_map=carla_map,
+                xodr_xml=xodr_xml_content,
+                output_cmesh_path=jlm_cmesh_path,
+                config=jlm_cfg,
+            )
+            if jlm_res["vertices"]:
+                layers.append({
+                    "name": "OSM_Junction_Lane_Markings",
+                    "mesh_file": "Meshes/osm_junction_lane_markings.cmesh",
+                    "semantic_label": "RoadLines",
+                    "material_preset": jlm_cfg.material_preset,
+                    "enable_collision": False,
+                })
+                jm = jlm_res["metrics"]
+                print(
+                    f"[carla-map] Generated {jm['dashes']} junction lane dashes & "
+                    f"{jm['solid_segments']} solid guides across {jm['junctions']} intersections "
+                    f"({jm['vertices']} verts, {jm['triangles']} tris, {jm['skipped_duplicates']} deduped)."
+                )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Junction lane markings generation notice: {exc}")
+
+    # -------------------------------------------------------------------------
     # 9. Spawn Points & Asset Placements
     # -------------------------------------------------------------------------
     spawn_points: list[dict[str, Any]] = []
