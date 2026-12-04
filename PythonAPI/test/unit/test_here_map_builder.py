@@ -1443,5 +1443,342 @@ class TestMapBuilderDependenciesAndSatelliteSafety(unittest.TestCase):
             self.assertTrue(all(r.resolved_path is not None and r.resolved_path.is_file() for r in refs))
 
 
+class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
+    """Regression tests for HERE HDLM junction G1 boundary continuity and fold prevention (Bug 6)."""
+
+    @staticmethod
+    def _eval_geom(g, ds):
+        x0, y0 = float(g.get("x")), float(g.get("y"))
+        hdg, L = float(g.get("hdg")), float(g.get("length"))
+        ch = list(g)[0]
+        if ch.tag == "line":
+            return (x0 + ds * math.cos(hdg), y0 + ds * math.sin(hdg), hdg, 0.0)
+        if ch.tag == "arc":
+            curv = float(ch.get("curvature", "0"))
+            if abs(curv) < 1e-12:
+                return (x0 + ds * math.cos(hdg), y0 + ds * math.sin(hdg), hdg, 0.0)
+            h1 = hdg + curv * ds
+            return (
+                x0 + (math.sin(h1) - math.sin(hdg)) / curv,
+                y0 - (math.cos(h1) - math.cos(hdg)) / curv,
+                h1,
+                curv,
+            )
+        aU, bU, cU, dU = (float(ch.get(k, "0")) for k in ("aU", "bU", "cU", "dU"))
+        aV, bV, cV, dV = (float(ch.get(k, "0")) for k in ("aV", "bV", "cV", "dV"))
+        p = (ds / L) if (ch.get("pRange", "normalized") == "normalized" and L > 0) else ds
+        u = aU + p * (bU + p * (cU + p * dU))
+        v = aV + p * (bV + p * (cV + p * dV))
+        du = bU + p * (2.0 * cU + 3.0 * dU * p)
+        dv = bV + p * (2.0 * cV + 3.0 * dV * p)
+        ddu = 2.0 * cU + 6.0 * dU * p
+        ddv = 2.0 * cV + 6.0 * dV * p
+        c0, s0 = math.cos(hdg), math.sin(hdg)
+        spd = math.hypot(du, dv)
+        kappa = (du * ddv - dv * ddu) / (spd ** 3) if spd > 1e-9 else 0.0
+        return (x0 + u * c0 - v * s0, y0 + u * s0 + v * c0, hdg + math.atan2(dv, du), kappa)
+
+    @classmethod
+    def _eval_lane_bounds(cls, road, lid, s):
+        geoms = road.findall("./planView/geometry")
+        L = float(road.get("length"))
+        s = max(0.0, min(L, s))
+        g = geoms[0]
+        for cand in geoms:
+            if float(cand.get("s")) <= s + 1e-9:
+                g = cand
+        ds = max(0.0, min(float(g.get("length")), s - float(g.get("s"))))
+        x, y, hdg, kappa = cls._eval_geom(g, ds)
+
+        lss = road.findall("./lanes/laneSection")
+        ls = lss[0]
+        for cand in lss:
+            if float(cand.get("s")) <= s + 1e-9:
+                ls = cand
+        s_local = max(0.0, s - float(ls.get("s")))
+        side = "left" if lid > 0 else "right"
+        lbi = {int(l.get("id")): l for l in ls.findall(f"./{side}/lane")}
+
+        def _w(lane):
+            ws = lane.findall("width")
+            w = ws[0]
+            for cand in ws:
+                if float(cand.get("sOffset")) <= s_local + 1e-9:
+                    w = cand
+            dw = max(0.0, s_local - float(w.get("sOffset")))
+            return (
+                float(w.get("a", "0"))
+                + dw * (float(w.get("b", "0")) + dw * (float(w.get("c", "0")) + dw * float(w.get("d", "0"))))
+            )
+
+        t_in = 0.0
+        if lid > 0:
+            for k in range(1, lid):
+                t_in += _w(lbi[k])
+            t_out = t_in + _w(lbi[lid])
+            travel_hdg = hdg + math.pi
+        else:
+            for k in range(-1, lid, -1):
+                t_in -= _w(lbi[k])
+            t_out = t_in - _w(lbi[lid])
+            travel_hdg = hdg
+        nx, ny = -math.sin(hdg), math.cos(hdg)
+        return (x + t_in * nx, y + t_in * ny), (x + t_out * nx, y + t_out * ny), travel_hdg, t_in, t_out, kappa
+
+    def test_fit_planview_natural_tangents_and_sjog_antifold(self):
+        import xml.etree.ElementTree as ET
+
+        # 1. Tight left U-turn (mirroring Road 40): radius 1.5 m, 6 points along a 180 deg arc.
+        #    With free endpoints, natural circumcircle reflection avoids negative initial curvature.
+        r_arc = 1.5
+        pts = [(r_arc * math.cos(math.radians(a)), r_arc * math.sin(math.radians(a))) for a in range(0, 181, 36)]
+        # Pinned start tangent = (0, 1) (90 deg), matching incoming straight corridor
+        total_len, pv = osm_hdlm_xodr._fit_planview_xml(
+            pts, start_tangent=(0.0, 1.0), end_tangent=(0.0, -1.0), max_t_right=3.5
+        )
+        self.assertGreater(total_len, 4.0)
+        t_st, t_en = osm_hdlm_xodr._planview_end_tangents(pv, pts)
+        self.assertAlmostEqual(t_st[0], 0.0, places=5)
+        self.assertAlmostEqual(t_st[1], 1.0, places=5)
+        self.assertAlmostEqual(t_en[0], 0.0, places=5)
+        self.assertAlmostEqual(t_en[1], -1.0, places=5)
+        for g_str in pv:
+            g_el = ET.fromstring(g_str)
+            gl = float(g_el.get("length"))
+            for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                _, _, _, k = self._eval_geom(g_el, frac * gl)
+                self.assertGreater(k, 0.0, "Left U-turn must keep positive curvature (no backwards outer fold)")
+                self.assertGreater(1.0 + 3.5 * k, 1.0)
+
+        # 2. Short S-jog vertex right after a pinned seam tangent must relax without folding
+        sjog_pts = [(0.0, 0.0), (1.0, -0.14), (2.8, 0.35), (4.5, 1.4), (6.0, 3.0)]
+        _, pv_sjog = osm_hdlm_xodr._fit_planview_xml(
+            sjog_pts, start_tangent=(1.0, 0.0), max_t_right=7.0
+        )
+        g0 = ET.fromstring(pv_sjog[0])
+        _, _, _, k0 = self._eval_geom(g0, 0.0)
+        self.assertGreater(1.0 + 7.0 * k0, 0.2, "Relaxed S-jog seam must not fold a 7 m right carriageway")
+
+    def test_hdlm_junction_continuity_orientations_and_multilane(self):
+        import xml.etree.ElementTree as ET
+        import carla
+
+        # Build a synthetic HERE HDLM OSM with:
+        #  - Bidirectional corridor A (Southbound +1 and Northbound -1, width 3.2 m)
+        #  - Tight curved left-turn junction connector B from A(-1 end -> B-1 start, 21 deg chord deflection)
+        #  - Curved right-turn junction connector C from A(+1 start -> C-1 start, opposite road orientation)
+        #  - Straight-through junction connector D from A(-1 end -> D-1 start) so A's end is a real junction
+        #  - Outgoing narrow 2.0 m corridor E receiving B(-1 end -> E-1 start)
+        lat0, lon0 = 52.5170, 13.3880
+        m_lat = 111320.0
+        m_lon = 111320.0 * math.cos(math.radians(lat0))
+
+        nodes_xml = []
+        nid_map = {}
+        next_nid = 1
+
+        def add_node(x, y):
+            nonlocal next_nid
+            key = (round(x, 4), round(y, 4))
+            if key in nid_map:
+                return nid_map[key]
+            nid = next_nid
+            next_nid += 1
+            nid_map[key] = nid
+            lat = lat0 + y / m_lat
+            lon = lon0 + x / m_lon
+            nodes_xml.append(f'  <node id="{nid}" lat="{lat:.8f}" lon="{lon:.8f}"/>')
+            return nid
+
+        ways_xml = []
+        next_wid = 100
+
+        def add_way(pts, tags):
+            nonlocal next_wid
+            wid = next_wid
+            next_wid += 1
+            nds = "".join(f'<nd ref="{add_node(x, y)}"/>' for x, y in pts)
+            tgs = "".join(f'<tag k="{k}" v="{v}"/>' for k, v in tags.items())
+            ways_xml.append(f'  <way id="{wid}">{nds}{tgs}</way>')
+            return wid
+
+        # Corridor A: y from 0 to 20 along +Y; ref = x=0; left (+1 bwd) x in [-3.2, 0]; right (-1 fwd) x in [0, 3.2]
+        add_way([(-3.2, 0.0), (-3.2, 20.0)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "1"})
+        add_way([(0.0, 0.0), (0.0, 20.0)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "2"})
+        add_way([(3.2, 0.0), (3.2, 20.0)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "3"})
+        add_way([(0.0, 0.0), (0.0, 20.0)], {"highway": "lane_group", "lane_group_id": "100"})
+
+        # Outgoing straight corridor F: y from 32 to 52, width 3.2 m (right lane x in [0, 3.2])
+        add_way([(0.0, 32.0), (0.0, 52.0)], {"barrier": "lane_divider", "lane_group_id": "400", "boundary:index": "1"})
+        add_way([(3.2, 32.0), (3.2, 52.0)], {"barrier": "lane_divider", "lane_group_id": "400", "boundary:index": "2"})
+        add_way([(1.6, 32.0), (1.6, 52.0)], {"highway": "lane_group", "lane_group_id": "400"})
+        w_f_l1 = add_way([(1.6, 32.0), (1.6, 52.0)], {
+            "highway": "lane", "lane_group_id": "400", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+        })
+
+        # Outgoing narrow Westbound corridor E (width 2.0 m): x from -6 to -26, ref y=26 -> lane y in [26, 28]
+        # Heading West (-X): left is -Y (y=26), right is +Y (y=28)
+        add_way([(-6.0, 26.0), (-26.0, 26.0)], {"barrier": "lane_divider", "lane_group_id": "500", "boundary:index": "1"})
+        add_way([(-6.0, 28.0), (-26.0, 28.0)], {"barrier": "lane_divider", "lane_group_id": "500", "boundary:index": "2"})
+        add_way([(-6.0, 27.0), (-26.0, 27.0)], {"highway": "lane_group", "lane_group_id": "500"})
+        w_e_l1 = add_way([(-6.0, 27.0), (-26.0, 27.0)], {
+            "highway": "lane", "lane_group_id": "500", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+        })
+
+        # Tight left-turn connector B from A(-1 end, x=0..3.2, y=20) to E(-1 start, x=-6, y=26..28)
+        # 3 coarse steps (30 deg each -> 15 deg first-chord deflection, matching Case 2's fold trigger!)
+        b_ref = [(-6.0 + 6.0 * math.cos(math.radians(a)), 20.0 + 6.0 * math.sin(math.radians(a))) for a in (0, 30, 60, 90)]
+        b_out = [
+            (-6.0 + (6.0 + 3.2 - 1.2 * (k / 3.0)) * math.cos(math.radians(a)),
+             20.0 + (6.0 + 3.2 - 1.2 * (k / 3.0)) * math.sin(math.radians(a)))
+            for k, a in enumerate((0, 30, 60, 90))
+        ]
+        b_ctr = [(0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])) for p, q in zip(b_ref, b_out)]
+        add_way(b_ref, {"barrier": "lane_divider", "lane_group_id": "200", "boundary:index": "1"})
+        add_way(b_out, {"barrier": "lane_divider", "lane_group_id": "200", "boundary:index": "2"})
+        add_way(b_ctr, {"highway": "lane_group", "lane_group_id": "200"})
+        w_b_l1 = add_way(b_ctr, {
+            "highway": "lane", "lane_group_id": "200", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+            "lane:successor": str(w_e_l1),
+        })
+
+        # Straight-through connector D from A(-1 end) to F(-1 start)
+        add_way([(0.0, 20.0), (0.0, 32.0)], {"barrier": "lane_divider", "lane_group_id": "300", "boundary:index": "1"})
+        add_way([(3.2, 20.0), (3.2, 32.0)], {"barrier": "lane_divider", "lane_group_id": "300", "boundary:index": "2"})
+        add_way([(1.6, 20.0), (1.6, 32.0)], {"highway": "lane_group", "lane_group_id": "300"})
+        w_d_l1 = add_way([(1.6, 20.0), (1.6, 32.0)], {
+            "highway": "lane", "lane_group_id": "300", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+            "lane:successor": str(w_f_l1),
+        })
+
+        # Curved exit connector C leaving A(+1 start, travelling South -Y at x=0..-3.2, y=0) -> East (+X)
+        c_ref = [(8.0 - 8.0 * math.cos(math.radians(a)), -8.0 * math.sin(math.radians(a))) for a in (0, 30, 60, 90)]
+        c_out = [(8.0 - 11.2 * math.cos(math.radians(a)), -11.2 * math.sin(math.radians(a))) for a in (0, 30, 60, 90)]
+        c_ctr = [(0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])) for p, q in zip(c_ref, c_out)]
+        add_way(c_ref, {"barrier": "lane_divider", "lane_group_id": "600", "boundary:index": "1"})
+        add_way(c_out, {"barrier": "lane_divider", "lane_group_id": "600", "boundary:index": "2"})
+        add_way(c_ctr, {"highway": "lane_group", "lane_group_id": "600"})
+        w_c_l1 = add_way(c_ctr, {
+            "highway": "lane", "lane_group_id": "600", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+        })
+        # Second branch leaving A(+1 start) straight South so A start is also a real junction!
+        add_way([(0.0, 0.0), (0.0, -12.0)], {"barrier": "lane_divider", "lane_group_id": "700", "boundary:index": "1"})
+        add_way([(-3.2, 0.0), (-3.2, -12.0)], {"barrier": "lane_divider", "lane_group_id": "700", "boundary:index": "2"})
+        add_way([(-1.6, 0.0), (-1.6, -12.0)], {"highway": "lane_group", "lane_group_id": "700"})
+        w_g_l1 = add_way([(-1.6, 0.0), (-1.6, -12.0)], {
+            "highway": "lane", "lane_group_id": "700", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "1", "boundary:right": "2",
+        })
+
+        # Now add Corridor A's lanes linking into both junctions!
+        add_way([(-1.6, 0.0), (-1.6, 20.0)], {
+            "highway": "lane", "lane_group_id": "100", "lane:index": "1",
+            "lane:type": "driving", "here:direction": "backward",
+            "boundary:left": "1", "boundary:right": "2",
+            "lane:successor": f"{w_c_l1};{w_g_l1}",
+        })
+        add_way([(1.6, 0.0), (1.6, 20.0)], {
+            "highway": "lane", "lane_group_id": "100", "lane:index": "2",
+            "lane:type": "driving", "here:direction": "forward",
+            "boundary:left": "2", "boundary:right": "3",
+            "lane:successor": f"{w_b_l1};{w_d_l1}",
+        })
+
+        osm_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6">\n' + "\n".join(nodes_xml + ways_xml) + "\n</osm>\n"
+        xodr_xml, stats = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(osm_xml, include_sd_fallback=False)
+        self.assertGreaterEqual(stats["hd_junctions"], 2)
+
+        root = ET.fromstring(xodr_xml)
+        roads = {int(r.get("id")): r for r in root.findall("road")}
+        cmap = carla.Map("SynthJuncTest", xodr_xml)
+
+        # Verify ALL junction incoming and outgoing seams have < 5 mm boundary gap, < 0.05 deg heading diff, and zero folds
+        checked_seams = 0
+        for j in root.findall("junction"):
+            for conn in j.findall("connection"):
+                inc, cr, cp = int(conn.get("incomingRoad")), int(conn.get("connectingRoad")), conn.get("contactPoint")
+                if inc == cr:
+                    continue
+                ra, rb = roads[inc], roads[cr]
+                for ll in conn.findall("laneLink"):
+                    fl, tl = int(ll.get("from")), int(ll.get("to"))
+                    inc_cp = "end" if fl < 0 else "start"
+                    sa = 0.0 if inc_cp == "start" else float(ra.get("length"))
+                    sb = 0.0 if cp == "start" else float(rb.get("length"))
+                    ia, oa, ha, _, _, _ = self._eval_lane_bounds(ra, fl, sa)
+                    ib, ob, hb, _, _, _ = self._eval_lane_bounds(rb, tl, sb)
+                    d_in = math.hypot(ia[0] - ib[0], ia[1] - ib[1])
+                    d_out = math.hypot(oa[0] - ob[0], oa[1] - ob[1])
+                    dh = math.degrees(abs(osm_hdlm_xodr._wrap_angle(ha - hb)))
+                    self.assertLess(d_in, 0.005, f"Inner gap {d_in:.4f}m on R{inc}({fl})->R{cr}({tl})")
+                    self.assertLess(d_out, 0.005, f"Outer gap {d_out:.4f}m on R{inc}({fl})->R{cr}({tl})")
+                    self.assertLess(dh, 0.05, f"Heading jump {dh:.3f}deg on R{inc}({fl})->R{cr}({tl})")
+
+                    # Check zero fold along entire connecting road rb
+                    Lb = float(rb.get("length"))
+                    for k_s in range(21):
+                        _, _, _, _, tob, kb = self._eval_lane_bounds(rb, tl, Lb * (k_s / 20.0))
+                        self.assertGreater(1.0 - tob * kb, 0.1, f"Backwards fold on R{cr}({tl}) at frac={k_s/20.0}")
+
+                    # Check carla.Map center continuity
+                    La = float(ra.get("length"))
+                    wa = cmap.get_waypoint_xodr(inc, fl, 0.01 if inc_cp == "start" else La - 0.01)
+                    wb = cmap.get_waypoint_xodr(cr, tl, 0.01 if cp == "start" else Lb - 0.01)
+                    self.assertIsNotNone(wa)
+                    self.assertIsNotNone(wb)
+                    self.assertLess(wa.transform.location.distance(wb.transform.location), 0.05)
+                    checked_seams += 1
+
+        self.assertGreaterEqual(checked_seams, 4)
+
+    def test_bug6_here_berlin_regression_cases(self):
+        import xml.etree.ElementTree as ET
+        import carla
+
+        bug6_osm = REPO_ROOT / ".idea" / "bug6" / "map.osm"
+        if not bug6_osm.is_file():
+            self.skipTest("Bug 6 HereBerlin map.osm fixture not present")
+
+        xodr_xml, _ = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(bug6_osm)
+        root = ET.fromstring(xodr_xml)
+        roads = {int(r.get("id")): r for r in root.findall("road")}
+        cmap = carla.Map("Bug6Berlin", xodr_xml)
+
+        # Case 1: Road 1 (+1 at start) -> Road 63 (-1 at start)
+        # Case 2: Road 4 (-1 at end) -> Road 40 (-1 at start)
+        for label, (r1, l1, c1), (r2, l2, c2) in [
+            ("Case 1", (1, 1, "start"), (63, -1, "start")),
+            ("Case 2", (4, -1, "end"), (40, -1, "start")),
+        ]:
+            ra, rb = roads[r1], roads[r2]
+            La, Lb = float(ra.get("length")), float(rb.get("length"))
+            sa = 0.0 if c1 == "start" else La
+            sb = 0.0 if c2 == "start" else Lb
+            ia, oa, ha, _, _, _ = self._eval_lane_bounds(ra, l1, sa)
+            ib, ob, hb, _, tob, kb = self._eval_lane_bounds(rb, l2, sb)
+            self.assertLess(math.hypot(ia[0] - ib[0], ia[1] - ib[1]), 0.005, f"{label} inner gap")
+            self.assertLess(math.hypot(oa[0] - ob[0], oa[1] - ob[1]), 0.005, f"{label} outer gap")
+            self.assertLess(math.degrees(abs(osm_hdlm_xodr._wrap_angle(ha - hb))), 0.05, f"{label} heading")
+            # Ensure no backwards fold anywhere along target connecting road
+            for k_s in range(41):
+                _, _, _, _, to_s, k_s_val = self._eval_lane_bounds(rb, l2, Lb * (k_s / 40.0))
+                self.assertGreater(1.0 - to_s * k_s_val, 0.1, f"{label} fold on R{r2} at s={Lb*k_s/40.0:.2f}")
+            # Verify carla.Map lane-center continuity
+            w1 = cmap.get_waypoint_xodr(r1, l1, 0.01 if c1 == "start" else La - 0.01)
+            w2 = cmap.get_waypoint_xodr(r2, l2, 0.01 if c2 == "start" else Lb - 0.01)
+            self.assertLess(w1.transform.location.distance(w2.transform.location), 0.05, f"{label} carla center gap")
+
+
 if __name__ == "__main__":
     unittest.main()

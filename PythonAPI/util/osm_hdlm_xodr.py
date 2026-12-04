@@ -445,7 +445,7 @@ def _point_to_polyline_dist(pt: tuple[float, float], poly: Sequence[tuple[float,
 
 def _clamp_lane_width(raw_w: float | None, lane_type: str) -> float:
     if lane_type in DRIVABLE_HD_LANE_TYPES:
-        default_w, lo, hi = 3.5, 2.2, 5.2
+        default_w, lo, hi = 3.5, 1.8, 5.2
     elif lane_type == "cycling":
         default_w, lo, hi = 1.8, 1.0, 3.0
     else:
@@ -487,12 +487,38 @@ def _measure_lane_widths(
     lane_type: str,
 ) -> tuple[float, float]:
     """Computes (width_start, width_end) between left and right boundary polylines,
-    preserving genuine monotonic HERE merge/diverge tapers and widenings while clamping noisy spikes."""
+    preserving genuine monotonic HERE merge/diverge tapers and exact non-skewed seam
+    widths on curved turns while clamping noisy spikes."""
     if not bnd_left or not bnd_right or len(bnd_left) < 2 or len(bnd_right) < 2:
         w = _clamp_lane_width(None, lane_type)
         return w, w
-    w0 = _point_to_polyline_dist(bnd_left[0], bnd_right)
-    w1 = _point_to_polyline_dist(bnd_left[-1], bnd_right)
+
+    def _seam_width(
+        p_l: tuple[float, float],
+        p_r: tuple[float, float],
+        dir_l: tuple[float, float],
+        poly_r: Sequence[tuple[float, float]],
+    ) -> float:
+        w_proj = _point_to_polyline_dist(p_l, poly_r)
+        dx, dy = p_r[0] - p_l[0], p_r[1] - p_l[1]
+        d_ep = math.hypot(dx, dy)
+        if d_ep < 1e-4:
+            return w_proj
+        ld = math.hypot(dir_l[0], dir_l[1])
+        if ld > 1e-6:
+            # On curved junction turns whose boundary curves inward, projecting p_l onto
+            # poly_r's first chord foreshortens the seam width by cos(deflection). When
+            # the shared seam endpoints are nearly orthogonal to the boundary (not a
+            # heavily skewed diagonal stop bar), the direct endpoint distance is exact.
+            cos_skew = abs((dx * dir_l[0] + dy * dir_l[1]) / (d_ep * ld))
+            if cos_skew <= 0.35 and d_ep <= w_proj * 1.15:
+                return d_ep
+        return w_proj
+
+    d0_l = (bnd_left[1][0] - bnd_left[0][0], bnd_left[1][1] - bnd_left[0][1])
+    d1_l = (bnd_left[-1][0] - bnd_left[-2][0], bnd_left[-1][1] - bnd_left[-2][1])
+    w0 = _seam_width(bnd_left[0], bnd_right[0], d0_l, bnd_right)
+    w1 = _seam_width(bnd_left[-1], bnd_right[-1], d1_l, bnd_right)
     wm_raw = _point_to_polyline_dist(_polyline_arc_midpoint(bnd_left), bnd_right)
 
     is_monotonic = (
@@ -510,7 +536,7 @@ def _measure_lane_widths(
             lane_type in DRIVABLE_HD_LANE_TYPES
             and min(w0, w1) < 2.2
             and abs(w1 - w0) >= 0.40
-            and 0.50 <= max(w0, w1) <= 5.5
+            and 0.50 <= max(w0, w1) <= 8.0
         ):
             return (max(0.05, min(5.2, w0)), max(0.05, min(5.2, w1)))
         if (
@@ -566,14 +592,85 @@ def _split_polyline_at_dist(
     return list(pts), [pts[-2], pts[-1]]
 
 
+def _wrap_angle(a: float) -> float:
+    """Wraps an angle in radians to [-pi, pi]."""
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _planview_end_tangents(
+    pv_xml: Sequence[str],
+    ref_pts: Sequence[tuple[float, float]],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Extracts exact (start_unit_tangent, end_unit_tangent) from fitted <planView> geometry XML."""
+    def _fallback_ends() -> tuple[tuple[float, float], tuple[float, float]]:
+        if len(ref_pts) < 2:
+            return ((1.0, 0.0), (1.0, 0.0))
+        dx0, dy0 = ref_pts[1][0] - ref_pts[0][0], ref_pts[1][1] - ref_pts[0][1]
+        l0 = math.hypot(dx0, dy0)
+        t0 = (dx0 / l0, dy0 / l0) if l0 > 1e-6 else (1.0, 0.0)
+        dx1, dy1 = ref_pts[-1][0] - ref_pts[-2][0], ref_pts[-1][1] - ref_pts[-2][1]
+        l1 = math.hypot(dx1, dy1)
+        t1 = (dx1 / l1, dy1 / l1) if l1 > 1e-6 else t0
+        return (t0, t1)
+
+    if not pv_xml:
+        return _fallback_ends()
+
+    try:
+        g_first = ET.fromstring(pv_xml[0])
+        g_last = ET.fromstring(pv_xml[-1])
+    except Exception:
+        return _fallback_ends()
+
+    def _geom_tangent(g_el: ET.Element, at_end: bool) -> tuple[float, float]:
+        hdg0 = float(g_el.get("hdg", "0.0"))
+        glen = float(g_el.get("length", "0.0"))
+        children = list(g_el)
+        if not children or not at_end:
+            if children and children[0].tag == "paramPoly3" and not at_end:
+                ch = children[0]
+                du = float(ch.get("bU", "1.0"))
+                dv = float(ch.get("bV", "0.0"))
+                h = hdg0 + math.atan2(dv, du)
+                return (math.cos(h), math.sin(h))
+            return (math.cos(hdg0), math.sin(hdg0))
+        ch = children[0]
+        if ch.tag == "line":
+            return (math.cos(hdg0), math.sin(hdg0))
+        if ch.tag == "arc":
+            curv = float(ch.get("curvature", "0.0"))
+            h = hdg0 + curv * glen
+            return (math.cos(h), math.sin(h))
+        if ch.tag == "paramPoly3":
+            bU = float(ch.get("bU", "1.0"))
+            cU = float(ch.get("cU", "0.0"))
+            dU = float(ch.get("dU", "0.0"))
+            bV = float(ch.get("bV", "0.0"))
+            cV = float(ch.get("cV", "0.0"))
+            dV = float(ch.get("dV", "0.0"))
+            pr = ch.get("pRange", "normalized")
+            p = 1.0 if pr == "normalized" else glen
+            du = bU + 2.0 * cU * p + 3.0 * dU * p * p
+            dv = bV + 2.0 * cV * p + 3.0 * dV * p * p
+            h = hdg0 + math.atan2(dv, du)
+            return (math.cos(h), math.sin(h))
+        return (math.cos(hdg0), math.sin(hdg0))
+
+    return (_geom_tangent(g_first, False), _geom_tangent(g_last, True))
+
+
 def _fit_planview_xml(
     pts: Sequence[tuple[float, float]],
     start_tangent: tuple[float, float] | None = None,
     end_tangent: tuple[float, float] | None = None,
+    max_t_left: float = 0.0,
+    max_t_right: float = 0.0,
 ) -> tuple[float, list[str]]:
     """
     Converts an ENU polyline into G1-continuous OpenDRIVE <planView> <geometry> XML strings.
-    Uses <line/> for straight segments and normalized cubic Hermite <paramPoly3> for curved segments.
+    Uses <line/> for straight segments, normalized cubic Hermite <paramPoly3> for smooth curves,
+    and falls back to an exact G1 circular biarc (<arc>) on any segment where cubic Hermite
+    endpoint curvature would otherwise fold an active lane offset curve (1 - t*kappa <= 0.05).
     Optional start_tangent / end_tangent pin endpoint headings for exact G1 seam continuity.
     Returns (total_arc_length, list_of_geometry_xml_strings).
     """
@@ -595,7 +692,56 @@ def _fit_planview_xml(
         )
         return L, [xml]
 
-    # Compute smooth G1 unit tangents at every vertex (weighted Catmull-Rom)
+    # Relax a single short noisy interior vertex right next to a pinned seam endpoint
+    # if it introduces a sharp wrong-sign S-jog (e.g. ~10-20 cm lateral jitter 1 m from a
+    # junction seam that would otherwise force an offset-curve fold), while keeping the
+    # relaxed chord within 0.25 m of the original vertex and preserving endpoints exactly.
+    def _relax_pinned_end_sjog(
+        poly: list[tuple[float, float]],
+        pinned_t: tuple[float, float],
+        at_start: bool,
+    ) -> list[tuple[float, float]]:
+        if len(poly) < 3:
+            return poly
+        p0, p1, p2 = (poly[0], poly[1], poly[2]) if at_start else (poly[-1], poly[-2], poly[-3])
+        c1_dx, c1_dy = p1[0] - p0[0], p1[1] - p0[1]
+        c2_dx, c2_dy = p2[0] - p1[0], p2[1] - p1[1]
+        l1 = math.hypot(c1_dx, c1_dy)
+        l2 = math.hypot(c2_dx, c2_dy)
+        if l1 >= 2.5 or l1 < 1e-4 or l2 < 1e-4:
+            return poly
+        # Outward direction from p0 along road (+s at start, -s at end)
+        tx, ty = (pinned_t[0], pinned_t[1]) if at_start else (-pinned_t[0], -pinned_t[1])
+        h_pin = math.atan2(ty, tx)
+        h_c1 = math.atan2(c1_dy, c1_dx)
+        h_c2 = math.atan2(c2_dy, c2_dx)
+        d1 = _wrap_angle(h_c1 - h_pin)
+        d2 = _wrap_angle(h_c2 - h_c1)
+        # Only relax when p0->p1 jogs OPPOSITE to the ongoing turn p1->p2 by > 2.5 deg
+        if d1 * d2 >= 0.0 or abs(d1) < math.radians(2.5):
+            return poly
+        # Bound both lateral overshoot past the pinned tangent ray (<= 0.25 m) and
+        # perpendicular deviation from the merged chord p0->p2 (<= 0.40 m) so genuine
+        # curved geometry is preserved while noisy seam-adjacent jitter is relaxed.
+        tangent_overshoot = abs(-c1_dx * ty + c1_dy * tx)
+        if tangent_overshoot > 0.25:
+            return poly
+        mdx, mdy = p2[0] - p0[0], p2[1] - p0[1]
+        ml = math.hypot(mdx, mdy)
+        if ml < 1e-4:
+            return poly
+        perp_dev = abs(c1_dx * mdy - c1_dy * mdx) / ml
+        if perp_dev > 0.40:
+            return poly
+        return ([poly[0]] + poly[2:]) if at_start else (poly[:-2] + [poly[-1]])
+
+    if start_tangent is not None and len(clean) >= 3:
+        clean = _relax_pinned_end_sjog(clean, start_tangent, at_start=True)
+    if end_tangent is not None and len(clean) >= 3:
+        clean = _relax_pinned_end_sjog(clean, end_tangent, at_start=False)
+    n = len(clean)
+
+    # Compute smooth G1 unit tangents at every vertex
     seg_dirs: list[tuple[float, float, float]] = []
     for i in range(n - 1):
         dx = clean[i + 1][0] - clean[i][0]
@@ -606,21 +752,56 @@ def _fit_planview_xml(
         else:
             seg_dirs.append((dx / L, dy / L, L))
 
-    tangents: list[tuple[float, float]] = []
-    for i in range(n):
-        if i == 0:
-            tx, ty = start_tangent if start_tangent is not None else (seg_dirs[0][0], seg_dirs[0][1])
-        elif i == n - 1:
-            tx, ty = end_tangent if end_tangent is not None else (seg_dirs[-1][0], seg_dirs[-1][1])
+    tangents: list[tuple[float, float]] = [(1.0, 0.0)] * n
+    for i in range(1, n - 1):
+        tx = seg_dirs[i - 1][0] + seg_dirs[i][0]
+        ty = seg_dirs[i - 1][1] + seg_dirs[i][1]
+        tlen = math.hypot(tx, ty)
+        if tlen < 1e-5:
+            tangents[i] = (seg_dirs[i][0], seg_dirs[i][1])
         else:
-            tx = seg_dirs[i - 1][0] + seg_dirs[i][0]
-            ty = seg_dirs[i - 1][1] + seg_dirs[i][1]
-            tlen = math.hypot(tx, ty)
-            if tlen < 1e-5:
-                tx, ty = seg_dirs[i][0], seg_dirs[i][1]
-            else:
-                tx, ty = tx / tlen, ty / tlen
-        tangents.append((tx, ty))
+            tangents[i] = (tx / tlen, ty / tlen)
+
+    # Endpoints: use pinned seam tangent if provided; otherwise for curved polylines (n >= 3),
+    # reflect the adjacent interior tangent across the end chord (exact circular-arc natural
+    # tangent) instead of using the raw chord direction, which forces a wrong-sign inflection.
+    if start_tangent is not None:
+        tangents[0] = start_tangent
+    elif n >= 3:
+        ch0 = math.atan2(seg_dirs[0][1], seg_dirs[0][0])
+        h1 = math.atan2(tangents[1][1], tangents[1][0])
+        d1 = _wrap_angle(h1 - ch0)
+        if abs(d1) <= math.radians(65.0):
+            h0 = ch0 - d1
+            tangents[0] = (math.cos(h0), math.sin(h0))
+        else:
+            tangents[0] = (seg_dirs[0][0], seg_dirs[0][1])
+    else:
+        tangents[0] = (seg_dirs[0][0], seg_dirs[0][1])
+
+    if end_tangent is not None:
+        tangents[n - 1] = end_tangent
+    elif n >= 3:
+        ch_last = math.atan2(seg_dirs[-1][1], seg_dirs[-1][0])
+        h_prev = math.atan2(tangents[n - 2][1], tangents[n - 2][0])
+        dp = _wrap_angle(ch_last - h_prev)
+        if abs(dp) <= math.radians(65.0):
+            h_end = ch_last + dp
+            tangents[n - 1] = (math.cos(h_end), math.sin(h_end))
+        else:
+            tangents[n - 1] = (seg_dirs[-1][0], seg_dirs[-1][1])
+    else:
+        tangents[n - 1] = (seg_dirs[-1][0], seg_dirs[-1][1])
+
+    check_folds = (max_t_left > 0.0) or (max_t_right > 0.0)
+
+    def _min_offset_factor_for_kappa(kappa: float) -> float:
+        f = 1.0
+        if max_t_left > 0.0:
+            f = min(f, 1.0 - max_t_left * kappa)
+        if max_t_right > 0.0:
+            f = min(f, 1.0 + max_t_right * kappa)
+        return f
 
     geom_xml: list[str] = []
     s_cum = 0.0
@@ -640,17 +821,13 @@ def _fit_planview_xml(
         hdg1 = math.atan2(ty1, tx1)
         chord_hdg = math.atan2(dy, dx)
 
-        # Wrap angle difference to [-pi, pi]
-        def _wrap(a: float) -> float:
-            return (a + math.pi) % (2.0 * math.pi) - math.pi
+        d_start = abs(_wrap_angle(hdg0 - chord_hdg))
+        d_end = abs(_wrap_angle(hdg1 - chord_hdg))
 
-        d_start = abs(_wrap(hdg0 - chord_hdg))
-        d_end = abs(_wrap(hdg1 - chord_hdg))
-
-        # Truly collinear (< 0.03 deg = < 5 mm at 10 m offset) or sharp corner (> 60 deg kink):
+        # Truly collinear (< 0.03 deg = < 5 mm at 10 m offset) or extreme corner (> 72 deg kink):
         # emit <line/>. Keeping the straightness threshold tight (0.0005 rad instead of 0.015 rad)
         # prevents discarding pinned G1 seam tangents and eliminates wedge cracks across lanes/sidewalks.
-        if (d_start < 0.0005 and d_end < 0.0005) or d_start > 1.05 or d_end > 1.05:
+        if (d_start < 0.0005 and d_end < 0.0005) or d_start > 1.25 or d_end > 1.25:
             geom_xml.append(
                 f'            <geometry s="{s_cum:.6f}" x="{x0:.6f}" y="{y0:.6f}" '
                 f'hdg="{chord_hdg:.8f}" length="{chord:.6f}"><line /></geometry>'
@@ -664,8 +841,9 @@ def _fit_planview_xml(
         u1 = dx * cos0 + dy * sin0
         v1 = -dx * sin0 + dy * cos0
 
-        d_hdg = _wrap(hdg1 - hdg0)
-        t_scale = chord
+        d_hdg = _wrap_angle(hdg1 - hdg0)
+        # Circular-arc optimal Hermite speed matches exact circular curvature to < 0.5% up to 60 deg
+        t_scale = (2.0 * chord) / max(1.0 + math.cos(0.5 * d_hdg), 0.5)
         tu1 = t_scale * math.cos(d_hdg)
         tv1 = t_scale * math.sin(d_hdg)
 
@@ -676,6 +854,73 @@ def _fit_planview_xml(
         bV = 0.0
         cV = 3.0 * v1 - tv1
         dV = -2.0 * v1 + tv1
+
+        # Check whether cubic Hermite endpoint curvature would fold an active lane offset curve.
+        # If so, test an exact G1 equal-chord circular biarc (<arc>) which shares identical
+        # endpoints & tangents with constant curvature per half-segment (no cubic endpoint spike).
+        use_biarc = False
+        biarc_elems: list[tuple[float, float, float, float, float | None]] = []
+        if check_folds:
+            min_f_hermite = 1.0
+            for p_chk in (0.0, 0.25, 0.5, 0.75, 1.0):
+                du = bU + 2.0 * cU * p_chk + 3.0 * dU * p_chk * p_chk
+                dv = 2.0 * cV * p_chk + 3.0 * dV * p_chk * p_chk
+                ddu = 2.0 * cU + 6.0 * dU * p_chk
+                ddv = 2.0 * cV + 6.0 * dV * p_chk
+                spd = math.hypot(du, dv)
+                k_chk = (du * ddv - dv * ddu) / (spd * spd * spd) if spd > 1e-9 else 0.0
+                min_f_hermite = min(min_f_hermite, _min_offset_factor_for_kappa(k_chk))
+
+            if min_f_hermite <= 0.05:
+                alpha = _wrap_angle(chord_hdg - hdg0)
+                beta = _wrap_angle(hdg1 - chord_hdg)
+                min_f_biarc = 1.0
+                if abs(alpha - beta) < 1e-4:
+                    theta = alpha + beta
+                    if abs(theta) < 1e-5:
+                        biarc_elems.append((x0, y0, chord_hdg, chord, None))
+                    else:
+                        k_a = 2.0 * math.sin(0.5 * theta) / chord
+                        alen = theta / k_a
+                        biarc_elems.append((x0, y0, hdg0, alen, k_a))
+                        min_f_biarc = min(min_f_biarc, _min_offset_factor_for_kappa(k_a))
+                else:
+                    phi = 0.25 * (alpha + beta)
+                    c_phi = math.cos(phi)
+                    if abs(c_phi) >= 0.2:
+                        L_half = chord / (2.0 * c_phi)
+                        ang1 = chord_hdg - phi
+                        jx = x0 + L_half * math.cos(ang1)
+                        jy = y0 + L_half * math.sin(ang1)
+                        hdg_j = _wrap_angle(2.0 * ang1 - hdg0)
+                        dth1 = _wrap_angle(hdg_j - hdg0)
+                        dth2 = _wrap_angle(hdg1 - hdg_j)
+                        for sx, sy, sh, dth in ((x0, y0, hdg0, dth1), (jx, jy, hdg_j, dth2)):
+                            if abs(dth) < 1e-5:
+                                biarc_elems.append((sx, sy, sh, L_half, None))
+                            else:
+                                k_a = 2.0 * math.sin(0.5 * dth) / L_half
+                                alen = dth / k_a
+                                biarc_elems.append((sx, sy, sh, alen, k_a))
+                                min_f_biarc = min(min_f_biarc, _min_offset_factor_for_kappa(k_a))
+                if biarc_elems and min_f_biarc > min_f_hermite + 0.02:
+                    use_biarc = True
+
+        if use_biarc:
+            for sx, sy, sh, elen, curv in biarc_elems:
+                if curv is None:
+                    geom_xml.append(
+                        f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                        f'hdg="{sh:.8f}" length="{elen:.6f}"><line /></geometry>'
+                    )
+                else:
+                    geom_xml.append(
+                        f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                        f'hdg="{sh:.8f}" length="{elen:.6f}">'
+                        f'<arc curvature="{curv:.10f}" /></geometry>'
+                    )
+                s_cum += elen
+            continue
 
         # Accurate arc length via 4-point Gauss-Legendre quadrature
         arc_len = 0.0
@@ -1626,8 +1871,15 @@ def convert_hdlm_osm_to_xodr(
             for ln in right_lanes:
                 ln.width_start, ln.width_end = ln.width_end, ln.width_start
 
-        # Fit planView XML
-        road_len, pv_xml = _fit_planview_xml(ref_pts)
+        # Fit planView XML (passing active lateral lane extents so fold-prone cubic
+        # segments automatically use a curvature-minimizing G1 biarc)
+        init_max_t_left = sum(max(ln.width_start, ln.width_end) for ln in left_lanes if ln.odr_type != "sidewalk")
+        init_max_t_right = sum(max(ln.width_start, ln.width_end) for ln in right_lanes if ln.odr_type != "sidewalk")
+        road_len, pv_xml = _fit_planview_xml(
+            ref_pts,
+            max_t_left=init_max_t_left,
+            max_t_right=init_max_t_right,
+        )
         if road_len < 0.30 or not pv_xml:
             skipped_degenerate += 1
             continue
@@ -2139,32 +2391,43 @@ def convert_hdlm_osm_to_xodr(
                     continue
 
                 # Determine full-width start/end widths from linked incoming/outgoing lanes
+                linked_in_lane: tuple[int, str, int] | None = None
+                linked_out_lane: tuple[int, str, int] | None = None
+                for src_rid, src_contact in end_incoming.get((rid, entry_contact), ()):
+                    for sl, dl in lane_links_dir.get((src_rid, src_contact, rid, entry_contact), ()):
+                        if dl == ln.odr_lane_id:
+                            linked_in_lane = (src_rid, src_contact, sl)
+                            break
+                    if linked_in_lane is not None:
+                        break
+                for dst_rid, dst_contact in end_outgoing.get((rid, exit_contact), ()):
+                    for sl, dl in lane_links_dir.get((rid, exit_contact, dst_rid, dst_contact), ()):
+                        if sl == ln.odr_lane_id:
+                            linked_out_lane = (dst_rid, dst_contact, dl)
+                            break
+                    if linked_out_lane is not None:
+                        break
+
                 if pinched_merge:
-                    new_w_entry = max(2.2, min(5.2, w_entry))
-                    tgt_w: float | None = None
-                    for dst_rid, dst_contact in end_outgoing.get((rid, exit_contact), ()):
-                        for sl, dl in lane_links_dir.get((rid, exit_contact, dst_rid, dst_contact), ()):
-                            if sl == ln.odr_lane_id:
-                                cand_w = _lane_width_at_end(dst_rid, dl, dst_contact)
-                                if cand_w is not None and cand_w >= 1.80:
-                                    tgt_w = cand_w
-                                    break
-                        if tgt_w is not None:
-                            break
-                    new_w_exit = max(2.2, min(5.2, tgt_w if tgt_w is not None else new_w_entry))
+                    new_w_entry = max(1.8, min(5.2, w_entry))
+                    tgt_w = (
+                        _lane_width_at_end(*linked_out_lane)
+                        if linked_out_lane is not None
+                        else None
+                    )
+                    if tgt_w is not None and tgt_w < 1.80:
+                        tgt_w = None
+                    new_w_exit = max(1.8, min(5.2, tgt_w if tgt_w is not None else new_w_entry))
                 else:
-                    new_w_exit = max(2.2, min(5.2, w_exit))
-                    src_w: float | None = None
-                    for src_rid, src_contact in end_incoming.get((rid, entry_contact), ()):
-                        for sl, dl in lane_links_dir.get((src_rid, src_contact, rid, entry_contact), ()):
-                            if dl == ln.odr_lane_id:
-                                cand_w = _lane_width_at_end(src_rid, sl, src_contact)
-                                if cand_w is not None and cand_w >= 1.80:
-                                    src_w = cand_w
-                                    break
-                        if src_w is not None:
-                            break
-                    new_w_entry = max(2.2, min(5.2, src_w if src_w is not None else new_w_exit))
+                    new_w_exit = max(1.8, min(5.2, w_exit))
+                    src_w = (
+                        _lane_width_at_end(*linked_in_lane)
+                        if linked_in_lane is not None
+                        else None
+                    )
+                    if src_w is not None and src_w < 1.80:
+                        src_w = None
+                    new_w_entry = max(1.8, min(5.2, src_w if src_w is not None else new_w_exit))
 
                 # Orient HERE's ground-truth lane centerline in travel direction (entry -> exit)
                 ref_entry = rspec.ref_pts[0] if is_right else rspec.ref_pts[-1]
@@ -2173,7 +2436,56 @@ def convert_hdlm_osm_to_xodr(
                 new_ref_pts = _offset_polyline_left_varying(
                     pts_travel, 0.5 * new_w_entry, 0.5 * new_w_exit
                 )
-                new_len, new_pv = _fit_planview_xml(new_ref_pts)
+
+                # Anchor the decomposed road's reference endpoints to the exact inner boundary
+                # of its linked incoming/outgoing road lane (eliminating offset drift from
+                # centerline chord-normal approximation) when within 1.0 m.
+                def _lane_inner_boundary_pt(q_rid: int, q_contact: str, q_lid: int) -> tuple[float, float] | None:
+                    rq = roads.get(q_rid)
+                    if rq is None or len(rq.ref_pts) < 2:
+                        return None
+                    t_st, t_en = _planview_end_tangents(rq.planview_xml, rq.ref_pts)
+                    p_ref = rq.ref_pts[0] if q_contact == "start" else rq.ref_pts[-1]
+                    tx, ty = t_st if q_contact == "start" else t_en
+                    nx, ny = -ty, tx
+                    t_in = 0.0
+                    side_list = rq.left_lanes if q_lid > 0 else rq.right_lanes
+                    for l_s in side_list:
+                        if abs(l_s.odr_lane_id) < abs(q_lid):
+                            w_s = l_s.width_start if q_contact == "start" else l_s.width_end
+                            t_in += w_s if q_lid > 0 else -w_s
+                    return (p_ref[0] + t_in * nx, p_ref[1] + t_in * ny)
+
+                d0 = (0.0, 0.0)
+                d1 = (0.0, 0.0)
+                if linked_in_lane is not None and new_ref_pts:
+                    p_in = _lane_inner_boundary_pt(*linked_in_lane)
+                    if p_in is not None and math.hypot(p_in[0] - new_ref_pts[0][0], p_in[1] - new_ref_pts[0][1]) <= 1.0:
+                        d0 = (p_in[0] - new_ref_pts[0][0], p_in[1] - new_ref_pts[0][1])
+                if linked_out_lane is not None and new_ref_pts:
+                    p_out = _lane_inner_boundary_pt(*linked_out_lane)
+                    if p_out is not None and math.hypot(p_out[0] - new_ref_pts[-1][0], p_out[1] - new_ref_pts[-1][1]) <= 1.0:
+                        d1 = (p_out[0] - new_ref_pts[-1][0], p_out[1] - new_ref_pts[-1][1])
+                if (abs(d0[0]) + abs(d0[1]) + abs(d1[0]) + abs(d1[1])) > 1e-6 and len(new_ref_pts) >= 2:
+                    cum_d = [0.0]
+                    for k_i in range(1, len(new_ref_pts)):
+                        cum_d.append(cum_d[-1] + math.hypot(
+                            new_ref_pts[k_i][0] - new_ref_pts[k_i - 1][0],
+                            new_ref_pts[k_i][1] - new_ref_pts[k_i - 1][1],
+                        ))
+                    tot_d = max(cum_d[-1], 1e-6)
+                    new_ref_pts = [
+                        (
+                            pt[0] + (1.0 - cd / tot_d) * d0[0] + (cd / tot_d) * d1[0],
+                            pt[1] + (1.0 - cd / tot_d) * d0[1] + (cd / tot_d) * d1[1],
+                        )
+                        for pt, cd in zip(new_ref_pts, cum_d)
+                    ]
+
+                new_len, new_pv = _fit_planview_xml(
+                    new_ref_pts,
+                    max_t_right=max(new_w_entry, new_w_exit),
+                )
                 if new_len < 0.30 or not new_pv:
                     continue
 
@@ -2641,13 +2953,150 @@ def convert_hdlm_osm_to_xodr(
                                 else:
                                     ln.taper_end_len = max(ln.taper_end_len, taper_len)
 
-    # Re-fit planView for any curved corridor road that received a G1 seam tangent pin
+    def _road_active_lateral_extents(rs: _HdRoadSpec) -> tuple[float, float]:
+        ml = sum(max(ln.width_start, ln.width_end) for ln in rs.left_lanes if ln.odr_type != "sidewalk")
+        mr = sum(max(ln.width_start, ln.width_end) for ln in rs.right_lanes if ln.odr_type != "sidewalk")
+        return (ml, mr)
+
+    # Pass 1: Re-fit planView for any corridor road that received a G1 seam tangent pin
     for rid_t, (st_t, en_t) in seam_tangents.items():
         rspec_t = roads[rid_t]
-        new_l, new_pv = _fit_planview_xml(rspec_t.ref_pts, start_tangent=st_t, end_tangent=en_t)
+        ml, mr = _road_active_lateral_extents(rspec_t)
+        new_l, new_pv = _fit_planview_xml(
+            rspec_t.ref_pts,
+            start_tangent=st_t,
+            end_tangent=en_t,
+            max_t_left=ml,
+            max_t_right=mr,
+        )
         if new_l >= 0.30 and new_pv:
             rspec_t.length = new_l
             rspec_t.planview_xml = new_pv
+
+    # Pass 2: G1 Seam-Tangent Alignment for Junction Connecting Roads (Corridor -> Connecting Road)
+    # Every connecting road attached to a corridor road inherits the corridor road's exact fitted
+    # endpoint heading (sign-adjusted for start<->start / end<->end contact), preserving lane
+    # boundary continuity for single-lane, multi-lane, split/merge, and both road orientations
+    # without bending the shared corridor approach.
+    corridor_end_tangents: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
+    for rid_c, rspec_c in roads.items():
+        if rspec_c.junction_id == -1:
+            corridor_end_tangents[rid_c] = _planview_end_tangents(rspec_c.planview_xml, rspec_c.ref_pts)
+
+    junc_seam_tangents: dict[int, list[tuple[float, float] | None]] = {}  # rid -> [start_t, end_t]
+    for rid_j, rj in roads.items():
+        if rj.junction_id == -1 or len(rj.ref_pts) < 2:
+            continue
+        for end_j, link_j in (("start", rj.pred_element), ("end", rj.succ_element)):
+            # Prefer the corridor road in pred_element/succ_element, else any corridor neighbor
+            corr_nb: tuple[int, str] | None = None
+            if link_j and link_j[0] == "road" and link_j[1] in corridor_end_tangents and link_j[2] is not None:
+                corr_nb = (link_j[1], link_j[2])
+            else:
+                for nr, nc in end_neighbors.get((rid_j, end_j), ()):
+                    if nr in corridor_end_tangents:
+                        corr_nb = (nr, nc)
+                        break
+            if corr_nb is None:
+                continue
+            nb_rid, nb_end = corr_nb
+            t_st_nb, t_en_nb = corridor_end_tangents[nb_rid]
+            t_nb = t_st_nb if nb_end == "start" else t_en_nb
+            sign_rel = 1.0 if end_j != nb_end else -1.0
+            target_t = (sign_rel * t_nb[0], sign_rel * t_nb[1])
+
+            tj_chord = (
+                _unit_dir(rj.ref_pts[0], rj.ref_pts[1])
+                if end_j == "start"
+                else _unit_dir(rj.ref_pts[-2], rj.ref_pts[-1])
+            )
+            dot_t = max(-1.0, min(1.0, tj_chord[0] * target_t[0] + tj_chord[1] * target_t[1]))
+            ang_deg = math.degrees(math.acos(dot_t))
+            if ang_deg <= 60.0:
+                slot_j = junc_seam_tangents.setdefault(rid_j, [None, None])
+                slot_j[0 if end_j == "start" else 1] = target_t
+
+    # Pass 3: G1 Seam-Tangent Alignment for Chained Junction <-> Junction Connecting Road Seams
+    junc_pairs_seen: set[tuple[tuple[int, str], tuple[int, str]]] = set()
+    for rid_a, ra in roads.items():
+        if ra.junction_id == -1 or len(ra.ref_pts) < 2:
+            continue
+        for end_a, link_a in (("start", ra.pred_element), ("end", ra.succ_element)):
+            slot_a_idx = 0 if end_a == "start" else 1
+            if rid_a in junc_seam_tangents and junc_seam_tangents[rid_a][slot_a_idx] is not None:
+                continue
+            cand_nb: tuple[int, str] | None = None
+            if link_a and link_a[0] == "road" and link_a[1] in roads and link_a[1] != rid_a and link_a[2] is not None:
+                if roads[link_a[1]].junction_id != -1:
+                    cand_nb = (link_a[1], link_a[2])
+            if cand_nb is None:
+                for nr, nc in end_neighbors.get((rid_a, end_a), ()):
+                    if nr != rid_a and nr in roads and roads[nr].junction_id != -1:
+                        cand_nb = (nr, nc)
+                        break
+            if cand_nb is None:
+                continue
+            rid_b, end_b = cand_nb
+            rb = roads[rid_b]
+            if len(rb.ref_pts) < 2:
+                continue
+            pair_key = (
+                ((rid_a, end_a), (rid_b, end_b))
+                if (rid_a, end_a) < (rid_b, end_b)
+                else ((rid_b, end_b), (rid_a, end_a))
+            )
+            if pair_key in junc_pairs_seen:
+                continue
+            junc_pairs_seen.add(pair_key)
+
+            sign_rel = 1.0 if end_a != end_b else -1.0
+            slot_b_idx = 0 if end_b == "start" else 1
+            tb_pinned = (
+                junc_seam_tangents[rid_b][slot_b_idx]
+                if rid_b in junc_seam_tangents
+                else None
+            )
+            ta_chord = (
+                _unit_dir(ra.ref_pts[0], ra.ref_pts[1])
+                if end_a == "start"
+                else _unit_dir(ra.ref_pts[-2], ra.ref_pts[-1])
+            )
+            if tb_pinned is not None:
+                target_a = (sign_rel * tb_pinned[0], sign_rel * tb_pinned[1])
+                dot_t = max(-1.0, min(1.0, ta_chord[0] * target_a[0] + ta_chord[1] * target_a[1]))
+                if math.degrees(math.acos(dot_t)) <= 60.0:
+                    slot_a = junc_seam_tangents.setdefault(rid_a, [None, None])
+                    slot_a[slot_a_idx] = target_a
+            else:
+                tb_chord = (
+                    _unit_dir(rb.ref_pts[0], rb.ref_pts[1])
+                    if end_b == "start"
+                    else _unit_dir(rb.ref_pts[-2], rb.ref_pts[-1])
+                )
+                tb_in_a = (sign_rel * tb_chord[0], sign_rel * tb_chord[1])
+                dot_t = max(-1.0, min(1.0, ta_chord[0] * tb_in_a[0] + ta_chord[1] * tb_in_a[1]))
+                ang_deg = math.degrees(math.acos(dot_t))
+                if 0.03 < ang_deg <= 45.0:
+                    avg_a = _unit_dir((0.0, 0.0), (ta_chord[0] + tb_in_a[0], ta_chord[1] + tb_in_a[1]))
+                    slot_a = junc_seam_tangents.setdefault(rid_a, [None, None])
+                    slot_a[slot_a_idx] = avg_a
+                    slot_b = junc_seam_tangents.setdefault(rid_b, [None, None])
+                    slot_b[slot_b_idx] = (sign_rel * avg_a[0], sign_rel * avg_a[1])
+
+    # Re-fit planView for all junction connecting roads that received G1 seam tangent pins
+    for rid_j, (st_j, en_j) in junc_seam_tangents.items():
+        rspec_j = roads[rid_j]
+        ml, mr = _road_active_lateral_extents(rspec_j)
+        new_l, new_pv = _fit_planview_xml(
+            rspec_j.ref_pts,
+            start_tangent=st_j,
+            end_tangent=en_j,
+            max_t_left=ml,
+            max_t_right=mr,
+        )
+        if new_l >= 0.30 and new_pv:
+            rspec_j.length = new_l
+            rspec_j.planview_xml = new_pv
 
     # Suppress any synthetic corridor sidewalk that would overlap another HD road's
     # non-sidewalk lanes (driving, shoulder/tram/median, biking, parking — e.g., back-to-back
