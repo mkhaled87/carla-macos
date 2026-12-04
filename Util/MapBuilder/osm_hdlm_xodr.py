@@ -659,87 +659,171 @@ def _planview_end_tangents(
     return (_geom_tangent(g_first, False), _geom_tangent(g_last, True))
 
 
-def _fit_planview_xml(
-    pts: Sequence[tuple[float, float]],
+def _solve_minimax_biarc(
+    x0: float,
+    y0: float,
+    hdg0: float,
+    x1: float,
+    y1: float,
+    hdg1: float,
+    max_t_left: float = 0.0,
+    max_t_right: float = 0.0,
+) -> tuple[float, list[tuple[float, float, float, float, float | None]]] | None:
+    """
+    Computes an exact G1 circular biarc (or single arc/line) from (x0, y0, hdg0) to
+    (x1, y1, hdg1) that maximizes the minimum offset-curve speed factor
+    min(1 - max_t_left * kappa, 1 + max_t_right * kappa) across both arcs.
+    Returns (min_offset_factor, [(sx, sy, shdg, length, curvature_or_None), ...]) or None.
+    """
+    dx, dy = x1 - x0, y1 - y0
+    chord = math.hypot(dx, dy)
+    if chord < 0.02:
+        return None
+    ch_hdg = math.atan2(dy, dx)
+    alpha = _wrap_angle(ch_hdg - hdg0)
+    beta = _wrap_angle(hdg1 - ch_hdg)
+    theta = alpha + beta
+
+    def _factor(k: float) -> float:
+        f = 1.0
+        if max_t_left > 0.0:
+            f = min(f, 1.0 - max_t_left * k)
+        if max_t_right > 0.0:
+            f = min(f, 1.0 + max_t_right * k)
+        return f
+
+    if abs(alpha - beta) < 1e-4:
+        if abs(theta) < 1e-5:
+            return (1.0, [(x0, y0, ch_hdg, chord, None)])
+        k_a = 2.0 * math.sin(0.5 * theta) / chord
+        alen = theta / k_a
+        if alen < 0.01:
+            return None
+        return (_factor(k_a), [(x0, y0, hdg0, alen, k_a)])
+
+    half_th = 0.5 * theta
+    sin_sum = math.sin(half_th)
+
+    def _eval_omega(omega: float) -> tuple[float, list[tuple[float, float, float, float, float | None]]] | None:
+        if abs(sin_sum) < 1e-5:
+            L1 = L2 = 0.5 * chord
+            ang1 = ch_hdg
+            jx, jy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        else:
+            psi = omega + half_th
+            L1 = chord * math.sin(psi) / sin_sum
+            L2 = -chord * math.sin(omega) / sin_sum
+            if L1 < 0.02 or L2 < 0.02:
+                return None
+            ang1 = ch_hdg + omega
+            jx = x0 + L1 * math.cos(ang1)
+            jy = y0 + L1 * math.sin(ang1)
+        hdg_j = _wrap_angle(2.0 * ang1 - hdg0)
+        dth1 = _wrap_angle(hdg_j - hdg0)
+        dth2 = _wrap_angle(hdg1 - hdg_j)
+        if abs(dth1) > 2.9 or abs(dth2) > 2.9:
+            return None
+        elems: list[tuple[float, float, float, float, float | None]] = []
+        mf = 1.0
+        for sx, sy, sh, dth, ch_l in ((x0, y0, hdg0, dth1, L1), (jx, jy, hdg_j, dth2, L2)):
+            if abs(dth) < 1e-5:
+                elems.append((sx, sy, sh, ch_l, None))
+            else:
+                k_a = 2.0 * math.sin(0.5 * dth) / ch_l
+                alen = dth / k_a
+                if alen < 0.01:
+                    return None
+                elems.append((sx, sy, sh, alen, k_a))
+                mf = min(mf, _factor(k_a))
+        return (mf, elems)
+
+    if abs(half_th) <= 1e-3:
+        return _eval_omega(0.0)
+
+    lo, hi = (min(-half_th, 0.0), max(-half_th, 0.0))
+    span = hi - lo
+    best: tuple[float, list[tuple[float, float, float, float, float | None]]] | None = None
+    best_omega = 0.5 * (lo + hi)
+    n_grid = 25
+    for k_i in range(1, n_grid):
+        om = lo + (k_i / n_grid) * span
+        res = _eval_omega(om)
+        if res is not None and (best is None or res[0] > best[0]):
+            best = res
+            best_omega = om
+
+    # Local ternary refinement around best_omega for near-exact minimax curvature balance
+    if best is not None:
+        r_lo = max(lo + 1e-5 * span, best_omega - span / n_grid)
+        r_hi = min(hi - 1e-5 * span, best_omega + span / n_grid)
+        for _ in range(8):
+            m1 = r_lo + (r_hi - r_lo) / 3.0
+            m2 = r_hi - (r_hi - r_lo) / 3.0
+            v1 = _eval_omega(m1)
+            v2 = _eval_omega(m2)
+            f1 = v1[0] if v1 is not None else -1e9
+            f2 = v2[0] if v2 is not None else -1e9
+            if v1 is not None and f1 > best[0]:
+                best = v1
+            if v2 is not None and f2 > best[0]:
+                best = v2
+            if f1 < f2:
+                r_lo = m1
+            else:
+                r_hi = m2
+    return best
+
+
+def _sample_biarc_points(
+    elems: Sequence[tuple[float, float, float, float, float | None]],
+    fracs: Sequence[float],
+) -> list[tuple[float, float]]:
+    """Samples 2D points along a sequence of line/arc elements at normalized arc-length fractions."""
+    tot = sum(e[3] for e in elems)
+    out: list[tuple[float, float]] = []
+    for fr in fracs:
+        s = fr * tot
+        acc = 0.0
+        for idx_e, (sx, sy, sh, elen, curv) in enumerate(elems):
+            if s <= acc + elen + 1e-9 or idx_e == len(elems) - 1:
+                ds = max(0.0, min(elen, s - acc))
+                if curv is None or abs(curv) < 1e-12:
+                    out.append((sx + ds * math.cos(sh), sy + ds * math.sin(sh)))
+                else:
+                    h1 = sh + curv * ds
+                    out.append((
+                        sx + (math.sin(h1) - math.sin(sh)) / curv,
+                        sy - (math.cos(h1) - math.cos(sh)) / curv,
+                    ))
+                break
+            acc += elen
+    return out
+
+
+def _fit_planview_core(
+    clean: list[tuple[float, float]],
     start_tangent: tuple[float, float] | None = None,
     end_tangent: tuple[float, float] | None = None,
     max_t_left: float = 0.0,
     max_t_right: float = 0.0,
-) -> tuple[float, list[str]]:
-    """
-    Converts an ENU polyline into G1-continuous OpenDRIVE <planView> <geometry> XML strings.
-    Uses <line/> for straight segments, normalized cubic Hermite <paramPoly3> for smooth curves,
-    and falls back to an exact G1 circular biarc (<arc>) on any segment where cubic Hermite
-    endpoint curvature would otherwise fold an active lane offset curve (1 - t*kappa <= 0.05).
-    Optional start_tangent / end_tangent pin endpoint headings for exact G1 seam continuity.
-    Returns (total_arc_length, list_of_geometry_xml_strings).
-    """
-    clean = _dedupe_polyline(pts, eps=0.05)
+) -> tuple[float, list[str], float]:
+    """Core G1 planView fitter on a deduplicated polyline; returns (arc_len, geom_xml, min_offset_factor)."""
     n = len(clean)
     if n < 2:
-        return 0.0, []
+        return 0.0, [], 1.0
 
     if n == 2 and start_tangent is None and end_tangent is None:
         dx = clean[1][0] - clean[0][0]
         dy = clean[1][1] - clean[0][1]
         L = math.hypot(dx, dy)
         if L < 0.05:
-            return 0.0, []
+            return 0.0, [], 1.0
         hdg = math.atan2(dy, dx)
         xml = (
             f'            <geometry s="0.000000" x="{clean[0][0]:.6f}" y="{clean[0][1]:.6f}" '
             f'hdg="{hdg:.8f}" length="{L:.6f}"><line /></geometry>'
         )
-        return L, [xml]
-
-    # Relax a single short noisy interior vertex right next to a pinned seam endpoint
-    # if it introduces a sharp wrong-sign S-jog (e.g. ~10-20 cm lateral jitter 1 m from a
-    # junction seam that would otherwise force an offset-curve fold), while keeping the
-    # relaxed chord within 0.25 m of the original vertex and preserving endpoints exactly.
-    def _relax_pinned_end_sjog(
-        poly: list[tuple[float, float]],
-        pinned_t: tuple[float, float],
-        at_start: bool,
-    ) -> list[tuple[float, float]]:
-        if len(poly) < 3:
-            return poly
-        p0, p1, p2 = (poly[0], poly[1], poly[2]) if at_start else (poly[-1], poly[-2], poly[-3])
-        c1_dx, c1_dy = p1[0] - p0[0], p1[1] - p0[1]
-        c2_dx, c2_dy = p2[0] - p1[0], p2[1] - p1[1]
-        l1 = math.hypot(c1_dx, c1_dy)
-        l2 = math.hypot(c2_dx, c2_dy)
-        if l1 >= 2.5 or l1 < 1e-4 or l2 < 1e-4:
-            return poly
-        # Outward direction from p0 along road (+s at start, -s at end)
-        tx, ty = (pinned_t[0], pinned_t[1]) if at_start else (-pinned_t[0], -pinned_t[1])
-        h_pin = math.atan2(ty, tx)
-        h_c1 = math.atan2(c1_dy, c1_dx)
-        h_c2 = math.atan2(c2_dy, c2_dx)
-        d1 = _wrap_angle(h_c1 - h_pin)
-        d2 = _wrap_angle(h_c2 - h_c1)
-        # Only relax when p0->p1 jogs OPPOSITE to the ongoing turn p1->p2 by > 2.5 deg
-        if d1 * d2 >= 0.0 or abs(d1) < math.radians(2.5):
-            return poly
-        # Bound both lateral overshoot past the pinned tangent ray (<= 0.25 m) and
-        # perpendicular deviation from the merged chord p0->p2 (<= 0.40 m) so genuine
-        # curved geometry is preserved while noisy seam-adjacent jitter is relaxed.
-        tangent_overshoot = abs(-c1_dx * ty + c1_dy * tx)
-        if tangent_overshoot > 0.25:
-            return poly
-        mdx, mdy = p2[0] - p0[0], p2[1] - p0[1]
-        ml = math.hypot(mdx, mdy)
-        if ml < 1e-4:
-            return poly
-        perp_dev = abs(c1_dx * mdy - c1_dy * mdx) / ml
-        if perp_dev > 0.40:
-            return poly
-        return ([poly[0]] + poly[2:]) if at_start else (poly[:-2] + [poly[-1]])
-
-    if start_tangent is not None and len(clean) >= 3:
-        clean = _relax_pinned_end_sjog(clean, start_tangent, at_start=True)
-    if end_tangent is not None and len(clean) >= 3:
-        clean = _relax_pinned_end_sjog(clean, end_tangent, at_start=False)
-    n = len(clean)
+        return L, [xml], 1.0
 
     # Compute smooth G1 unit tangents at every vertex
     seg_dirs: list[tuple[float, float, float]] = []
@@ -805,6 +889,7 @@ def _fit_planview_xml(
 
     geom_xml: list[str] = []
     s_cum = 0.0
+    road_min_factor = 1.0
 
     for i in range(n - 1):
         x0, y0 = clean[i]
@@ -856,10 +941,11 @@ def _fit_planview_xml(
         dV = -2.0 * v1 + tv1
 
         # Check whether cubic Hermite endpoint curvature would fold an active lane offset curve.
-        # If so, test an exact G1 equal-chord circular biarc (<arc>) which shares identical
-        # endpoints & tangents with constant curvature per half-segment (no cubic endpoint spike).
+        # If so, solve an exact minimax-curvature G1 biarc (<arc>) preserving identical
+        # endpoints & tangents with constant curvature per half-segment.
         use_biarc = False
         biarc_elems: list[tuple[float, float, float, float, float | None]] = []
+        seg_min_f = 1.0
         if check_folds:
             min_f_hermite = 1.0
             for p_chk in (0.0, 0.25, 0.5, 0.75, 1.0):
@@ -870,41 +956,18 @@ def _fit_planview_xml(
                 spd = math.hypot(du, dv)
                 k_chk = (du * ddv - dv * ddu) / (spd * spd * spd) if spd > 1e-9 else 0.0
                 min_f_hermite = min(min_f_hermite, _min_offset_factor_for_kappa(k_chk))
+            seg_min_f = min_f_hermite
 
-            if min_f_hermite <= 0.05:
-                alpha = _wrap_angle(chord_hdg - hdg0)
-                beta = _wrap_angle(hdg1 - chord_hdg)
-                min_f_biarc = 1.0
-                if abs(alpha - beta) < 1e-4:
-                    theta = alpha + beta
-                    if abs(theta) < 1e-5:
-                        biarc_elems.append((x0, y0, chord_hdg, chord, None))
-                    else:
-                        k_a = 2.0 * math.sin(0.5 * theta) / chord
-                        alen = theta / k_a
-                        biarc_elems.append((x0, y0, hdg0, alen, k_a))
-                        min_f_biarc = min(min_f_biarc, _min_offset_factor_for_kappa(k_a))
-                else:
-                    phi = 0.25 * (alpha + beta)
-                    c_phi = math.cos(phi)
-                    if abs(c_phi) >= 0.2:
-                        L_half = chord / (2.0 * c_phi)
-                        ang1 = chord_hdg - phi
-                        jx = x0 + L_half * math.cos(ang1)
-                        jy = y0 + L_half * math.sin(ang1)
-                        hdg_j = _wrap_angle(2.0 * ang1 - hdg0)
-                        dth1 = _wrap_angle(hdg_j - hdg0)
-                        dth2 = _wrap_angle(hdg1 - hdg_j)
-                        for sx, sy, sh, dth in ((x0, y0, hdg0, dth1), (jx, jy, hdg_j, dth2)):
-                            if abs(dth) < 1e-5:
-                                biarc_elems.append((sx, sy, sh, L_half, None))
-                            else:
-                                k_a = 2.0 * math.sin(0.5 * dth) / L_half
-                                alen = dth / k_a
-                                biarc_elems.append((sx, sy, sh, alen, k_a))
-                                min_f_biarc = min(min_f_biarc, _min_offset_factor_for_kappa(k_a))
-                if biarc_elems and min_f_biarc > min_f_hermite + 0.02:
+            if min_f_hermite <= 0.10:
+                biarc_res = _solve_minimax_biarc(
+                    x0, y0, hdg0, x1, y1, hdg1, max_t_left=max_t_left, max_t_right=max_t_right
+                )
+                if biarc_res is not None and biarc_res[0] > min_f_hermite + 0.02:
                     use_biarc = True
+                    seg_min_f = biarc_res[0]
+                    biarc_elems = biarc_res[1]
+
+        road_min_factor = min(road_min_factor, seg_min_f)
 
         if use_biarc:
             for sx, sy, sh, elen, curv in biarc_elems:
@@ -939,7 +1002,189 @@ def _fit_planview_xml(
         )
         s_cum += arc_len
 
-    return s_cum, geom_xml
+    return s_cum, geom_xml, road_min_factor
+
+
+def _fit_planview_xml(
+    pts: Sequence[tuple[float, float]],
+    start_tangent: tuple[float, float] | None = None,
+    end_tangent: tuple[float, float] | None = None,
+    max_t_left: float = 0.0,
+    max_t_right: float = 0.0,
+) -> tuple[float, list[str]]:
+    """
+    Converts an ENU polyline into G1-continuous OpenDRIVE <planView> <geometry> XML strings.
+    Uses <line/> for straight segments, normalized cubic Hermite <paramPoly3> for smooth curves,
+    and curvature-safe anti-fold relaxation (minimax G1 <arc> biarc + bounded interior vertex
+    smoothing keeping endpoints and seam tangents exact) whenever an active lane offset curve
+    would otherwise fold and self-intersect (1 - t*kappa <= 0).
+    Returns (total_arc_length, list_of_geometry_xml_strings).
+    """
+    clean = _dedupe_polyline(pts, eps=0.05)
+    if len(clean) < 2:
+        return 0.0, []
+
+    # Relax a single short noisy interior vertex right next to a pinned seam endpoint
+    # if it introduces a sharp wrong-sign S-jog (e.g. ~10-20 cm lateral jitter 1 m from a
+    # junction seam that would otherwise force an offset-curve fold), while preserving endpoints.
+    def _relax_pinned_end_sjog(
+        poly: list[tuple[float, float]],
+        pinned_t: tuple[float, float],
+        at_start: bool,
+    ) -> list[tuple[float, float]]:
+        if len(poly) < 3:
+            return poly
+        p0, p1, p2 = (poly[0], poly[1], poly[2]) if at_start else (poly[-1], poly[-2], poly[-3])
+        c1_dx, c1_dy = p1[0] - p0[0], p1[1] - p0[1]
+        c2_dx, c2_dy = p2[0] - p1[0], p2[1] - p1[1]
+        l1 = math.hypot(c1_dx, c1_dy)
+        l2 = math.hypot(c2_dx, c2_dy)
+        if l1 >= 2.5 or l1 < 1e-4 or l2 < 1e-4:
+            return poly
+        tx, ty = (pinned_t[0], pinned_t[1]) if at_start else (-pinned_t[0], -pinned_t[1])
+        h_pin = math.atan2(ty, tx)
+        h_c1 = math.atan2(c1_dy, c1_dx)
+        h_c2 = math.atan2(c2_dy, c2_dx)
+        d1 = _wrap_angle(h_c1 - h_pin)
+        d2 = _wrap_angle(h_c2 - h_c1)
+        if d1 * d2 >= 0.0 or abs(d1) < math.radians(2.5):
+            return poly
+        tangent_overshoot = abs(-c1_dx * ty + c1_dy * tx)
+        if tangent_overshoot > 0.25:
+            return poly
+        mdx, mdy = p2[0] - p0[0], p2[1] - p0[1]
+        ml = math.hypot(mdx, mdy)
+        if ml < 1e-4:
+            return poly
+        perp_dev = abs(c1_dx * mdy - c1_dy * mdx) / ml
+        if perp_dev > 0.40:
+            return poly
+        return ([poly[0]] + poly[2:]) if at_start else (poly[:-2] + [poly[-1]])
+
+    if start_tangent is not None and len(clean) >= 3:
+        clean = _relax_pinned_end_sjog(clean, start_tangent, at_start=True)
+    if end_tangent is not None and len(clean) >= 3:
+        clean = _relax_pinned_end_sjog(clean, end_tangent, at_start=False)
+
+    # Stage 1: Fit exact OSM vertices untouched
+    best_len, best_pv, best_mf = _fit_planview_core(
+        clean,
+        start_tangent=start_tangent,
+        end_tangent=end_tangent,
+        max_t_left=max_t_left,
+        max_t_right=max_t_right,
+    )
+    if not best_pv or (max_t_left <= 0.0 and max_t_right <= 0.0) or best_mf >= 0.12 or len(clean) < 3:
+        return best_len, best_pv
+
+    # Stage 2: Bounded interior vertex Laplacian smoothing (endpoints & seam tangents stay 100% exact).
+    # Stops on the first iteration achieving min(1 - t*kappa) >= 0.12 to minimize vertex movement.
+    n = len(clean)
+    cur = list(clean)
+    max_local_dev = 0.65
+    for _ in range(14):
+        nxt = [cur[0]]
+        for i in range(1, n - 1):
+            p_prev, p_i, p_next = cur[i - 1], cur[i], cur[i + 1]
+            l1 = math.hypot(p_i[0] - p_prev[0], p_i[1] - p_prev[1])
+            l2 = math.hypot(p_next[0] - p_i[0], p_next[1] - p_i[1])
+            if l1 + l2 < 1e-4:
+                nxt.append(p_i)
+                continue
+            tx = (l2 * p_prev[0] + l1 * p_next[0]) / (l1 + l2)
+            ty = (l2 * p_prev[1] + l1 * p_next[1]) / (l1 + l2)
+            nx = p_i[0] + 0.30 * (tx - p_i[0])
+            ny = p_i[1] + 0.30 * (ty - p_i[1])
+            ox, oy = clean[i]
+            dev = math.hypot(nx - ox, ny - oy)
+            if dev > max_local_dev:
+                sc = max_local_dev / dev
+                nx = ox + (nx - ox) * sc
+                ny = oy + (ny - oy) * sc
+            nxt.append((nx, ny))
+        nxt.append(cur[-1])
+        cur = nxt
+        c_len, c_pv, c_mf = _fit_planview_core(
+            cur,
+            start_tangent=start_tangent,
+            end_tangent=end_tangent,
+            max_t_left=max_t_left,
+            max_t_right=max_t_right,
+        )
+        if c_pv and c_mf > best_mf:
+            best_len, best_pv, best_mf = c_len, c_pv, c_mf
+            if best_mf >= 0.12:
+                return best_len, best_pv
+
+    # Stage 3: Whole-road minimax G1 biarc (and minimal blend toward it) for tight corners where
+    # concentrated apex vertices still fold after local smoothing. Preserves exact endpoints & tangents.
+    t_st_eff, t_en_eff = _planview_end_tangents(best_pv, clean)
+    h0 = (
+        math.atan2(start_tangent[1], start_tangent[0])
+        if start_tangent is not None
+        else math.atan2(t_st_eff[1], t_st_eff[0])
+    )
+    h1 = (
+        math.atan2(end_tangent[1], end_tangent[0])
+        if end_tangent is not None
+        else math.atan2(t_en_eff[1], t_en_eff[0])
+    )
+    biarc_res = _solve_minimax_biarc(
+        clean[0][0],
+        clean[0][1],
+        h0,
+        clean[-1][0],
+        clean[-1][1],
+        h1,
+        max_t_left=max_t_left,
+        max_t_right=max_t_right,
+    )
+    if biarc_res is not None and biarc_res[0] > best_mf + 0.02:
+        b_mf, b_elems = biarc_res
+        cum = [0.0]
+        for i in range(1, n):
+            cum.append(cum[-1] + math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]))
+        tot_c = max(cum[-1], 1e-6)
+        b_pts = _sample_biarc_points(b_elems, [c / tot_c for c in cum])
+        max_dev = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(clean, b_pts))
+        if max_dev <= 2.2:
+            # Prefer the smallest blend lambda toward the biarc that removes the fold
+            for lam in (0.25, 0.50, 0.75):
+                blended = [
+                    ((1.0 - lam) * a[0] + lam * b[0], (1.0 - lam) * a[1] + lam * b[1])
+                    for a, b in zip(clean, b_pts)
+                ]
+                blended[0], blended[-1] = clean[0], clean[-1]
+                c_len, c_pv, c_mf = _fit_planview_core(
+                    blended,
+                    start_tangent=start_tangent,
+                    end_tangent=end_tangent,
+                    max_t_left=max_t_left,
+                    max_t_right=max_t_right,
+                )
+                if c_pv and c_mf > best_mf:
+                    best_len, best_pv, best_mf = c_len, c_pv, c_mf
+                    if best_mf >= 0.12:
+                        return best_len, best_pv
+            if b_mf > best_mf + 0.02:
+                s_cum = 0.0
+                b_xml: list[str] = []
+                for sx, sy, sh, elen, curv in b_elems:
+                    if curv is None:
+                        b_xml.append(
+                            f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                            f'hdg="{sh:.8f}" length="{elen:.6f}"><line /></geometry>'
+                        )
+                    else:
+                        b_xml.append(
+                            f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                            f'hdg="{sh:.8f}" length="{elen:.6f}">'
+                            f'<arc curvature="{curv:.10f}" /></geometry>'
+                        )
+                    s_cum += elen
+                return s_cum, b_xml
+
+    return best_len, best_pv
 
 
 def _project_point_to_polyline_s(

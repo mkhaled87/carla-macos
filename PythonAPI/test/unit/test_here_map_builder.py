@@ -1742,6 +1742,82 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
 
         self.assertGreaterEqual(checked_seams, 4)
 
+    @staticmethod
+    def _poly_is_simple(ring):
+        """Exact O(N^2) self-intersection test for a closed polygon ring (no shapely dependency)."""
+        def _ccw(p1, p2, p3):
+            return (p3[1] - p1[1]) * (p2[0] - p1[0]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
+
+        def _intersect(a, b, c, d):
+            d1, d2 = _ccw(a, c, d), _ccw(b, c, d)
+            d3, d4 = _ccw(a, b, c), _ccw(a, b, d)
+            return (
+                ((d1 > 1e-9 and d2 < -1e-9) or (d1 < -1e-9 and d2 > 1e-9))
+                and ((d3 > 1e-9 and d4 < -1e-9) or (d3 < -1e-9 and d4 > 1e-9))
+            )
+
+        n = len(ring)
+        if n < 4:
+            return True
+        for i in range(n):
+            a, b = ring[i], ring[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                if _intersect(a, b, ring[j], ring[(j + 1) % n]):
+                    return False
+        return True
+
+    @classmethod
+    def _carla_lane_poly_is_valid(cls, cmap, road_el, rid, lid, step=0.1):
+        """Reproduces the follow-up report's CARLA waypoint polygon validity check."""
+        length = float(road_el.get("length"))
+        count = max(2, math.ceil(length / step))
+        left, right = [], []
+        for i in range(count + 1):
+            s = 0.0001 + (length - 0.0002) * i / count
+            wp = cmap.get_waypoint_xodr(rid, lid, s)
+            if wp is None:
+                return False
+            loc = wp.transform.location
+            hdg = math.radians(-wp.transform.rotation.yaw)
+            dx = -math.sin(hdg) * wp.lane_width / 2.0
+            dy = math.cos(hdg) * wp.lane_width / 2.0
+            left.append((loc.x + dx, -loc.y + dy))
+            right.append((loc.x - dx, -loc.y - dy))
+        return cls._poly_is_simple(left + right[::-1])
+
+    def test_fit_planview_tight_apex_relaxes_to_prevent_inner_lane_fold(self):
+        import xml.etree.ElementTree as ET
+
+        # Tight 95 deg left turn (~11.5 m long) whose raw interior vertices concentrate
+        # curvature at the apex to k ≈ +0.38 /m (> 1/3.5 = 0.286 /m), mirroring Road 65.
+        # Endpoints and tangents must stay exact while min(1 - 3.5*k) becomes strictly positive.
+        pts = [
+            (0.0, 0.0), (0.3, -1.8), (0.8, -3.5), (1.7, -4.9),
+            (2.8, -5.8), (4.1, -6.2), (5.6, -6.1), (7.3, -5.8), (9.1, -5.3),
+        ]
+        st_t = (math.cos(math.radians(-84.0)), math.sin(math.radians(-84.0)))
+        en_t = (math.cos(math.radians(16.0)), math.sin(math.radians(16.0)))
+        L, pv = osm_hdlm_xodr._fit_planview_xml(
+            pts, start_tangent=st_t, end_tangent=en_t, max_t_left=3.5, max_t_right=3.5
+        )
+        self.assertGreater(L, 9.0)
+        # Endpoints and seam tangents remain exact
+        t_st, t_en = osm_hdlm_xodr._planview_end_tangents(pv, pts)
+        self.assertAlmostEqual(t_st[0], st_t[0], places=5)
+        self.assertAlmostEqual(t_st[1], st_t[1], places=5)
+        self.assertAlmostEqual(t_en[0], en_t[0], places=5)
+        self.assertAlmostEqual(t_en[1], en_t[1], places=5)
+        # No offset-curve fold on either left (+3.5 m) or right (-3.5 m) lanes
+        for g_str in pv:
+            g_el = ET.fromstring(g_str)
+            gl = float(g_el.get("length"))
+            for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                _, _, _, k = self._eval_geom(g_el, frac * gl)
+                self.assertGreater(1.0 - 3.5 * k, 0.05, f"Left lane folded (k={k:.3f}/m)")
+                self.assertGreater(1.0 + 3.5 * k, 0.05, f"Right lane folded (k={k:.3f}/m)")
+
     def test_bug6_here_berlin_regression_cases(self):
         import xml.etree.ElementTree as ET
         import carla
@@ -1755,8 +1831,7 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
         roads = {int(r.get("id")): r for r in root.findall("road")}
         cmap = carla.Map("Bug6Berlin", xodr_xml)
 
-        # Case 1: Road 1 (+1 at start) -> Road 63 (-1 at start)
-        # Case 2: Road 4 (-1 at end) -> Road 40 (-1 at start)
+        # Original Bug 6 Case 1 & Case 2: junction seam continuity & no backwards fold
         for label, (r1, l1, c1), (r2, l2, c2) in [
             ("Case 1", (1, 1, "start"), (63, -1, "start")),
             ("Case 2", (4, -1, "end"), (40, -1, "start")),
@@ -1770,14 +1845,38 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
             self.assertLess(math.hypot(ia[0] - ib[0], ia[1] - ib[1]), 0.005, f"{label} inner gap")
             self.assertLess(math.hypot(oa[0] - ob[0], oa[1] - ob[1]), 0.005, f"{label} outer gap")
             self.assertLess(math.degrees(abs(osm_hdlm_xodr._wrap_angle(ha - hb))), 0.05, f"{label} heading")
-            # Ensure no backwards fold anywhere along target connecting road
             for k_s in range(41):
                 _, _, _, _, to_s, k_s_val = self._eval_lane_bounds(rb, l2, Lb * (k_s / 40.0))
                 self.assertGreater(1.0 - to_s * k_s_val, 0.1, f"{label} fold on R{r2} at s={Lb*k_s/40.0:.2f}")
-            # Verify carla.Map lane-center continuity
             w1 = cmap.get_waypoint_xodr(r1, l1, 0.01 if c1 == "start" else La - 0.01)
             w2 = cmap.get_waypoint_xodr(r2, l2, 0.01 if c2 == "start" else Lb - 0.01)
             self.assertLess(w1.transform.location.distance(w2.transform.location), 0.05, f"{label} carla center gap")
+
+        # Bug 6 Follow-up: Road 65 (+1, junction connector) and Road 102 (+1, corridor)
+        # must stay fold-free (1 - t*k > 0.05) and produce valid non-self-intersecting
+        # lane polygons in both analytic OpenDRIVE and CARLA 0.1 m waypoint sampling.
+        for rid, lid in ((65, 1), (102, 1)):
+            r = roads[rid]
+            L = float(r.get("length"))
+            cnt = max(2, math.ceil(L / 0.1))
+            a_in, a_out = [], []
+            for k_s in range(cnt + 1):
+                pin, pout, _, _, to_s, k_val = self._eval_lane_bounds(r, lid, L * (k_s / cnt))
+                self.assertGreater(
+                    1.0 - to_s * k_val,
+                    0.05,
+                    f"Road {rid} lane {lid:+d} folded at s={L*k_s/cnt:.2f} (1-t*k={1.0 - to_s*k_val:.3f})",
+                )
+                a_in.append(pin)
+                a_out.append(pout)
+            self.assertTrue(
+                self._poly_is_simple(a_in + a_out[::-1]),
+                f"Road {rid} lane {lid:+d} analytic polygon self-intersects",
+            )
+            self.assertTrue(
+                self._carla_lane_poly_is_valid(cmap, r, rid, lid, step=0.1),
+                f"Road {rid} lane {lid:+d} CARLA waypoint polygon self-intersects",
+            )
 
 
 if __name__ == "__main__":
