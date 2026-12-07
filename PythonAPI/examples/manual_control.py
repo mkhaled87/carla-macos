@@ -32,7 +32,8 @@ Use ARROWS or WASD keys for control.
     R / CTRL + R : record images to disk / record simulation
     CTRL + P     : start replaying last recorded simulation
 
-    F1 / H / ESC : toggle HUD / toggle help / quit
+    F1 / F2 / F3 : toggle HUD / toggle minimap / rotate minimap ([ / ] zoom)
+    H / ESC      : toggle help / quit
 """
 
 # ==============================================================================
@@ -67,9 +68,13 @@ try:
     from pygame.locals import K_DOWN
     from pygame.locals import K_ESCAPE
     from pygame.locals import K_F1
+    from pygame.locals import K_F2
+    from pygame.locals import K_F3
     from pygame.locals import K_LEFT
+    from pygame.locals import K_LEFTBRACKET
     from pygame.locals import K_PERIOD
     from pygame.locals import K_RIGHT
+    from pygame.locals import K_RIGHTBRACKET
     from pygame.locals import K_SLASH
     from pygame.locals import K_SPACE
     from pygame.locals import K_TAB
@@ -418,6 +423,14 @@ class KeyboardControl(object):
                         world.restart()
                 elif event.key == K_F1:
                     world.hud.toggle_info()
+                elif event.key == K_F2:
+                    world.hud.toggle_minimap()
+                elif event.key == K_F3:
+                    world.hud.toggle_minimap_rotation()
+                elif event.key == K_LEFTBRACKET:
+                    world.hud.zoom_minimap(0.8)
+                elif event.key == K_RIGHTBRACKET:
+                    world.hud.zoom_minimap(1.25)
                 elif event.key == K_v and pygame.key.get_mods() & KMOD_SHIFT:
                     world.next_map_layer(reverse=True)
                 elif event.key == K_v:
@@ -689,7 +702,7 @@ class HUD(object):
         mono = default_font if default_font in fonts else fonts[0]
         mono = pygame.font.match_font(mono)
         self._font_mono = pygame.font.Font(mono, 12 if os.name == 'nt' else 14)
-        self._notifications = FadingText(font, (width, 40), (0, height - 40))
+        self._notifications = FadingText(font, (max(200, width - 260), 40), (260, height - 40))
         self.help = HelpText(pygame.font.Font(mono, 16), width, height)
         self.server_fps = 0
         self.frame = 0
@@ -700,6 +713,8 @@ class HUD(object):
 
         self._show_ackermann_info = False
         self._ackermann_control = carla.VehicleAckermannControl()
+        self._minimap = MinimapOverlay(self.dim, self._font_mono)
+        self._show_minimap = True
 
     def on_world_tick(self, timestamp):
         self._server_clock.tick()
@@ -709,6 +724,8 @@ class HUD(object):
 
     def tick(self, world, clock):
         self._notifications.tick(world, clock)
+        if self._show_minimap:
+            self._minimap.tick(world)
         if not self._show_info:
             return
         t = world.player.get_transform()
@@ -784,6 +801,18 @@ class HUD(object):
     def toggle_info(self):
         self._show_info = not self._show_info
 
+    def toggle_minimap(self):
+        self._show_minimap = not self._show_minimap
+        self.notification('Minimap %s' % ('ON' if self._show_minimap else 'OFF'))
+
+    def toggle_minimap_rotation(self):
+        rot = self._minimap.toggle_rotation()
+        self.notification('Minimap: %s' % ('Heading-Up' if rot else 'North-Up'))
+
+    def zoom_minimap(self, factor):
+        scale = self._minimap.adjust_zoom(factor)
+        self.notification('Minimap zoom: %.1fx' % scale)
+
     def notification(self, text, seconds=2.0):
         self._notifications.set_text(text, seconds=seconds)
 
@@ -791,15 +820,17 @@ class HUD(object):
         self._notifications.set_text('Error: %s' % text, (255, 0, 0))
 
     def render(self, display):
+        minimap_margin = (self._minimap.size + 22) if self._show_minimap else 0
         if self._show_info:
-            info_surface = pygame.Surface((220, self.dim[1]))
+            info_h = max(120, self.dim[1] - minimap_margin)
+            info_surface = pygame.Surface((220, info_h))
             info_surface.set_alpha(100)
             display.blit(info_surface, (0, 0))
             v_offset = 4
             bar_h_offset = 100
             bar_width = 106
             for item in self._info_text:
-                if v_offset + 18 > self.dim[1]:
+                if v_offset + 18 > info_h:
                     break
                 if isinstance(item, list):
                     if len(item) > 1:
@@ -825,8 +856,319 @@ class HUD(object):
                     surface = self._font_mono.render(item, True, (255, 255, 255))
                     display.blit(surface, (8, v_offset))
                 v_offset += 18
+        if self._show_minimap:
+            self._minimap.render(display)
         self._notifications.render(display)
         self.help.render(display)
+
+
+# ==============================================================================
+# -- MinimapOverlay ------------------------------------------------------------
+# ==============================================================================
+
+
+class MinimapOverlay(object):
+    """Bottom-left vector OpenDRIVE minimap showing true lanes, sidewalks, bike lanes,
+    crosswalks, road markings, and live ego position/orientation."""
+
+    def __init__(self, screen_dim, font, size=240):
+        self.screen_dim = screen_dim
+        self.size = min(size, max(140, min(screen_dim[0] // 3, screen_dim[1] // 3)))
+        self.pos = (10, screen_dim[1] - self.size - 12)
+        self._font = font
+        self._map_name = None
+        self._cell_m = 60.0
+        # Spatial grids: (gx, gy) -> list of geometry primitives
+        self._sidewalk_polys = collections.defaultdict(list)
+        self._road_polys = collections.defaultdict(list)      # (poly_pts, is_junc)
+        self._bike_polys = collections.defaultdict(list)
+        self._lane_lines = collections.defaultdict(list)      # (pts, color, width)
+        self._crosswalk_polys = collections.defaultdict(list)
+        self._ready = False
+        self._zoom = 1.0  # 1.0 -> 130 m across minimap
+        self._rotate_with_ego = False  # False = North-Up, True = Heading-Up (F3 toggles)
+        self._ego_x = 0.0
+        self._ego_y = 0.0
+        self._ego_yaw = 0.0
+        self._ego_road_label = ''
+        self._other_vehicles = []
+        self._frame_surface = pygame.Surface((self.size, self.size), pygame.SRCALPHA)
+
+    def adjust_zoom(self, factor):
+        self._zoom = max(0.25, min(3.5, self._zoom * factor))
+        return self._zoom
+
+    def toggle_rotation(self):
+        self._rotate_with_ego = not self._rotate_with_ego
+        return self._rotate_with_ego
+
+    def _insert_grid(self, grid, pts, item):
+        if not pts:
+            return
+        c = self._cell_m
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        gx0 = int(math.floor(min(xs) / c))
+        gx1 = int(math.floor(max(xs) / c))
+        gy0 = int(math.floor(min(ys) / c))
+        gy1 = int(math.floor(max(ys) / c))
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid[(gx, gy)].append(item)
+
+    def _build_opendrive_geometry(self, carla_map):
+        import xml.etree.ElementTree as ET
+
+        self._sidewalk_polys.clear()
+        self._road_polys.clear()
+        self._bike_polys.clear()
+        self._lane_lines.clear()
+        self._crosswalk_polys.clear()
+
+        try:
+            xodr_xml = carla_map.to_opendrive()
+            root = ET.fromstring(xodr_xml)
+        except Exception:
+            root = None
+
+        if root is not None:
+            for road in root.findall('road'):
+                rid = int(road.get('id', '0'))
+                rlen = float(road.get('length', '0.0'))
+                if rlen < 0.4:
+                    continue
+                is_junc = road.get('junction', '-1') != '-1'
+                step = 2.5 if rlen <= 40.0 else 4.0
+                n_steps = max(2, int(math.ceil(rlen / step)))
+                lsec = road.find('lanes/laneSection')
+                if lsec is None:
+                    continue
+
+                for side in ('left', 'right'):
+                    side_el = lsec.find(side)
+                    if side_el is None:
+                        continue
+                    lanes_el = side_el.findall('lane')
+                    # Identify outermost active carriageway lane for bright road border
+                    active_ids = [
+                        int(ln.get('id', '0'))
+                        for ln in lanes_el
+                        if ln.get('type', '') in ('driving', 'biking', 'restricted', 'shoulder')
+                    ]
+                    outer_active_id = max(active_ids, key=abs) if active_ids else None
+
+                    for ln in lanes_el:
+                        lid = int(ln.get('id', '0'))
+                        ltype = ln.get('type', '')
+                        if ltype not in ('driving', 'biking', 'sidewalk', 'restricted', 'shoulder'):
+                            continue
+                        left_edge = []
+                        right_edge = []
+                        center_pts = []
+                        for i in range(n_steps + 1):
+                            s_val = min(max(rlen * (i / float(n_steps)), 0.01), max(0.01, rlen - 0.01))
+                            wp = carla_map.get_waypoint_xodr(rid, lid, s_val)
+                            if wp is None or wp.lane_width < 0.15:
+                                continue
+                            loc = wp.transform.location
+                            rad = math.radians(wp.transform.rotation.yaw)
+                            rx, ry = -math.sin(rad), math.cos(rad)
+                            hw = 0.5 * wp.lane_width
+                            left_edge.append((loc.x - hw * rx, loc.y - hw * ry))
+                            right_edge.append((loc.x + hw * rx, loc.y + hw * ry))
+                            center_pts.append((loc.x, loc.y))
+                        if len(left_edge) < 2:
+                            continue
+                        poly = left_edge + list(reversed(right_edge))
+                        if ltype == 'sidewalk':
+                            self._insert_grid(self._sidewalk_polys, poly, poly)
+                        elif ltype == 'biking':
+                            self._insert_grid(self._bike_polys, poly, poly)
+                            self._insert_grid(self._lane_lines, right_edge, (right_edge, (215, 110, 115), 1))
+                        else:
+                            self._insert_grid(self._road_polys, poly, (poly, is_junc))
+                            if lid == outer_active_id and not is_junc:
+                                self._insert_grid(self._lane_lines, right_edge, (right_edge, (185, 200, 218), 2))
+                            elif not is_junc:
+                                self._insert_grid(self._lane_lines, right_edge, (right_edge, (140, 154, 172), 1))
+                            elif ltype == 'driving':
+                                self._insert_grid(self._lane_lines, center_pts, (center_pts, (125, 140, 158), 1))
+
+        # Crosswalks from OpenDRIVE
+        try:
+            cw_locs = carla_map.get_crosswalks()
+            poly_cw = []
+            for loc in cw_locs:
+                pt = (loc.x, loc.y)
+                if poly_cw and math.hypot(pt[0] - poly_cw[0][0], pt[1] - poly_cw[0][1]) < 0.05 and len(poly_cw) >= 3:
+                    self._insert_grid(self._crosswalk_polys, poly_cw, list(poly_cw))
+                    poly_cw = []
+                else:
+                    poly_cw.append(pt)
+        except Exception:
+            pass
+
+        self._map_name = carla_map.name
+        self._ready = True
+
+    def tick(self, world):
+        if world.map is None or world.player is None:
+            return
+        if not self._ready or self._map_name != world.map.name:
+            self._build_opendrive_geometry(world.map)
+        t = world.player.get_transform()
+        self._ego_x = t.location.x
+        self._ego_y = t.location.y
+        self._ego_yaw = t.rotation.yaw
+        wp = world.map.get_waypoint(t.location, project_to_road=True, lane_type=carla.LaneType.Any)
+        if wp is not None:
+            j_str = ' J' if wp.is_junction else ''
+            self._ego_road_label = 'R%d L%+d%s' % (wp.road_id, wp.lane_id, j_str)
+        else:
+            self._ego_road_label = ''
+        others = []
+        for v in world.world.get_actors().filter('vehicle.*'):
+            if v.id != world.player.id:
+                vl = v.get_location()
+                others.append((vl.x, vl.y))
+        self._other_vehicles = others
+
+    def render(self, display):
+        if not self._ready:
+            return
+        sz = self.size
+        half = sz * 0.5
+        frame = self._frame_surface
+        frame.fill((16, 20, 26, 232))
+
+        view_m = 130.0 / self._zoom
+        scale = sz / view_m
+        half_m = view_m * 0.75  # extra margin when rotated
+
+        ex, ey = self._ego_x, self._ego_y
+        if self._rotate_with_ego:
+            # Rotate world so ego yaw points straight UP (-Y on screen)
+            rot_rad = -math.radians(self._ego_yaw) - 0.5 * math.pi
+        else:
+            rot_rad = 0.0
+        cos_r = math.cos(rot_rad)
+        sin_r = math.sin(rot_rad)
+
+        def _w2s(wx, wy):
+            dx = wx - ex
+            dy = wy - ey
+            if rot_rad != 0.0:
+                rx = dx * cos_r - dy * sin_r
+                ry = dx * sin_r + dy * cos_r
+            else:
+                rx, ry = dx, dy
+            return (int(round(half + rx * scale)), int(round(half + ry * scale)))
+
+        c = self._cell_m
+        gx0 = int(math.floor((ex - half_m) / c))
+        gx1 = int(math.floor((ex + half_m) / c))
+        gy0 = int(math.floor((ey - half_m) / c))
+        gy1 = int(math.floor((ey + half_m) / c))
+
+        def _collect(grid):
+            seen = set()
+            out = []
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    for item in grid.get((gx, gy), ()):
+                        iid = id(item)
+                        if iid not in seen:
+                            seen.add(iid)
+                            out.append(item)
+            return out
+
+        # 1. Sidewalks
+        for poly in _collect(self._sidewalk_polys):
+            pts = [_w2s(x, y) for x, y in poly]
+            pygame.draw.polygon(frame, (48, 53, 62, 240), pts)
+
+        # 2. Driving roads (corridors first, junctions on top)
+        roads_vis = _collect(self._road_polys)
+        for poly, is_junc in roads_vis:
+            if not is_junc:
+                pts = [_w2s(x, y) for x, y in poly]
+                pygame.draw.polygon(frame, (86, 98, 114, 245), pts)
+        for poly, is_junc in roads_vis:
+            if is_junc:
+                pts = [_w2s(x, y) for x, y in poly]
+                pygame.draw.polygon(frame, (102, 116, 134, 245), pts)
+
+        # 3. Bike lanes (distinct red-rose OpenDRIVE biking lanes)
+        for poly in _collect(self._bike_polys):
+            pts = [_w2s(x, y) for x, y in poly]
+            pygame.draw.polygon(frame, (175, 68, 74, 245), pts)
+
+        # 4. Crosswalks
+        for poly in _collect(self._crosswalk_polys):
+            pts = [_w2s(x, y) for x, y in poly]
+            pygame.draw.polygon(frame, (215, 222, 232, 200), pts)
+
+        # 5. Road borders & lane dividers
+        for pts_w, col, w_px in _collect(self._lane_lines):
+            pts = [_w2s(x, y) for x, y in pts_w]
+            if len(pts) >= 2:
+                pygame.draw.lines(frame, col, False, pts, w_px)
+
+        # 6. Nearby vehicles
+        for vx, vy in self._other_vehicles:
+            sx, sy = _w2s(vx, vy)
+            if 6 <= sx <= sz - 6 and 6 <= sy <= sz - 6:
+                pygame.draw.circle(frame, (255, 165, 40), (sx, sy), 3)
+
+        # 7. Ego forward heading cone + directional chevron arrow
+        ego_screen_rad = (-0.5 * math.pi) if self._rotate_with_ego else math.radians(self._ego_yaw)
+        fx, fy = math.cos(ego_screen_rad), math.sin(ego_screen_rad)
+        rx_v, ry_v = -fy, fx
+
+        cone_len = 28.0
+        cone_half_w = 14.0
+        cone_pts = [
+            (half, half),
+            (half + fx * cone_len + rx_v * cone_half_w, half + fy * cone_len + ry_v * cone_half_w),
+            (half + fx * cone_len - rx_v * cone_half_w, half + fy * cone_len - ry_v * cone_half_w),
+        ]
+        pygame.draw.polygon(frame, (0, 225, 255, 70), cone_pts)
+
+        arrow_pts = [
+            (half + fx * 11.5, half + fy * 11.5),
+            (half - fx * 7.5 + rx_v * 7.5, half - fy * 7.5 + ry_v * 7.5),
+            (half - fx * 3.5, half - fy * 3.5),
+            (half - fx * 7.5 - rx_v * 7.5, half - fy * 7.5 - ry_v * 7.5),
+        ]
+        pygame.draw.polygon(frame, (0, 230, 255), arrow_pts)
+        pygame.draw.polygon(frame, (255, 255, 255), arrow_pts, 1)
+
+        # 8. Frame border, OpenDRIVE road/lane badge, North indicator, and scale bar
+        pygame.draw.rect(frame, (190, 208, 228, 220), pygame.Rect(0, 0, sz, sz), 2)
+
+        if self._ego_road_label:
+            lbl = self._font.render(self._ego_road_label, True, (235, 242, 250))
+            pygame.draw.rect(frame, (14, 18, 24, 210), pygame.Rect(4, 4, lbl.get_width() + 8, 18))
+            frame.blit(lbl, (8, 5))
+
+        # North badge (rotates around corner or stays at top-right with arrow)
+        n_txt = 'N' if not self._rotate_with_ego else 'N'
+        n_surf = self._font.render(n_txt, True, (255, 95, 85))
+        pygame.draw.rect(frame, (14, 18, 24, 210), pygame.Rect(sz - 22, 4, 18, 18))
+        frame.blit(n_surf, (sz - 17, 5))
+
+        bar_m = 50.0 if view_m >= 100.0 else (25.0 if view_m >= 50.0 else 10.0)
+        bar_px = max(14, int(round(bar_m * scale)))
+        bx1 = sz - 8
+        bx0 = bx1 - bar_px
+        by = sz - 10
+        pygame.draw.line(frame, (230, 238, 246), (bx0, by), (bx1, by), 2)
+        pygame.draw.line(frame, (230, 238, 246), (bx0, by - 3), (bx0, by + 2), 1)
+        pygame.draw.line(frame, (230, 238, 246), (bx1, by - 3), (bx1, by + 2), 1)
+        sc_lbl = self._font.render('%dm' % int(bar_m), True, (230, 238, 246))
+        frame.blit(sc_lbl, (bx0 - 2, by - 17))
+
+        display.blit(frame, self.pos)
 
 
 # ==============================================================================

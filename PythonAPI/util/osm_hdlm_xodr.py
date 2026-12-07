@@ -2126,6 +2126,129 @@ def convert_hdlm_osm_to_xodr(
                             best_name = nm
         return best_name
 
+    # 2b. Recover bare `highway=lane_group` connectors that HERE HDLM exports with 0 child
+    # `highway=lane` ways but whose start/end nodes snap directly onto driving-lane endpoints
+    # on both sides (e.g. Niederwallstraße <-> Leipziger Straße / Spittelmarkt connectors
+    # 49044714997 and 49062217097). Without this recovery, such branching streets terminate in
+    # mid-air with a visible hole and missing topology link.
+    drv_ends_at_node: dict[str, list[tuple[str, list[str], dict[str, str], str]]] = defaultdict(list)
+    drv_starts_at_node: dict[str, list[tuple[str, list[str], dict[str, str], str]]] = defaultdict(list)
+    for lgid_k, l_list in raw_lanes_by_lg.items():
+        for lwid, lnds, ltags in l_list:
+            lt = ltags.get("lane:type", "driving").strip().lower()
+            mv = ltags.get("motor_vehicle", "").strip().lower()
+            bus_acc = ltags.get("bus", "").strip().lower()
+            if lt in DRIVABLE_HD_LANE_TYPES and not (mv == "no" and bus_acc != "yes") and len(lnds) >= 2:
+                drv_starts_at_node[lnds[0]].append((lwid, lnds, ltags, lgid_k))
+                drv_ends_at_node[lnds[-1]].append((lwid, lnds, ltags, lgid_k))
+
+    synthesized_bare_connectors = 0
+    for lgid_b, (lg_wid_b, lg_nds_b, lg_tags_b) in raw_lgs.items():
+        if raw_lanes_by_lg.get(lgid_b) or len(lg_nds_b) < 2:
+            continue
+        pts_b = [proj_enu(*nodes_latlon[r]) for r in lg_nds_b]
+        if _polyline_length(pts_b) < 0.5:
+            continue
+        n0, n1 = lg_nds_b[0], lg_nds_b[-1]
+
+        def _udir(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(dx, dy)
+            return (dx / L, dy / L) if L > 1e-9 else (1.0, 0.0)
+
+        def _score_bare_dir(
+            in_node: str,
+            out_node: str,
+            dir_pts: list[tuple[float, float]],
+        ) -> tuple[float, list[tuple[str, dict[str, str]]], list[str]] | None:
+            in_cands = [x for x in drv_ends_at_node.get(in_node, ()) if x[3] != lgid_b]
+            out_cands = [x for x in drv_starts_at_node.get(out_node, ()) if x[3] != lgid_b]
+            if not in_cands or not out_cands:
+                return None
+            # Find first/last non-degenerate segment directions of bare connector
+            st_dir = _udir(dir_pts[0], dir_pts[1])
+            for k_i in range(1, len(dir_pts)):
+                if math.hypot(dir_pts[k_i][0] - dir_pts[0][0], dir_pts[k_i][1] - dir_pts[0][1]) >= 0.25:
+                    st_dir = _udir(dir_pts[0], dir_pts[k_i])
+                    break
+            en_dir = _udir(dir_pts[-2], dir_pts[-1])
+            for k_i in range(len(dir_pts) - 2, -1, -1):
+                if math.hypot(dir_pts[-1][0] - dir_pts[k_i][0], dir_pts[-1][1] - dir_pts[k_i][1]) >= 0.25:
+                    en_dir = _udir(dir_pts[k_i], dir_pts[-1])
+                    break
+
+            best_in_dot = -2.0
+            aligned_in: list[tuple[str, dict[str, str]]] = []
+            for lwid_i, lnds_i, ltags_i, _ in in_cands:
+                p_prev = proj_enu(*nodes_latlon[lnds_i[-2]])
+                p_end = proj_enu(*nodes_latlon[lnds_i[-1]])
+                d_in = _udir(p_prev, p_end)
+                dot_i = d_in[0] * st_dir[0] + d_in[1] * st_dir[1]
+                if dot_i > best_in_dot:
+                    best_in_dot = dot_i
+                if dot_i > -0.25:
+                    aligned_in.append((lwid_i, ltags_i))
+
+            best_out_dot = -2.0
+            aligned_out: list[str] = []
+            for lwid_o, lnds_o, _ltags_o, _ in out_cands:
+                p_st = proj_enu(*nodes_latlon[lnds_o[0]])
+                p_nxt = proj_enu(*nodes_latlon[lnds_o[1]])
+                d_out = _udir(p_st, p_nxt)
+                dot_o = en_dir[0] * d_out[0] + en_dir[1] * d_out[1]
+                if dot_o > best_out_dot:
+                    best_out_dot = dot_o
+                if dot_o > -0.25:
+                    aligned_out.append(lwid_o)
+
+            if not aligned_in or not aligned_out or best_in_dot <= -0.25 or best_out_dot <= -0.25:
+                return None
+            return (best_in_dot + best_out_dot, aligned_in, aligned_out)
+
+        cand_fwd = _score_bare_dir(n0, n1, pts_b)
+        cand_bwd = _score_bare_dir(n1, n0, list(reversed(pts_b)))
+        chosen_dir: str | None = None
+        chosen_in: list[tuple[str, dict[str, str]]] = []
+        chosen_out: list[str] = []
+        if cand_fwd is not None and (cand_bwd is None or cand_fwd[0] >= cand_bwd[0]):
+            chosen_dir = "forward"
+            chosen_in, chosen_out = cand_fwd[1], cand_fwd[2]
+        elif cand_bwd is not None:
+            chosen_dir = "backward"
+            chosen_in, chosen_out = cand_bwd[1], cand_bwd[2]
+
+        if chosen_dir is None:
+            continue
+
+        synth_lwid = f"{lg_wid_b}_synth_lane_1"
+        synth_nds = list(lg_nds_b) if chosen_dir == "forward" else list(reversed(lg_nds_b))
+        inh_speed = lg_tags_b.get("maxspeed", "")
+        if not inh_speed:
+            for _iw, itags in chosen_in:
+                if itags.get("maxspeed"):
+                    inh_speed = itags["maxspeed"]
+                    break
+        synth_tags: dict[str, str] = {
+            "highway": "lane",
+            "lane:type": "driving",
+            "lane:index": "1",
+            "lane_group_id": lgid_b,
+            "here:direction": chosen_dir,
+            "oneway": "yes",
+            "lane:successor": ";".join(chosen_out),
+            "here:synthesized_bare_connector": "yes",
+        }
+        if inh_speed:
+            synth_tags["maxspeed"] = inh_speed
+        raw_lanes_by_lg[lgid_b].append((synth_lwid, synth_nds, synth_tags))
+        # Wire incoming driving lanes' lane:successor to include this recovered connector
+        for _iw, itags in chosen_in:
+            prev_succ = [s.strip() for s in itags.get("lane:successor", "").split(";") if s.strip()]
+            if synth_lwid not in prev_succ:
+                prev_succ.append(synth_lwid)
+                itags["lane:successor"] = ";".join(prev_succ)
+        synthesized_bare_connectors += 1
+
     # 3. Build _HdRoadSpec for each drivable or car-restricted lane_group
     ODR_CARRIAGEWAY_TYPES = ("driving", "restricted")
     RESTRICTED_MV_VALUES = ("no", "delivery")
@@ -3837,7 +3960,53 @@ def convert_hdlm_osm_to_xodr(
             for m in members:
                 locked_z[m] = avg_z
 
-        # Propagate tiny seam corrections smoothly into interior road points & fit cubic <elevationProfile>
+        # Coplanar 2D tilted-plane elevation fitting per grade-level junction:
+        # Ensures crossing connecting roads inside a sloped intersection (e.g. Mühlendamm /
+        # Gertraudenstraße rising 60 cm across 40 m) share the same smooth 2D surface z(x, y)
+        # instead of differing by 20-25 cm where they cross, while preserving exact seam-locked
+        # Z at every corridor entry/exit endpoint.
+        junc_planes: dict[int, tuple[float, float, float, float, float]] = {}  # jid -> (xm, ym, a, b, c)
+        junc_roads_map: dict[int, list[int]] = defaultdict(list)
+        for rid_j, rs_j in roads.items():
+            if rs_j.junction_id != -1 and len(rs_j.ref_pts) >= 2:
+                junc_roads_map[rs_j.junction_id].append(rid_j)
+
+        for jid_p, jrids in junc_roads_map.items():
+            if len(jrids) < 2:
+                continue
+            # Collect unique seam-locked corner endpoints (deduped within 0.6 m XY)
+            corner_pts: list[tuple[float, float, float]] = []
+            for rid_j in jrids:
+                rs_j = roads[rid_j]
+                for ename, pt_e in (("start", rs_j.ref_pts[0]), ("end", rs_j.ref_pts[-1])):
+                    ze = locked_z[(rid_j, ename)]
+                    if not any(math.hypot(pt_e[0] - cx, pt_e[1] - cy) < 0.6 for cx, cy, _ in corner_pts):
+                        corner_pts.append((pt_e[0], pt_e[1], ze))
+            if len(corner_pts) < 3:
+                continue
+            z_vals_c = [p[2] for p in corner_pts]
+            # Skip grade-separated multi-level junctions (overpass / underpass stacks)
+            if (max(z_vals_c) - min(z_vals_c)) > 2.5:
+                continue
+            xm = sum(p[0] for p in corner_pts) / len(corner_pts)
+            ym = sum(p[1] for p in corner_pts) / len(corner_pts)
+            sxx = sum((p[0] - xm) ** 2 for p in corner_pts)
+            syy = sum((p[1] - ym) ** 2 for p in corner_pts)
+            sxy = sum((p[0] - xm) * (p[1] - ym) for p in corner_pts)
+            sxz = sum((p[0] - xm) * p[2] for p in corner_pts)
+            syz = sum((p[1] - ym) * p[2] for p in corner_pts)
+            sz_sum = sum(p[2] for p in corner_pts)
+            det = sxx * syy - sxy * sxy
+            if det > 1.0:
+                a_pl = (syy * sxz - sxy * syz) / det
+                b_pl = (-sxy * sxz + sxx * syz) / det
+                c_pl = sz_sum / len(corner_pts)
+                # Guard against degenerate near-collinear steep planes (> 12% slope)
+                if math.hypot(a_pl, b_pl) <= 0.12:
+                    junc_planes[jid_p] = (xm, ym, a_pl, b_pl, c_pl)
+
+        # Propagate seam corrections & coplanar junction plane smoothly into interior points
+        # and fit cubic <elevationProfile>
         for rid, rspec in roads.items():
             pts = rspec.ref_pts
             zs = list(rspec.ref_zs)
@@ -3854,15 +4023,72 @@ def convert_hdlm_osm_to_xodr(
             s_vals = [sv * scale_s for sv in cum_s]
             s_vals[-1] = rspec.length
 
-            dz0 = locked_z[(rid, "start")] - zs[0]
-            dz1 = locked_z[(rid, "end")] - zs[-1]
-            for i in range(m):
-                t = s_vals[i] / max(rspec.length, 1e-4)
-                zs[i] += (1.0 - t) * dz0 + t * dz1
-            zs[0] = locked_z[(rid, "start")]
-            zs[-1] = locked_z[(rid, "end")]
-            rspec.ref_zs = zs
-            rspec.elevation_xml = fit_elevation_profile_xml(s_vals, zs, rspec.length, tol_z=0.02)
+            if rspec.junction_id in junc_planes:
+                xm, ym, a_pl, b_pl, c_pl = junc_planes[rspec.junction_id]
+                # Evaluate the 2D junction plane at the road's lateral carriageway centroid
+                # (t_mid = 0.5 * (t_left - t_right)) so wide multi-lane connecting roads
+                # (e.g. 3 lanes = 10.5 m wide) don't carry their outer-edge t=0 elevation
+                # horizontally across a sloped intersection, while res0/res1 keep endpoints
+                # 100% locked to seam-averaged locked_z.
+                ml_c = sum(0.5 * (ln.width_start + ln.width_end) for ln in rspec.left_lanes if ln.odr_type != "sidewalk")
+                mr_c = sum(0.5 * (ln.width_start + ln.width_end) for ln in rspec.right_lanes if ln.odr_type != "sidewalk")
+                t_mid_c = 0.5 * (ml_c - mr_c)
+
+                def _eval_junc_plane(px_i: float, py_i: float, tx_i: float, ty_i: float) -> float:
+                    # Left normal is (-ty, tx)
+                    cx_i = px_i - t_mid_c * ty_i
+                    cy_i = py_i + t_mid_c * tx_i
+                    return a_pl * (cx_i - xm) + b_pl * (cy_i - ym) + c_pl
+
+                def _seg_u(p_a: tuple[float, float], p_b: tuple[float, float]) -> tuple[float, float]:
+                    dx_s, dy_s = p_b[0] - p_a[0], p_b[1] - p_a[1]
+                    l_s = math.hypot(dx_s, dy_s)
+                    return (dx_s / l_s, dy_s / l_s) if l_s > 1e-6 else (1.0, 0.0)
+
+                u_st = _seg_u(pts[0], pts[1])
+                u_en = _seg_u(pts[-2], pts[-1])
+                z_p0 = _eval_junc_plane(pts[0][0], pts[0][1], u_st[0], u_st[1])
+                z_p1 = _eval_junc_plane(pts[-1][0], pts[-1][1], u_en[0], u_en[1])
+                res0 = locked_z[(rid, "start")] - z_p0
+                res1 = locked_z[(rid, "end")] - z_p1
+                # Subdivide long segments to <= 3 m so curved turns follow the 2D tilted plane accurately
+                dense_s: list[float] = []
+                dense_z: list[float] = []
+                for i in range(m - 1):
+                    seg_len = max(s_vals[i + 1] - s_vals[i], 1e-4)
+                    n_sub = max(1, int(math.ceil(seg_len / 3.0)))
+                    ux_i, uy_i = _seg_u(pts[i], pts[i + 1])
+                    for k_sub in range(n_sub):
+                        fr = k_sub / n_sub
+                        px = pts[i][0] + fr * (pts[i + 1][0] - pts[i][0])
+                        py = pts[i][1] + fr * (pts[i + 1][1] - pts[i][1])
+                        sv = s_vals[i] + fr * seg_len
+                        t_r = sv / max(rspec.length, 1e-4)
+                        zv = _eval_junc_plane(px, py, ux_i, uy_i) + (1.0 - t_r) * res0 + t_r * res1
+                        dense_s.append(sv)
+                        dense_z.append(zv)
+                dense_s.append(rspec.length)
+                dense_z.append(locked_z[(rid, "end")])
+                dense_z[0] = locked_z[(rid, "start")]
+                # Update ref_zs at original vertices to match
+                for i in range(m):
+                    ux_i, uy_i = _seg_u(pts[i], pts[i + 1]) if i < m - 1 else u_en
+                    t_r = s_vals[i] / max(rspec.length, 1e-4)
+                    zs[i] = _eval_junc_plane(pts[i][0], pts[i][1], ux_i, uy_i) + (1.0 - t_r) * res0 + t_r * res1
+                zs[0] = locked_z[(rid, "start")]
+                zs[-1] = locked_z[(rid, "end")]
+                rspec.ref_zs = zs
+                rspec.elevation_xml = fit_elevation_profile_xml(dense_s, dense_z, rspec.length, tol_z=0.015)
+            else:
+                dz0 = locked_z[(rid, "start")] - zs[0]
+                dz1 = locked_z[(rid, "end")] - zs[-1]
+                for i in range(m):
+                    t = s_vals[i] / max(rspec.length, 1e-4)
+                    zs[i] += (1.0 - t) * dz0 + t * dz1
+                zs[0] = locked_z[(rid, "start")]
+                zs[-1] = locked_z[(rid, "end")]
+                rspec.ref_zs = zs
+                rspec.elevation_xml = fit_elevation_profile_xml(s_vals, zs, rspec.length, tol_z=0.02)
 
         # Also drape SD fallback roads onto the continuous 3D ground elevation model
         if sd_road_xmls:
@@ -4280,6 +4506,7 @@ def convert_hdlm_osm_to_xodr(
         "partial_boundaries_compiled": partial_boundaries_compiled,
         "junc_pinched_decomposed": junc_pinched_decomposed,
         "corridor_pinched_links_pruned": corridor_pinched_links_pruned,
+        "synthesized_bare_connectors": synthesized_bare_connectors,
         **sd_stats,
     }
     return "\n".join(xml_parts) + "\n", stats

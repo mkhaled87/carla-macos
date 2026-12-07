@@ -76,8 +76,6 @@ CARLA_BUSH_ASSETS = [
 
 CARLA_PLAZA_PLANTERS = [
     "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot02.SM_PlantPot02",
-    "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot04.SM_PlantPot04",
-    "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot06.SM_PlantPot06",
 ]
 
 

@@ -362,7 +362,10 @@ try:
         UtilityItem,
         extract_osm_utilities,
         synthesize_procedural_fire_hydrants,
+        synthesize_procedural_road_details,
         generate_utility_mesh_layers,
+        generate_storm_drain_mesh_layer,
+        generate_road_detail_textures,
         generate_utility_hism_placements,
         generate_utility_obstacle_geometry,
         audit_utility_metrics,
@@ -517,7 +520,10 @@ except ImportError:
         UtilityItem,
         extract_osm_utilities,
         synthesize_procedural_fire_hydrants,
+        synthesize_procedural_road_details,
         generate_utility_mesh_layers,
+        generate_storm_drain_mesh_layer,
+        generate_road_detail_textures,
         generate_utility_hism_placements,
         generate_utility_obstacle_geometry,
         audit_utility_metrics,
@@ -2493,9 +2499,22 @@ def cmd_build(args: argparse.Namespace) -> int:
                     cycleways=cycleways if "cycleways" in locals() and cycleways else None,
                 )
 
-            all_utilities = osm_utils + synth_hydrants
+            no_storm_drains = getattr(args, "no_storm_drains", False) or not osm_util_cfg.get("procedural_storm_drains", True)
+            no_proc_manholes = getattr(args, "no_manholes", False) or not osm_util_cfg.get("procedural_manholes", True)
+            synth_road_details: list[UtilityItem] = []
+            if carla_map is not None and (not no_storm_drains or not no_proc_manholes):
+                synth_road_details = synthesize_procedural_road_details(
+                    carla_map,
+                    existing_utilities=osm_utils,
+                    enable_storm_drains=not no_storm_drains,
+                    enable_manholes=not no_proc_manholes,
+                )
+
+            all_utilities = osm_utils + synth_hydrants + synth_road_details
 
             if all_utilities:
+                detail_textures = generate_road_detail_textures(bundle_dir / "Textures")
+
                 # 1. 3D Surface Mesh for ground covers (circular manholes & underground hydrants)
                 cover_mesh = generate_utility_mesh_layers(all_utilities)
                 if cover_mesh["vertices"]:
@@ -2508,15 +2527,51 @@ def cmd_build(args: argparse.Namespace) -> int:
                         normals=cover_mesh["normals"],
                         uvs=cover_mesh["uvs"],
                     )
-                    layers.append({
+                    cover_layer: dict[str, Any] = {
                         "name": cover_mesh["name"],
                         "mesh_file": cmesh_filename,
                         "semantic_label": cover_mesh["semantic_label"],
-                        "material_preset": cover_mesh["material_preset"],
                         "enable_collision": False,
-                        "z_elevation": 0.012,
-                    })
+                    }
+                    if "manhole" in detail_textures:
+                        cover_layer["material_preset"] = "custom_pbr"
+                        cover_layer["material_params"] = {
+                            "albedo_texture_path": detail_textures["manhole"],
+                            "roughness": 0.55,
+                            "metallic": 0.75,
+                        }
+                    else:
+                        cover_layer["material_preset"] = cover_mesh["material_preset"]
+                    layers.append(cover_layer)
                     walkable_surfaces.append((cover_mesh["vertices"], cover_mesh["triangles"]))
+
+                # 1b. 3D Curb-Side Storm Drain Grates (DIN 4052 slatted cast-iron gutter grates)
+                drain_mesh = generate_storm_drain_mesh_layer(all_utilities)
+                if drain_mesh["vertices"]:
+                    drain_cmesh = "Meshes/osm_storm_drains.cmesh"
+                    write_cmesh_file(
+                        bundle_dir / drain_cmesh,
+                        vertices=drain_mesh["vertices"],
+                        triangles=drain_mesh["triangles"],
+                        normals=drain_mesh["normals"],
+                        uvs=drain_mesh["uvs"],
+                    )
+                    drain_layer: dict[str, Any] = {
+                        "name": drain_mesh["name"],
+                        "mesh_file": drain_cmesh,
+                        "semantic_label": drain_mesh["semantic_label"],
+                        "enable_collision": False,
+                    }
+                    if "storm_drain" in detail_textures:
+                        drain_layer["material_preset"] = "custom_pbr"
+                        drain_layer["material_params"] = {
+                            "albedo_texture_path": detail_textures["storm_drain"],
+                            "roughness": 0.58,
+                            "metallic": 0.72,
+                        }
+                    else:
+                        drain_layer["material_preset"] = "/Game/Carla/Static/GenericMaterials/Metal/M_Metal_Steel.M_Metal_Steel"
+                    layers.append(drain_layer)
 
                 # 2. HISM Placements for standing assets (pillar hydrants, street cabinets)
                 util_hism = generate_utility_hism_placements(all_utilities)
@@ -2538,11 +2593,12 @@ def cmd_build(args: argparse.Namespace) -> int:
                 u_metrics = audit_utility_metrics(all_utilities, cover_mesh)
                 u_counts = u_metrics["counts"]
                 print(
-                    f"[carla-map] Generated {u_counts['total_utilities']} utilities: "
+                    f"[carla-map] Generated {u_counts['total_utilities']} utilities & drainage details: "
                     f"{u_counts['pillar_hydrants']} pillar hydrants, "
                     f"{u_counts['underground_hydrants']} underground hydrants, "
                     f"{u_counts['street_cabinets']} street cabinets, "
-                    f"{u_counts['manhole_covers']} manholes."
+                    f"{u_counts['manhole_covers']} manholes, "
+                    f"{u_counts['storm_drains']} storm drains."
                 )
         except Exception as exc:
             print(f"[carla-map] Warning: Utilities processing notice: {exc}")
@@ -4268,6 +4324,8 @@ def main() -> int:
     p_build.add_argument("--curb-material", help="Material preset or Unreal asset path for sidewalk curbs")
     p_build.add_argument("--no-utilities", action="store_true", help="Disable municipal utilities, fire hydrants, and ground covers")
     p_build.add_argument("--no-procedural-hydrants", action="store_true", help="Disable procedural fire hydrant synthesis along corridors")
+    p_build.add_argument("--no-storm-drains", action="store_true", help="Disable procedural curb-side rain/storm drain grates")
+    p_build.add_argument("--no-manholes", action="store_true", help="Disable procedural cast-iron road manhole covers")
     p_build.add_argument("--hydrant-spacing", type=float, default=120.0, help="Spacing for procedural fire hydrants in meters (default: 120.0)")
     p_build.add_argument("--no-traffic-signs", action="store_true", help="Disable physical StVO speed limit and warning signs")
     p_build.add_argument("--sign-spacing", type=float, default=160.0, help="Spacing for procedural speed limit signs in meters (default: 160.0)")

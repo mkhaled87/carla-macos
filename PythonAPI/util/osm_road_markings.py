@@ -980,6 +980,192 @@ def _build_local_bike_stencil_polygons() -> list[list[tuple[float, float]]]:
     return polys
 
 
+def _build_smooth_junction_z_grid(
+    carla_map: Any,
+    root: ET.Element,
+    smooth_iterations: int = 10,
+) -> dict[tuple[int, int], list[tuple[float, float, float]]]:
+    """
+    Mirrors LibCarla's `MeshFactory::MergeAndSmooth` Laplacian elevation smoothing
+    across multi-road junctions so junction overlays (bike lanes, lane markings)
+    sit flush on the actual rendered road mesh instead of floating on unsmoothed raw Z.
+    """
+    smooth_z_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    roads_by_id: dict[str, ET.Element] = {
+        r.get("id", ""): r for r in root.findall("road") if r.get("id")
+    }
+    junc_conn_list: dict[str, list[str]] = defaultdict(list)
+    for junc in root.findall("junction"):
+        jid = junc.get("id", "")
+        if not jid:
+            continue
+        seen_cr: set[str] = set()
+        for conn in junc.findall("connection"):
+            cr = conn.get("connectingRoad")
+            if cr and cr in roads_by_id and cr not in seen_cr:
+                seen_cr.add(cr)
+                junc_conn_list[jid].append(cr)
+
+    for jid, crids in junc_conn_list.items():
+        if len(crids) < 2:
+            continue
+        j_verts: list[list[Any]] = []
+        z_min_j = 1e9
+        z_max_j = -1e9
+        lane_mesh_idx = 0
+        for crid in crids:
+            road_el = roads_by_id[crid]
+            rid_i = int(crid)
+            rlen = float(road_el.get("length", "0.0"))
+            if rlen < 0.5:
+                continue
+            for ls_el in road_el.findall("./lanes/laneSection"):
+                for ln_el in ls_el.findall("./left/lane") + ls_el.findall("./right/lane"):
+                    if (ln_el.get("type") or "").lower() == "sidewalk":
+                        continue
+                    lid_i = int(ln_el.get("id", "0"))
+                    if lid_i == 0:
+                        continue
+                    n_st = max(2, int(math.ceil(rlen / 2.0)))
+                    lv: list[list[Any]] = []
+                    for si in range(n_st + 1):
+                        sv = min(max(float(si) * (rlen / n_st), 0.002), max(0.002, rlen - 0.002))
+                        wp_s = carla_map.get_waypoint_xodr(rid_i, lid_i, sv)
+                        if wp_s is None or wp_s.lane_width < 0.05:
+                            continue
+                        loc_s = wp_s.transform.location
+                        rad_s = math.radians(wp_s.transform.rotation.yaw)
+                        rx_s, ry_s = -math.sin(rad_s), math.cos(rad_s)
+                        hw_s = 0.5 * float(wp_s.lane_width)
+                        zs_raw = float(loc_s.z)
+                        if zs_raw < z_min_j:
+                            z_min_j = zs_raw
+                        if zs_raw > z_max_j:
+                            z_max_j = zs_raw
+                        is_st = (si == 0 or si == n_st)
+                        lv.append([float(loc_s.x) - hw_s * rx_s, float(loc_s.y) - hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
+                        lv.append([float(loc_s.x) + hw_s * rx_s, float(loc_s.y) + hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
+                    if lv:
+                        j_verts.extend(lv)
+                        lane_mesh_idx += 1
+
+        if len(j_verts) < 6 or (z_max_j - z_min_j) < 0.015:
+            continue
+
+        lgrid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for vi, vv in enumerate(j_verts):
+            lgrid[(int(math.floor(vv[0] / 2.5)), int(math.floor(vv[1] / 2.5)))].append(vi)
+
+        nbr_rows: list[tuple[int, list[tuple[int, float]], float]] = []
+        for vi, vv in enumerate(j_verts):
+            if vv[4]:
+                continue
+            vx, vy, vz, v_lidx, _ = vv
+            gx, gy = int(math.floor(vx / 2.5)), int(math.floor(vy / 2.5))
+            cands: list[tuple[float, int]] = []
+            for ix in range(gx - 2, gx + 3):
+                for iy in range(gy - 2, gy + 3):
+                    for vj in lgrid.get((ix, iy), ()):
+                        if vj == vi:
+                            continue
+                        nv = j_verts[vj]
+                        dx = vx - nv[0]
+                        dy = vy - nv[1]
+                        dz = vz - nv[2]
+                        d2 = dx * dx + dy * dy + dz * dz
+                        if 1e-10 < d2 <= 25.0:
+                            cands.append((d2, vj))
+            if not cands:
+                continue
+            cands.sort(key=lambda x: x[0])
+            w_list: list[tuple[int, float]] = []
+            w_sum = 0.0
+            for d2, vj in cands[:20]:
+                nv = j_verts[vj]
+                w = 1.0 / math.sqrt(d2)
+                if nv[3] == v_lidx:
+                    w *= 2.0
+                    if nv[4]:
+                        w *= 2.0
+                w_list.append((vj, w))
+                w_sum += w
+            if w_sum > 0.0:
+                nbr_rows.append((vi, w_list, 0.5 / w_sum))
+
+        zs_arr = [vv[2] for vv in j_verts]
+        for _ in range(max(1, smooth_iterations)):
+            for vi, w_list, sc in nbr_rows:
+                zi = zs_arr[vi]
+                acc = 0.0
+                for vj, w in w_list:
+                    acc += (zs_arr[vj] - zi) * w
+                zs_arr[vi] = zi + sc * acc
+
+        for vi, vv in enumerate(j_verts):
+            sx, sy = vv[0], vv[1]
+            smooth_z_grid[(int(math.floor(sx / 3.0)), int(math.floor(sy / 3.0)))].append(
+                (sx, sy, zs_arr[vi])
+            )
+
+    return smooth_z_grid
+
+
+def _query_smooth_junction_z(
+    smooth_z_grid: dict[tuple[int, int], list[tuple[float, float, float]]],
+    junc_z_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]],
+    px: float,
+    py: float,
+    base_z: float,
+    max_dz: float = 0.50,
+) -> float:
+    """
+    Evaluates the local smoothed junction asphalt height at (px, py) via tight
+    inverse-distance weighting (avoiding uphill max-Z bias on sloped intersections).
+    """
+    if smooth_z_grid:
+        sgx, sgy = int(math.floor(px / 3.0)), int(math.floor(py / 3.0))
+        for r_lim in (1.1, 2.0):
+            r2_lim = r_lim * r_lim
+            idw_n = 0.0
+            idw_d = 0.0
+            s_max = -1e9
+            for ix in (sgx - 1, sgx, sgx + 1):
+                for iy in (sgy - 1, sgy, sgy + 1):
+                    for sx, sy, sz in smooth_z_grid.get((ix, iy), ()):
+                        if abs(sz - base_z) > max_dz:
+                            continue
+                        d2 = (px - sx) ** 2 + (py - sy) ** 2
+                        if d2 <= r2_lim:
+                            d = math.sqrt(d2)
+                            w = 1.0 / ((d + 0.10) ** 2)
+                            idw_n += w * sz
+                            idw_d += w
+                            if sz > s_max:
+                                s_max = sz
+            if idw_d > 0.0:
+                s_idw = idw_n / idw_d
+                # Keep overlays just above local crossing triangles without uphill floating
+                return min(0.75 * s_idw + 0.25 * s_max, s_idw + 0.015)
+
+    # Flat/unsmoothed fallback: tight local IDW over nearby junction waypoints (no wide uphill max)
+    gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
+    idw_n = 0.0
+    idw_d = 0.0
+    for ix in (gx - 1, gx, gx + 1):
+        for iy in (gy - 1, gy, gy + 1):
+            for jx, jy, jz, _jhw in junc_z_grid.get((ix, iy), ()):
+                if abs(jz - base_z) <= max_dz:
+                    d2 = (px - jx) ** 2 + (py - jy) ** 2
+                    if d2 <= 2.25:  # r = 1.5 m
+                        d = math.sqrt(d2)
+                        w = 1.0 / ((d + 0.15) ** 2)
+                        idw_n += w * jz
+                        idw_d += w
+    if idw_d > 0.0:
+        return idw_n / idw_d
+    return base_z
+
+
 def generate_bike_lanes_meshes(
     carla_map: Any,
     xodr_xml: str,
@@ -1052,10 +1238,9 @@ def generate_bike_lanes_meshes(
     bike_polys = _build_local_bike_stencil_polygons()
     root = ET.fromstring(xodr_xml)
 
-    # Pre-index junction roadway heights so junction bike lanes (Radfurten) never get buried
-    # underneath an overlapping crossing road's asphalt mesh on sloped intersections (typically
-    # 1-6 cm higher at the crossing point). Bounded to |dz| <= 0.50 m so grade-separated
-    # overpasses above a junction are never pulled into the max.
+    # Use CARLA's simulated SmoothJunctions surface so red bike lanes (Radfurten) hug the
+    # actual rendered junction asphalt tightly on sloped intersections (no floating/shadows).
+    smooth_z_grid = _build_smooth_junction_z_grid(carla_map, root, smooth_iterations=10)
     junc_z_grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
     for wp_j in carla_map.generate_waypoints(1.5):
         if wp_j.is_junction:
@@ -1065,16 +1250,8 @@ def generate_bike_lanes_meshes(
                 (jl.x, jl.y, jl.z, jhw)
             )
 
-    def _max_junction_asphalt_z(px: float, py: float, base_z: float) -> float:
-        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
-        best_z = base_z
-        for ix in (gx - 1, gx, gx + 1):
-            for iy in (gy - 1, gy, gy + 1):
-                for jx, jy, jz, jhw in junc_z_grid.get((ix, iy), ()):
-                    if jz > best_z and (jz - base_z) <= 0.50:
-                        if (px - jx) ** 2 + (py - jy) ** 2 <= jhw * jhw:
-                            best_z = jz
-        return best_z
+    def _junction_asphalt_z(px: float, py: float, base_z: float) -> float:
+        return _query_smooth_junction_z(smooth_z_grid, junc_z_grid, px, py, base_z, max_dz=0.50)
 
     corridor_lanes = 0
     total_len_m = 0.0
@@ -1102,7 +1279,7 @@ def generate_bike_lanes_meshes(
                 continue
             lid = int(lane.get("id", "0"))
             n_steps = max(2, int(math.ceil(length / max(step_m, 0.25))))
-            stations: list[tuple[float, float, float, float, float, float]] = []
+            stations_3d: list[tuple[float, float, float, float, float, float, float]] = []
             for i in range(n_steps + 1):
                 s = min(float(i) * (length / n_steps), length)
                 s_q = min(max(s, 0.001), max(0.001, length - 0.001))
@@ -1113,15 +1290,16 @@ def generate_bike_lanes_meshes(
                 rad = math.radians(wp.transform.rotation.yaw)
                 rx, ry = -math.sin(rad), math.cos(rad)
                 hw = max(0.02, 0.5 * wp.lane_width - config.edge_inset_m)
-                z_base = _max_junction_asphalt_z(loc.x, loc.y, loc.z) if is_junction else loc.z
-                stations.append((
-                    loc.x - hw * rx, loc.y - hw * ry,
-                    loc.x + hw * rx, loc.y + hw * ry,
-                    z_base + config.surface_z_offset_m + z_bias,
-                    s,
-                ))
+                lx, ly = loc.x - hw * rx, loc.y - hw * ry
+                rx_p, ry_p = loc.x + hw * rx, loc.y + hw * ry
+                if is_junction:
+                    zl = _junction_asphalt_z(lx, ly, loc.z) + config.surface_z_offset_m + z_bias
+                    zr = _junction_asphalt_z(rx_p, ry_p, loc.z) + config.surface_z_offset_m + z_bias
+                else:
+                    zl = zr = loc.z + config.surface_z_offset_m
+                stations_3d.append((lx, ly, zl, rx_p, ry_p, zr, s))
 
-            if len(stations) < 2:
+            if len(stations_3d) < 2:
                 continue
             if is_junction:
                 junction_lanes += 1
@@ -1129,17 +1307,22 @@ def generate_bike_lanes_meshes(
                 corridor_lanes += 1
             total_len_m += length
 
-            # 1. Simplified shared-vertex tinted surface strip
-            simp = _simplify_ribbon_stations(stations, tol_xy=config.simplify_tol_m)
+            # 1. Shared-vertex tinted surface strip (preserving per-edge Z on sloped junctions)
+            if is_junction:
+                simp_3d = stations_3d
+            else:
+                flat_st = [(lx, ly, rx_p, ry_p, zl, s) for lx, ly, zl, rx_p, ry_p, _zr, s in stations_3d]
+                simp_flat = _simplify_ribbon_stations(flat_st, tol_xy=config.simplify_tol_m)
+                simp_3d = [(lx, ly, z_p, rx_p, ry_p, z_p, s) for lx, ly, rx_p, ry_p, z_p, s in simp_flat]
             base_idx = len(surf_v)
-            for lx, ly, rx_p, ry_p, z_p, _s in simp:
-                surf_v.append((lx, ly, z_p))
-                surf_v.append((rx_p, ry_p, z_p))
+            for lx, ly, zl, rx_p, ry_p, zr, _s in simp_3d:
+                surf_v.append((lx, ly, zl))
+                surf_v.append((rx_p, ry_p, zr))
                 surf_n.append((0.0, 0.0, 1.0))
                 surf_n.append((0.0, 0.0, 1.0))
                 surf_uv.append((lx * 0.25, ly * 0.25))
                 surf_uv.append((rx_p * 0.25, ry_p * 0.25))
-            for i in range(len(simp) - 1):
+            for i in range(len(simp_3d) - 1):
                 i0 = base_idx + 2 * i
                 i1 = base_idx + 2 * i + 1
                 i2 = base_idx + 2 * i + 3
@@ -2492,155 +2675,15 @@ def generate_junction_lane_markings_mesh(
     # Mirror LibCarla's MeshFactory::MergeAndSmooth (resolution=2.0m, r=5.0m,
     # top-20 neighbors, same-lane x2, static-end x2, lambda=0.5) for sloped
     # multi-road junctions (z_span >= 1.5 cm). Flat junctions are skipped in O(1).
-    smooth_z_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
-    if config.smooth_junction_z:
-        roads_by_id: dict[str, ET.Element] = {
-            r.get("id", ""): r for r in root.findall("road")
-        }
-        junc_conn_list: dict[str, list[str]] = defaultdict(list)
-        for junc in root.findall("junction"):
-            jid = junc.get("id", "")
-            if jid not in multi_road_jids:
-                continue
-            for conn in junc.findall("connection"):
-                cr = conn.get("connectingRoad")
-                if cr and cr in roads_by_id:
-                    junc_conn_list[jid].append(cr)
-
-        for jid, crids in junc_conn_list.items():
-            j_verts: list[list[Any]] = []
-            z_min_j = 1e9
-            z_max_j = -1e9
-            lane_mesh_idx = 0
-            for crid in crids:
-                road_el = roads_by_id[crid]
-                rid_i = int(crid)
-                rlen = float(road_el.get("length", "0.0"))
-                if rlen < 0.5:
-                    continue
-                for ls_el in road_el.findall("./lanes/laneSection"):
-                    for ln_el in ls_el.findall("./left/lane") + ls_el.findall("./right/lane"):
-                        if (ln_el.get("type") or "").lower() == "sidewalk":
-                            continue
-                        lid_i = int(ln_el.get("id", "0"))
-                        if lid_i == 0:
-                            continue
-                        n_st = max(2, int(math.ceil(rlen / 2.0)))
-                        lv: list[list[Any]] = []
-                        for si in range(n_st + 1):
-                            sv = min(max(float(si) * (rlen / n_st), 0.002), max(0.002, rlen - 0.002))
-                            wp_s = carla_map.get_waypoint_xodr(rid_i, lid_i, sv)
-                            if wp_s is None or wp_s.lane_width < 0.05:
-                                continue
-                            loc_s = wp_s.transform.location
-                            rad_s = math.radians(wp_s.transform.rotation.yaw)
-                            rx_s, ry_s = -math.sin(rad_s), math.cos(rad_s)
-                            hw_s = 0.5 * float(wp_s.lane_width)
-                            zs_raw = float(loc_s.z)
-                            if zs_raw < z_min_j:
-                                z_min_j = zs_raw
-                            if zs_raw > z_max_j:
-                                z_max_j = zs_raw
-                            is_st = (si == 0 or si == n_st)
-                            lv.append([float(loc_s.x) - hw_s * rx_s, float(loc_s.y) - hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
-                            lv.append([float(loc_s.x) + hw_s * rx_s, float(loc_s.y) + hw_s * ry_s, zs_raw, lane_mesh_idx, is_st])
-                        if lv:
-                            j_verts.extend(lv)
-                            lane_mesh_idx += 1
-
-            # Skip Laplacian solve on essentially flat intersections (< 1.5 cm variation)
-            if len(j_verts) < 6 or (z_max_j - z_min_j) < 0.015:
-                continue
-
-            lgrid: dict[tuple[int, int], list[int]] = defaultdict(list)
-            for vi, vv in enumerate(j_verts):
-                lgrid[(int(math.floor(vv[0] / 2.5)), int(math.floor(vv[1] / 2.5)))].append(vi)
-
-            nbr_rows: list[tuple[int, list[tuple[int, float]], float]] = []
-            for vi, vv in enumerate(j_verts):
-                if vv[4]:
-                    continue
-                vx, vy, vz, v_lidx, _ = vv
-                gx, gy = int(math.floor(vx / 2.5)), int(math.floor(vy / 2.5))
-                cands: list[tuple[float, int]] = []
-                for ix in range(gx - 2, gx + 3):
-                    for iy in range(gy - 2, gy + 3):
-                        for vj in lgrid.get((ix, iy), ()):
-                            if vj == vi:
-                                continue
-                            nv = j_verts[vj]
-                            dx = vx - nv[0]
-                            dy = vy - nv[1]
-                            dz = vz - nv[2]
-                            d2 = dx * dx + dy * dy + dz * dz
-                            if 1e-10 < d2 <= 25.0:
-                                cands.append((d2, vj))
-                if not cands:
-                    continue
-                cands.sort(key=lambda x: x[0])
-                w_list: list[tuple[int, float]] = []
-                w_sum = 0.0
-                for d2, vj in cands[:20]:
-                    nv = j_verts[vj]
-                    w = 1.0 / math.sqrt(d2)
-                    if nv[3] == v_lidx:
-                        w *= 2.0
-                        if nv[4]:
-                            w *= 2.0
-                    w_list.append((vj, w))
-                    w_sum += w
-                if w_sum > 0.0:
-                    nbr_rows.append((vi, w_list, 0.5 / w_sum))
-
-            zs_arr = [vv[2] for vv in j_verts]
-            for _ in range(max(1, config.smooth_iterations)):
-                for vi, w_list, sc in nbr_rows:
-                    zi = zs_arr[vi]
-                    acc = 0.0
-                    for vj, w in w_list:
-                        acc += (zs_arr[vj] - zi) * w
-                    zs_arr[vi] = zi + sc * acc
-
-            for vi, vv in enumerate(j_verts):
-                sx, sy = vv[0], vv[1]
-                smooth_z_grid[(int(math.floor(sx / 3.0)), int(math.floor(sy / 3.0)))].append(
-                    (sx, sy, zs_arr[vi])
-                )
-
+    smooth_z_grid = (
+        _build_smooth_junction_z_grid(carla_map, root, smooth_iterations=config.smooth_iterations)
+        if config.smooth_junction_z
+        else {}
+    )
     max_dz = float(config.max_asphalt_dz_m)
 
     def _max_junction_asphalt_z(px: float, py: float, base_z: float) -> float:
-        if smooth_z_grid:
-            sgx, sgy = int(math.floor(px / 3.0)), int(math.floor(py / 3.0))
-            idw_n = 0.0
-            idw_d = 0.0
-            s_max = -1e9
-            for ix in (sgx - 1, sgx, sgx + 1):
-                for iy in (sgy - 1, sgy, sgy + 1):
-                    for sx, sy, sz in smooth_z_grid.get((ix, iy), ()):
-                        if abs(sz - base_z) > max_dz:
-                            continue
-                        d2 = (px - sx) ** 2 + (py - sy) ** 2
-                        if d2 <= 4.84:  # r = 2.2 m
-                            d = math.sqrt(d2)
-                            w = 1.0 / ((d + 0.15) ** 2)
-                            idw_n += w * sz
-                            idw_d += w
-                            if sz > s_max:
-                                s_max = sz
-            if idw_d > 0.0:
-                s_idw = idw_n / idw_d
-                return 0.35 * s_idw + 0.65 * s_max
-
-        gx, gy = int(math.floor(px / 4.0)), int(math.floor(py / 4.0))
-        best_z = base_z
-        for ix in (gx - 1, gx, gx + 1):
-            for iy in (gy - 1, gy, gy + 1):
-                for jx, jy, jz, jhw in junc_z_grid.get((ix, iy), ()):
-                    if jz > best_z and (jz - base_z) <= max_dz:
-                        if (px - jx) ** 2 + (py - jy) ** 2 <= jhw * jhw:
-                            best_z = jz
-        return best_z
+        return _query_smooth_junction_z(smooth_z_grid, junc_z_grid, px, py, base_z, max_dz=max_dz)
 
     # Collect all stroke tasks across multi-road junctions:
     # (priority, jid, rid, lane_id, ref_lid, fallback_lid, is_center, road_len,

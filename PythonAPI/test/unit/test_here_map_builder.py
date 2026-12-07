@@ -2113,6 +2113,141 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
         flagged_lgs = {x["here_lane_group"] for x in report["tight_lanes"]}
         self.assertNotIn("82199514851", flagged_lgs)
 
+        # Bare lane_group recovery: Niederwallstraße (28783363932) must now connect via
+        # recovered bare connectors 49044714997 and 49062217097 (no mid-air pred=None hole!)
+        roads_by_lg = {}
+        for r in root.findall("road"):
+            ud = r.find("userData/carlaSource")
+            if ud is not None and ud.get("hereLaneGroup"):
+                roads_by_lg[ud.get("hereLaneGroup")] = r
+        self.assertIn("28783363932", roads_by_lg)
+        self.assertIn("49044714997", roads_by_lg)
+        self.assertIn("49062217097", roads_by_lg)
+        nieder_link = roads_by_lg["28783363932"].find("link/predecessor")
+        self.assertIsNotNone(nieder_link, "Niederwallstraße predecessor still disconnected!")
+
+    def test_procedural_storm_drains_and_manholes_skyward_winding_and_textures(self) -> None:
+        """Procedural curb-side rain/storm drains and random manholes generate UE skyward-wound meshes & textures."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla package not installed")
+        import tempfile
+        from Util.MapBuilder import osm_utilities
+
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="RoadDetailTest" version="1.0" />
+  <road name="MainSt" length="160.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="160.0"><line /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0" /></lane>
+          <lane id="-2" type="shoulder" level="false"><width sOffset="0" a="0.38" b="0" c="0" d="0" /></lane>
+          <lane id="-3" type="sidewalk" level="false"><width sOffset="0" a="2.0" b="0" c="0" d="0" /></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("road_detail_test", xodr)
+        items = osm_utilities.synthesize_procedural_road_details(cmap)
+        drains = [u for u in items if u.category == "storm_drain"]
+        manholes = [u for u in items if u.category == "manhole_cover"]
+        self.assertGreaterEqual(len(drains), 4)
+        self.assertGreaterEqual(len(manholes), 2)
+
+        def _assert_top_tris_skyward(verts, tris, label: str) -> None:
+            top_checked = 0
+            for i0, i1, i2 in tris:
+                v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+                if abs(v0[2] - v1[2]) < 1e-4 and abs(v0[2] - v2[2]) < 1e-4:
+                    # UE skyward CW front-face normal: Cross(v2 - v0, v1 - v0).z > 0
+                    fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+                    self.assertGreater(fz, 0.0, f"{label} has inverted downward-facing top triangle!")
+                    top_checked += 1
+            self.assertGreater(top_checked, 0)
+
+        cover_mesh = osm_utilities.generate_utility_mesh_layers(items)
+        self.assertEqual(cover_mesh["num_circular_manholes"], len(manholes))
+        _assert_top_tris_skyward(cover_mesh["vertices"], cover_mesh["triangles"], "OSM_Utility_Covers")
+
+        drain_mesh = osm_utilities.generate_storm_drain_mesh_layer(items)
+        self.assertEqual(drain_mesh["count"], len(drains))
+        _assert_top_tris_skyward(drain_mesh["vertices"], drain_mesh["triangles"], "OSM_Storm_Drains")
+
+        with tempfile.TemporaryDirectory() as td:
+            tex = osm_utilities.generate_road_detail_textures(Path(td))
+            for k in ("storm_drain", "manhole"):
+                self.assertIn(k, tex)
+                self.assertTrue((Path(td) / Path(tex[k]).name).is_file())
+
+    def test_excluded_plant_pots_not_in_catalogs(self):
+        """Excluded planters SM_PlantPot04 and SM_PlantPot06 must not appear in clutter or vegetation catalogs."""
+        from Util.MapBuilder import osm_clutter, osm_vegetation
+
+        all_clutter_assets = [a for assets in osm_clutter.CLUTTER_HISM_CATALOG.values() for a in assets]
+        for excluded in ("SM_PlantPot04", "SM_PlantPot06"):
+            self.assertFalse(any(excluded in a for a in all_clutter_assets), f"{excluded} still in CLUTTER_HISM_CATALOG")
+            self.assertFalse(any(excluded in a for a in osm_vegetation.CARLA_PLAZA_PLANTERS), f"{excluded} still in CARLA_PLAZA_PLANTERS")
+
+    def test_bus_stop_oriented_parallel_to_sidewalk_facing_road(self):
+        """OSM bus_stop shelters must align parallel to the sidewalk with open front (local -X) facing the road."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla package not installed")
+        from Util.MapBuilder import osm_clutter
+
+        # Road along +X (hdg=0.0, wp_yaw=0.0) with driving lanes on both sides and sidewalks beyond them
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="BusStopTest" version="1.0" />
+  <road name="MainSt" length="120.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="120.0"><line /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0" a="3.0" b="0" c="0" d="0" /></lane>
+          <lane id="1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0" /></lane>
+        </left>
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0" /></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0" a="3.0" b="0" c="0" d="0" /></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("bus_stop_test", xodr)
+        # Node 1 on +Y sidewalk (x=50, y=+5.5), Node 2 on -Y sidewalk (x=60, y=-5.5)
+        osm_xml = """<osm version="0.6">
+  <node id="1" lat="1.0" lon="1.0"><tag k="highway" v="bus_stop"/></node>
+  <node id="2" lat="2.0" lon="2.0"><tag k="highway" v="bus_stop"/><tag k="direction" v="0"/></node>
+</osm>"""
+        coords = {
+            (1.0, 1.0): (50.0, 5.5, 0.0),
+            (2.0, 2.0): (60.0, -5.5, 0.0),
+        }
+        items = osm_clutter.extract_osm_clutter(
+            osm_xml,
+            project_coord_fn=lambda lat, lon: coords[(lat, lon)],
+            carla_map=cmap,
+        )
+        self.assertEqual(len(items), 2)
+        by_id = {it.osm_id: it for it in items}
+        # For +Y sidewalk (y=+5.5), road is in -Y (270 deg), so open front (-X = yaw+180) must be 270 -> yaw = 90 deg
+        self.assertAlmostEqual(by_id["1"].rotation[1], 90.0, delta=1.0)
+        # For -Y sidewalk (y=-5.5), road is in +Y (90 deg), so open front (-X = yaw+180) must be 90 -> yaw = 270 deg
+        self.assertAlmostEqual(by_id["2"].rotation[1], 270.0, delta=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

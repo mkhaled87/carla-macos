@@ -240,9 +240,29 @@ def extract_osm_clutter(
         candidates = PROP_CATALOG[category]
         bp_id = candidates[hash(node.get("id", "")) % len(candidates)]
 
-        # Determine heading/yaw from tags if available; orient untagged OSM benches to face the road
+        # Determine heading/yaw: always align bus stops parallel to the nearest road
+        # facing the carriageway; use tags or road-facing orientation for other furniture.
         yaw = 0.0
-        if "direction" in tags:
+        if category == "bus_stop" and carla_map is not None and carla is not None:
+            wp_b = carla_map.get_waypoint(
+                carla.Location(x=proj_x, y=proj_y, z=proj_z),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if wp_b is not None:
+                # SM_BusStop long axis is local Y (extent ~1.94 m), depth is local X (~0.95 m),
+                # and its open front (bench seats & roof overhang) faces local -X (yaw + 180 deg).
+                # Align strictly parallel to wp_yaw so the shelter never sits perpendicular to the sidewalk.
+                wp_yaw = float(wp_b.transform.rotation.yaw)
+                wp_rad = math.radians(wp_yaw)
+                # Right-hand perpendicular vector in UE left-handed coordinates (wp_yaw + 90 deg)
+                rx, ry = -math.sin(wp_rad), math.cos(wp_rad)
+                dx = proj_x - float(wp_b.transform.location.x)
+                dy = proj_y - float(wp_b.transform.location.y)
+                # Direction perpendicular to the road pointing from the bus stop toward the carriageway
+                facing_road = (wp_yaw - 90.0) if (dx * rx + dy * ry) >= 0.0 else (wp_yaw + 90.0)
+                yaw = (facing_road + 180.0) % 360.0
+        elif "direction" in tags:
             try:
                 yaw = float(tags["direction"])
             except ValueError:
@@ -706,8 +726,6 @@ CLUTTER_HISM_CATALOG: dict[str, list[str]] = {
     ],
     "tree": [
         "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot02.SM_PlantPot02",
-        "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot04.SM_PlantPot04",
-        "/Game/Carla/Static/Static/00_LegacyAssets/SM_PlantPot06.SM_PlantPot06",
     ],
     "bollard": [
         "/Game/Carla/Static/StreetLight/00_LegacyAssets/SM_Bollard01.SM_Bollard01",
@@ -742,7 +760,7 @@ def generate_clutter_hism_placements(clutter_items: Sequence[ClutterItem]) -> li
 # Oriented Recast NavMesh obstacle footprints (half_len_x, half_wid_y, height_z) per clutter category
 _CLUTTER_OBSTACLE_DIMS: dict[str, tuple[float, float, float]] = {
     "bench": (0.95, 0.42, 1.4),
-    "bus_stop": (1.65, 0.80, 2.6),
+    "bus_stop": (0.95, 1.95, 2.75),
     "tree": (0.45, 0.45, 2.4),
     "waste_basket": (0.32, 0.32, 1.3),
     "bollard": (0.22, 0.22, 1.2),
