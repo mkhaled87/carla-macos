@@ -1878,6 +1878,241 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
                 f"Road {rid} lane {lid:+d} CARLA waypoint polygon self-intersects",
             )
 
+    def test_minimax_biarc_no_opposite_sign_micro_arc(self) -> None:
+        """One-way roads (max_t_left == 0) must not emit sharp opposite-sign micro-arcs."""
+        # Pinched ~88 deg right turn with asymmetric tangent angles
+        res = osm_hdlm_xodr._solve_minimax_biarc(
+            0.0,
+            0.0,
+            math.radians(6.37),
+            6.687,
+            -5.842,
+            math.radians(-82.34),
+            max_t_left=0.0,
+            max_t_right=3.50,
+            req_r_pos=2.75,
+            req_r_neg=6.25,
+        )
+        self.assertIsNotNone(res)
+        min_ff, _min_df, elems = res
+        self.assertGreater(min_ff, 0.12)
+        for _sx, _sy, _sh, elen, curv in elems:
+            if curv is not None:
+                self.assertFalse(
+                    elen < 0.25 and abs(curv) > 0.5,
+                    f"Degenerate sharp micro-arc emitted: L={elen:.4f}m, k={curv:+.4f}/m",
+                )
+                if curv < 0.0:
+                    # Lane-centre radius (R_ref - 1.75) must exceed passenger-car limit (4.11 m)
+                    self.assertGreater((1.0 / abs(curv)) - 1.75, 4.15)
+
+    def test_drivability_smoothing_lifts_tight_right_turn_within_dev_cap(self) -> None:
+        """Pinched right-turn polyline with pinned seams achieves R_lc >= 4.15 m within deviation cap."""
+        # 8-point pinched outer left boundary matching Berlin HD_82199514851 geometry
+        pts = [
+            (0.0000, 0.0000),
+            (1.4860, 0.0950),
+            (2.7420, -0.0560),
+            (3.8160, -0.3710),
+            (4.7160, -0.8480),
+            (5.5240, -1.5640),
+            (6.1400, -2.6200),
+            (6.6870, -5.8417),
+        ]
+        st_t = (math.cos(math.radians(6.37)), math.sin(math.radians(6.37)))
+        en_t = (math.cos(math.radians(-82.34)), math.sin(math.radians(-82.34)))
+        tot_len, pv_xml = osm_hdlm_xodr._fit_planview_xml(
+            pts,
+            start_tangent=st_t,
+            end_tangent=en_t,
+            max_t_left=0.0,
+            max_t_right=3.50,
+            req_r_pos=2.75,
+            req_r_neg=6.25,
+            max_drivability_dev=0.60,
+        )
+        self.assertGreater(tot_len, 9.0)
+        self.assertTrue(pv_xml)
+        import xml.etree.ElementTree as ET
+        for g_str in pv_xml:
+            g = ET.fromstring(g_str.strip())
+            gL = float(g.get("length", "0"))
+            ch = list(g)[0]
+            if ch.tag == "arc":
+                k = float(ch.get("curvature", "0"))
+                self.assertFalse(gL < 0.25 and abs(k) > 0.5, f"Micro-arc found: L={gL}, k={k}")
+                if k < 0.0:
+                    self.assertGreater((1.0 / abs(k)) - 1.75, 4.15)
+            elif ch.tag == "paramPoly3":
+                bU, cU, dU = float(ch.get("bU")), float(ch.get("cU")), float(ch.get("dU"))
+                bV, cV, dV = float(ch.get("bV")), float(ch.get("cV")), float(ch.get("dV"))
+                for p in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    du = bU + 2.0 * cU * p + 3.0 * dU * p * p
+                    dv = bV + 2.0 * cV * p + 3.0 * dV * p * p
+                    ddu = 2.0 * cU + 6.0 * dU * p
+                    ddv = 2.0 * cV + 6.0 * dV * p
+                    spd = math.hypot(du, dv)
+                    k = (du * ddv - dv * ddu) / (spd ** 3)
+                    if k < -1e-6:
+                        self.assertGreater((1.0 / abs(k)) - 1.75, 4.15)
+
+    def test_validate_xodr_drivability_reports_hd_sd_provenance_and_seams(self) -> None:
+        """Offline drivability validator reports HD/SD tight turns, folds, and seam gaps with provenance."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla package not installed")
+
+        # Road 1 (HD, tight arc R_ref=4.0m -> R_lc=2.25m < 4.1m, HERE_LG=82199514851, OSM_way=165908)
+        # Road 2 (HD, straight successor with intentional 0.25m gap & 5 deg heading jump)
+        # Road 3 (SD, tight arc R_ref=3.0m -> folded on w=3.5m right lane!)
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="DrivabilityUnitTest" version="1.0" />
+  <road name="HD_82199514851" length="4.0" id="1" junction="-1">
+    <link><successor elementType="road" elementId="2" contactPoint="start" /></link>
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="4.0"><arc curvature="-0.25" /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <link><successor id="-1" /></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0" />
+            <userData><carlaLaneSource osmWayId="165908" /></userData>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <userData><carlaSource source="hdlm" hereLaneGroup="82199514851" /></userData>
+  </road>
+  <road name="HD_NextRoad" length="10.0" id="2" junction="-1">
+    <link><predecessor elementType="road" elementId="1" contactPoint="end" /></link>
+    <planView>
+      <geometry s="0.0" x="3.60" y="-1.90" hdg="-0.91" length="10.0"><line /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <link><predecessor id="-1" /></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0" />
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <userData><carlaSource source="hdlm" hereLaneGroup="9990001" /></userData>
+  </road>
+  <road name="SD_TightCorner" length="4.0" id="3" junction="-1">
+    <planView>
+      <geometry s="0.0" x="50.0" y="0.0" hdg="0.0" length="4.0"><arc curvature="-0.35" /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <width sOffset="0" a="3.5" b="0" c="0" d="0" />
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("drv_unit", xodr)
+        report = osm_hdlm_xodr.validate_xodr_drivability(xodr, carla_map=cmap, min_turn_radius=4.1)
+        self.assertTrue(report["has_hd_issues"])
+        self.assertEqual(report["counts"]["hd_tight_lanes"], 1)
+        self.assertEqual(report["counts"]["sd_tight_lanes"], 1)
+        self.assertEqual(report["counts"]["sd_folded_roads"], 1)
+        self.assertEqual(report["counts"]["hd_seam_defects"], 1)
+        hd_item = [x for x in report["tight_lanes"] if x["source"] == "HD"][0]
+        self.assertEqual(hd_item["here_lane_group"], "82199514851")
+        self.assertEqual(hd_item["osm_way_id"], "165908")
+        self.assertLess(hd_item["min_radius_m"], 2.5)
+        lines = "\n".join(osm_hdlm_xodr.format_drivability_report(report))
+        self.assertIn("HERE_LG=82199514851", lines)
+        self.assertIn("OSM_way=165908", lines)
+        self.assertIn("SD_TightCorner", lines)
+
+    def test_bug7_berlin_connector_hd_82199514851_drivability_and_seams(self) -> None:
+        """Regression for Bug 7: Berlin HD_82199514851 must be drivable (R_lc >= 4.15 m),
+        seam-continuous, provenance-tagged, and free of sharp micro-arcs map-wide."""
+        repo_root = Path(__file__).resolve().parents[3]
+        bug7_osm = repo_root / ".idea" / "bug7" / "map.osm"
+        if not bug7_osm.is_file():
+            bug7_osm = repo_root / ".idea" / "bug6" / "map.osm"
+        if not bug7_osm.is_file():
+            self.skipTest("Berlin HDLM map.osm fixture not present")
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla package not installed")
+
+        import xml.etree.ElementTree as ET
+        xodr_xml, _ = osm_hdlm_xodr.convert_hdlm_osm_to_xodr(bug7_osm)
+        root = ET.fromstring(xodr_xml)
+        cmap = carla.Map("bug7_berlin_test", xodr_xml)
+
+        road = root.find("road[@name='HD_82199514851']")
+        self.assertIsNotNone(road, "Expected connector HD_82199514851 not found")
+        rid = int(road.get("id"))
+        rlen = float(road.get("length"))
+
+        # Provenance tags preserved
+        src_el = road.find("userData/carlaSource")
+        self.assertIsNotNone(src_el)
+        self.assertEqual(src_el.get("hereLaneGroup"), "82199514851")
+        lane_src = road.find("lanes/laneSection/right/lane[@id='-1']/userData/carlaLaneSource")
+        self.assertIsNotNone(lane_src)
+        self.assertEqual(lane_src.get("osmWayId"), "165908")
+
+        # Native carla.Map 0.25 m 3-point turning radius must exceed 4.15 m (car limit 4.106 m)
+        samples = []
+        for i in range(int(rlen / 0.25) + 1):
+            wp = cmap.get_waypoint_xodr(rid, -1, min(i * 0.25, rlen - 1e-4))
+            self.assertIsNotNone(wp)
+            p = wp.transform.location
+            samples.append((p.x, p.y))
+        radii = []
+        for a, b, c in zip(samples, samples[1:], samples[2:]):
+            cross = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            if cross > 1e-9:
+                radii.append(
+                    math.dist(a, b) * math.dist(b, c) * math.dist(a, c) / (2.0 * cross)
+                )
+        self.assertTrue(radii)
+        self.assertGreater(min(radii), 4.15, f"HD_82199514851 too tight: min R_lc={min(radii):.4f} m")
+
+        # Both junction seams must be continuous (< 1 cm gap, < 0.5 deg heading jump)
+        pred = road.find("link/predecessor")
+        succ = road.find("link/successor")
+        pid, pcp = int(pred.get("elementId")), pred.get("contactPoint")
+        sid, scp = int(succ.get("elementId")), succ.get("contactPoint")
+        plen = float(root.find(f"road[@id='{pid}']").get("length"))
+        slen = float(root.find(f"road[@id='{sid}']").get("length"))
+        wp_c0 = cmap.get_waypoint_xodr(rid, -1, 1e-4)
+        wp_c1 = cmap.get_waypoint_xodr(rid, -1, rlen - 1e-4)
+        wp_p = cmap.get_waypoint_xodr(pid, -1, (plen - 1e-4) if pcp == "end" else 1e-4)
+        wp_s = cmap.get_waypoint_xodr(sid, -1, 1e-4 if scp == "start" else (slen - 1e-4))
+        for label, wa, wb in (("entry", wp_c0, wp_p), ("exit", wp_c1, wp_s)):
+            gap = math.hypot(
+                wa.transform.location.x - wb.transform.location.x,
+                wa.transform.location.y - wb.transform.location.y,
+            )
+            d_yaw = abs((wa.transform.rotation.yaw - wb.transform.rotation.yaw + 180.0) % 360.0 - 180.0)
+            self.assertLess(gap, 0.01, f"HD_82199514851 {label} seam gap={gap:.4f} m")
+            self.assertLess(d_yaw, 0.5, f"HD_82199514851 {label} seam d_yaw={d_yaw:.3f} deg")
+
+        # Offline validator: 0 sharp micro-arcs map-wide, and HD_82199514851 must not be flagged
+        report = osm_hdlm_xodr.validate_xodr_drivability(xodr_xml, carla_map=cmap, min_turn_radius=4.1)
+        self.assertEqual(report["counts"]["micro_arcs"], 0, f"Micro-arcs remain: {report['micro_arcs'][:5]}")
+        flagged_lgs = {x["here_lane_group"] for x in report["tight_lanes"]}
+        self.assertNotIn("82199514851", flagged_lgs)
+
 
 if __name__ == "__main__":
     unittest.main()

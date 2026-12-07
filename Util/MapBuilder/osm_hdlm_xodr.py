@@ -668,12 +668,18 @@ def _solve_minimax_biarc(
     hdg1: float,
     max_t_left: float = 0.0,
     max_t_right: float = 0.0,
-) -> tuple[float, list[tuple[float, float, float, float, float | None]]] | None:
+    req_r_pos: float = 0.0,
+    req_r_neg: float = 0.0,
+) -> tuple[float, float, list[tuple[float, float, float, float, float | None]]] | None:
     """
     Computes an exact G1 circular biarc (or single arc/line) from (x0, y0, hdg0) to
-    (x1, y1, hdg1) that maximizes the minimum offset-curve speed factor
-    min(1 - max_t_left * kappa, 1 + max_t_right * kappa) across both arcs.
-    Returns (min_offset_factor, [(sx, sy, shdg, length, curvature_or_None), ...]) or None.
+    (x1, y1, hdg1) that maximizes offset-curve non-folding margin and (when req_r_pos/neg
+    are given) driving-lane-centre turning radius margin across both arcs, while
+    symmetrically penalizing opposite-sign curvature spikes and rejecting degenerate
+    high-curvature micro-arcs.
+
+    Returns (min_fold_factor, min_drivability_factor, [(sx, sy, shdg, length, curv_or_None), ...])
+    or None.
     """
     dx, dy = x1 - x0, y1 - y0
     chord = math.hypot(dx, dy)
@@ -684,7 +690,13 @@ def _solve_minimax_biarc(
     beta = _wrap_angle(hdg1 - ch_hdg)
     theta = alpha + beta
 
-    def _factor(k: float) -> float:
+    check_drv = (req_r_pos > 0.0) or (req_r_neg > 0.0)
+    # Symmetric curvature-floor radii for scoring so an unloaded side (e.g. one-way road
+    # with max_t_left == 0) never grants zero penalty to a sharp opposite-sign micro-arc.
+    sym_pos = max(max_t_left, req_r_pos, 3.0, 0.6 * max(max_t_right, req_r_neg))
+    sym_neg = max(max_t_right, req_r_neg, 3.0, 0.6 * max(max_t_left, req_r_pos))
+
+    def _fold_factor(k: float) -> float:
         f = 1.0
         if max_t_left > 0.0:
             f = min(f, 1.0 - max_t_left * k)
@@ -692,19 +704,44 @@ def _solve_minimax_biarc(
             f = min(f, 1.0 + max_t_right * k)
         return f
 
+    def _drv_factor(k: float) -> float:
+        if not check_drv:
+            return 1.0
+        f = 1.0
+        if req_r_pos > 0.0 and k > 0.0:
+            f = min(f, 1.0 - req_r_pos * k)
+        if req_r_neg > 0.0 and k < 0.0:
+            f = min(f, 1.0 + req_r_neg * k)
+        return f
+
+    def _score_pair(min_ff: float, min_df: float, max_sym_pen: float) -> float:
+        # Prioritize non-folding first, then drivability / symmetric curvature smoothness.
+        if min_ff < 0.12:
+            return -20.0 + min_ff - 0.35 * max_sym_pen
+        if check_drv:
+            return min_df - 0.35 * max_sym_pen
+        return min_ff - 0.35 * max_sym_pen
+
+    def _sym_penalty(k: float) -> float:
+        return max(0.0, sym_pos * k - 1.0) if k > 0.0 else max(0.0, -sym_neg * k - 1.0)
+
+    min_sharp_len = min(0.25, 0.25 * chord)
+
     if abs(alpha - beta) < 1e-4:
         if abs(theta) < 1e-5:
-            return (1.0, [(x0, y0, ch_hdg, chord, None)])
+            return (1.0, 1.0, [(x0, y0, ch_hdg, chord, None)])
         k_a = 2.0 * math.sin(0.5 * theta) / chord
         alen = theta / k_a
-        if alen < 0.01:
+        if alen < 0.01 or (alen < 0.25 and abs(k_a) > 0.5):
             return None
-        return (_factor(k_a), [(x0, y0, hdg0, alen, k_a)])
+        return (_fold_factor(k_a), _drv_factor(k_a), [(x0, y0, hdg0, alen, k_a)])
 
     half_th = 0.5 * theta
     sin_sum = math.sin(half_th)
 
-    def _eval_omega(omega: float) -> tuple[float, list[tuple[float, float, float, float, float | None]]] | None:
+    def _eval_omega(
+        omega: float,
+    ) -> tuple[float, float, float, list[tuple[float, float, float, float, float | None]]] | None:
         if abs(sin_sum) < 1e-5:
             L1 = L2 = 0.5 * chord
             ang1 = ch_hdg
@@ -725,6 +762,8 @@ def _solve_minimax_biarc(
             return None
         elems: list[tuple[float, float, float, float, float | None]] = []
         mf = 1.0
+        md = 1.0
+        max_pen = 0.0
         for sx, sy, sh, dth, ch_l in ((x0, y0, hdg0, dth1, L1), (jx, jy, hdg_j, dth2, L2)):
             if abs(dth) < 1e-5:
                 elems.append((sx, sy, sh, ch_l, None))
@@ -733,16 +772,23 @@ def _solve_minimax_biarc(
                 alen = dth / k_a
                 if alen < 0.01:
                     return None
+                # Reject degenerate sharp micro-arcs (e.g. <25 cm high-curvature spikes)
+                if (alen < min_sharp_len and abs(k_a) > 0.35) or (alen < 0.25 and abs(k_a) > 0.5):
+                    return None
                 elems.append((sx, sy, sh, alen, k_a))
-                mf = min(mf, _factor(k_a))
-        return (mf, elems)
+                mf = min(mf, _fold_factor(k_a))
+                md = min(md, _drv_factor(k_a))
+                max_pen = max(max_pen, _sym_penalty(k_a))
+        sc = _score_pair(mf, md, max_pen)
+        return (sc, mf, md, elems)
 
     if abs(half_th) <= 1e-3:
-        return _eval_omega(0.0)
+        res0 = _eval_omega(0.0)
+        return (res0[1], res0[2], res0[3]) if res0 is not None else None
 
     lo, hi = (min(-half_th, 0.0), max(-half_th, 0.0))
     span = hi - lo
-    best: tuple[float, list[tuple[float, float, float, float, float | None]]] | None = None
+    best: tuple[float, float, float, list[tuple[float, float, float, float, float | None]]] | None = None
     best_omega = 0.5 * (lo + hi)
     n_grid = 25
     for k_i in range(1, n_grid):
@@ -771,7 +817,7 @@ def _solve_minimax_biarc(
                 r_lo = m1
             else:
                 r_hi = m2
-    return best
+    return (best[1], best[2], best[3]) if best is not None else None
 
 
 def _sample_biarc_points(
@@ -806,24 +852,26 @@ def _fit_planview_core(
     end_tangent: tuple[float, float] | None = None,
     max_t_left: float = 0.0,
     max_t_right: float = 0.0,
-) -> tuple[float, list[str], float]:
-    """Core G1 planView fitter on a deduplicated polyline; returns (arc_len, geom_xml, min_offset_factor)."""
+    req_r_pos: float = 0.0,
+    req_r_neg: float = 0.0,
+) -> tuple[float, list[str], float, float]:
+    """Core G1 planView fitter on a deduplicated polyline; returns (arc_len, geom_xml, min_fold_factor, min_drv_factor)."""
     n = len(clean)
     if n < 2:
-        return 0.0, [], 1.0
+        return 0.0, [], 1.0, 1.0
 
     if n == 2 and start_tangent is None and end_tangent is None:
         dx = clean[1][0] - clean[0][0]
         dy = clean[1][1] - clean[0][1]
         L = math.hypot(dx, dy)
         if L < 0.05:
-            return 0.0, [], 1.0
+            return 0.0, [], 1.0, 1.0
         hdg = math.atan2(dy, dx)
         xml = (
             f'            <geometry s="0.000000" x="{clean[0][0]:.6f}" y="{clean[0][1]:.6f}" '
             f'hdg="{hdg:.8f}" length="{L:.6f}"><line /></geometry>'
         )
-        return L, [xml], 1.0
+        return L, [xml], 1.0, 1.0
 
     # Compute smooth G1 unit tangents at every vertex
     seg_dirs: list[tuple[float, float, float]] = []
@@ -878,6 +926,7 @@ def _fit_planview_core(
         tangents[n - 1] = (seg_dirs[-1][0], seg_dirs[-1][1])
 
     check_folds = (max_t_left > 0.0) or (max_t_right > 0.0)
+    check_drv = (req_r_pos > 0.0) or (req_r_neg > 0.0)
 
     def _min_offset_factor_for_kappa(kappa: float) -> float:
         f = 1.0
@@ -887,9 +936,20 @@ def _fit_planview_core(
             f = min(f, 1.0 + max_t_right * kappa)
         return f
 
+    def _min_drv_factor_for_kappa(kappa: float) -> float:
+        if not check_drv:
+            return 1.0
+        f = 1.0
+        if req_r_pos > 0.0 and kappa > 0.0:
+            f = min(f, 1.0 - req_r_pos * kappa)
+        if req_r_neg > 0.0 and kappa < 0.0:
+            f = min(f, 1.0 + req_r_neg * kappa)
+        return f
+
     geom_xml: list[str] = []
     s_cum = 0.0
     road_min_factor = 1.0
+    road_min_drv = 1.0
 
     for i in range(n - 1):
         x0, y0 = clean[i]
@@ -940,14 +1000,16 @@ def _fit_planview_core(
         cV = 3.0 * v1 - tv1
         dV = -2.0 * v1 + tv1
 
-        # Check whether cubic Hermite endpoint curvature would fold an active lane offset curve.
-        # If so, solve an exact minimax-curvature G1 biarc (<arc>) preserving identical
-        # endpoints & tangents with constant curvature per half-segment.
+        # Check whether cubic Hermite curvature would fold an active lane offset curve
+        # or exceed driving-lane turning-radius bounds. If so, solve an exact minimax G1 biarc
+        # (<arc>) preserving identical endpoints & tangents with constant curvature per half-segment.
         use_biarc = False
         biarc_elems: list[tuple[float, float, float, float, float | None]] = []
         seg_min_f = 1.0
-        if check_folds:
+        seg_min_d = 1.0
+        if check_folds or check_drv:
             min_f_hermite = 1.0
+            min_d_hermite = 1.0
             for p_chk in (0.0, 0.25, 0.5, 0.75, 1.0):
                 du = bU + 2.0 * cU * p_chk + 3.0 * dU * p_chk * p_chk
                 dv = 2.0 * cV * p_chk + 3.0 * dV * p_chk * p_chk
@@ -955,19 +1017,41 @@ def _fit_planview_core(
                 ddv = 2.0 * cV + 6.0 * dV * p_chk
                 spd = math.hypot(du, dv)
                 k_chk = (du * ddv - dv * ddu) / (spd * spd * spd) if spd > 1e-9 else 0.0
-                min_f_hermite = min(min_f_hermite, _min_offset_factor_for_kappa(k_chk))
+                if check_folds:
+                    min_f_hermite = min(min_f_hermite, _min_offset_factor_for_kappa(k_chk))
+                if check_drv:
+                    min_d_hermite = min(min_d_hermite, _min_drv_factor_for_kappa(k_chk))
             seg_min_f = min_f_hermite
+            seg_min_d = min_d_hermite
 
-            if min_f_hermite <= 0.10:
+            if (check_folds and min_f_hermite <= 0.10) or (check_drv and min_d_hermite < 0.0):
                 biarc_res = _solve_minimax_biarc(
-                    x0, y0, hdg0, x1, y1, hdg1, max_t_left=max_t_left, max_t_right=max_t_right
+                    x0,
+                    y0,
+                    hdg0,
+                    x1,
+                    y1,
+                    hdg1,
+                    max_t_left=max_t_left,
+                    max_t_right=max_t_right,
+                    req_r_pos=req_r_pos,
+                    req_r_neg=req_r_neg,
                 )
-                if biarc_res is not None and biarc_res[0] > min_f_hermite + 0.02:
-                    use_biarc = True
-                    seg_min_f = biarc_res[0]
-                    biarc_elems = biarc_res[1]
+                if biarc_res is not None:
+                    b_ff, b_df, b_el = biarc_res
+                    accept_biarc = False
+                    if check_folds and min_f_hermite <= 0.10:
+                        accept_biarc = b_ff > min_f_hermite + 0.02
+                    elif check_drv and min_d_hermite < 0.0:
+                        accept_biarc = (not check_folds or b_ff >= 0.12) and (b_df > min_d_hermite + 0.03)
+                    if accept_biarc:
+                        use_biarc = True
+                        seg_min_f = b_ff
+                        seg_min_d = b_df
+                        biarc_elems = b_el
 
         road_min_factor = min(road_min_factor, seg_min_f)
+        road_min_drv = min(road_min_drv, seg_min_d)
 
         if use_biarc:
             for sx, sy, sh, elen, curv in biarc_elems:
@@ -1002,7 +1086,7 @@ def _fit_planview_core(
         )
         s_cum += arc_len
 
-    return s_cum, geom_xml, road_min_factor
+    return s_cum, geom_xml, road_min_factor, road_min_drv
 
 
 def _fit_planview_xml(
@@ -1011,13 +1095,17 @@ def _fit_planview_xml(
     end_tangent: tuple[float, float] | None = None,
     max_t_left: float = 0.0,
     max_t_right: float = 0.0,
+    req_r_pos: float = 0.0,
+    req_r_neg: float = 0.0,
+    max_drivability_dev: float = 0.60,
 ) -> tuple[float, list[str]]:
     """
     Converts an ENU polyline into G1-continuous OpenDRIVE <planView> <geometry> XML strings.
     Uses <line/> for straight segments, normalized cubic Hermite <paramPoly3> for smooth curves,
-    and curvature-safe anti-fold relaxation (minimax G1 <arc> biarc + bounded interior vertex
-    smoothing keeping endpoints and seam tangents exact) whenever an active lane offset curve
-    would otherwise fold and self-intersect (1 - t*kappa <= 0).
+    and two-tier curvature relaxation keeping endpoints and seam tangents exact:
+      1. Anti-fold safeguard whenever any active lane offset curve would fold (1 - t*kappa <= 0).
+      2. Drivability safeguard (within `max_drivability_dev`) whenever a driving lane centre
+         would turn tighter than its target minimum vehicle turning radius (`req_r_pos`/`req_r_neg`).
     Returns (total_arc_length, list_of_geometry_xml_strings).
     """
     clean = _dedupe_polyline(pts, eps=0.05)
@@ -1067,122 +1155,231 @@ def _fit_planview_xml(
         clean = _relax_pinned_end_sjog(clean, end_tangent, at_start=False)
 
     # Stage 1: Fit exact OSM vertices untouched
-    best_len, best_pv, best_mf = _fit_planview_core(
+    check_folds = (max_t_left > 0.0) or (max_t_right > 0.0)
+    check_drv = (req_r_pos > 0.0) or (req_r_neg > 0.0)
+
+    best_len, best_pv, best_mf, best_md = _fit_planview_core(
         clean,
         start_tangent=start_tangent,
         end_tangent=end_tangent,
         max_t_left=max_t_left,
         max_t_right=max_t_right,
+        req_r_pos=req_r_pos,
+        req_r_neg=req_r_neg,
     )
-    if not best_pv or (max_t_left <= 0.0 and max_t_right <= 0.0) or best_mf >= 0.12 or len(clean) < 3:
+    if not best_pv or (not check_folds and not check_drv) or len(clean) < 3:
         return best_len, best_pv
 
-    # Stage 2: Bounded interior vertex Laplacian smoothing (endpoints & seam tangents stay 100% exact).
-    # Stops on the first iteration achieving min(1 - t*kappa) >= 0.12 to minimize vertex movement.
-    n = len(clean)
-    cur = list(clean)
-    max_local_dev = 0.65
-    for _ in range(14):
-        nxt = [cur[0]]
-        for i in range(1, n - 1):
-            p_prev, p_i, p_next = cur[i - 1], cur[i], cur[i + 1]
-            l1 = math.hypot(p_i[0] - p_prev[0], p_i[1] - p_prev[1])
-            l2 = math.hypot(p_next[0] - p_i[0], p_next[1] - p_i[1])
-            if l1 + l2 < 1e-4:
-                nxt.append(p_i)
-                continue
-            tx = (l2 * p_prev[0] + l1 * p_next[0]) / (l1 + l2)
-            ty = (l2 * p_prev[1] + l1 * p_next[1]) / (l1 + l2)
-            nx = p_i[0] + 0.30 * (tx - p_i[0])
-            ny = p_i[1] + 0.30 * (ty - p_i[1])
-            ox, oy = clean[i]
-            dev = math.hypot(nx - ox, ny - oy)
-            if dev > max_local_dev:
-                sc = max_local_dev / dev
-                nx = ox + (nx - ox) * sc
-                ny = oy + (ny - oy) * sc
-            nxt.append((nx, ny))
-        nxt.append(cur[-1])
-        cur = nxt
-        c_len, c_pv, c_mf = _fit_planview_core(
-            cur,
-            start_tangent=start_tangent,
-            end_tangent=end_tangent,
-            max_t_left=max_t_left,
-            max_t_right=max_t_right,
-        )
-        if c_pv and c_mf > best_mf:
-            best_len, best_pv, best_mf = c_len, c_pv, c_mf
-            if best_mf >= 0.12:
-                return best_len, best_pv
+    fold_ok = (not check_folds) or (best_mf >= 0.12)
+    drv_ok = (not check_drv) or (best_md >= 0.0)
+    if fold_ok and drv_ok:
+        return best_len, best_pv
 
-    # Stage 3: Whole-road minimax G1 biarc (and minimal blend toward it) for tight corners where
-    # concentrated apex vertices still fold after local smoothing. Preserves exact endpoints & tangents.
-    t_st_eff, t_en_eff = _planview_end_tangents(best_pv, clean)
-    h0 = (
-        math.atan2(start_tangent[1], start_tangent[0])
-        if start_tangent is not None
-        else math.atan2(t_st_eff[1], t_st_eff[0])
-    )
-    h1 = (
-        math.atan2(end_tangent[1], end_tangent[0])
-        if end_tangent is not None
-        else math.atan2(t_en_eff[1], t_en_eff[0])
-    )
-    biarc_res = _solve_minimax_biarc(
-        clean[0][0],
-        clean[0][1],
-        h0,
-        clean[-1][0],
-        clean[-1][1],
-        h1,
-        max_t_left=max_t_left,
-        max_t_right=max_t_right,
-    )
-    if biarc_res is not None and biarc_res[0] > best_mf + 0.02:
-        b_mf, b_elems = biarc_res
-        cum = [0.0]
-        for i in range(1, n):
-            cum.append(cum[-1] + math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]))
-        tot_c = max(cum[-1], 1e-6)
-        b_pts = _sample_biarc_points(b_elems, [c / tot_c for c in cum])
-        max_dev = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(clean, b_pts))
-        if max_dev <= 2.2:
-            # Prefer the smallest blend lambda toward the biarc that removes the fold
-            for lam in (0.25, 0.50, 0.75):
-                blended = [
-                    ((1.0 - lam) * a[0] + lam * b[0], (1.0 - lam) * a[1] + lam * b[1])
-                    for a, b in zip(clean, b_pts)
-                ]
-                blended[0], blended[-1] = clean[0], clean[-1]
-                c_len, c_pv, c_mf = _fit_planview_core(
-                    blended,
-                    start_tangent=start_tangent,
-                    end_tangent=end_tangent,
-                    max_t_left=max_t_left,
-                    max_t_right=max_t_right,
+    def _emit_biarc_xml(
+        b_elems: Sequence[tuple[float, float, float, float, float | None]]
+    ) -> tuple[float, list[str]]:
+        s_cum = 0.0
+        b_xml: list[str] = []
+        for sx, sy, sh, elen, curv in b_elems:
+            if curv is None:
+                b_xml.append(
+                    f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                    f'hdg="{sh:.8f}" length="{elen:.6f}"><line /></geometry>'
                 )
-                if c_pv and c_mf > best_mf:
-                    best_len, best_pv, best_mf = c_len, c_pv, c_mf
+            else:
+                b_xml.append(
+                    f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
+                    f'hdg="{sh:.8f}" length="{elen:.6f}">'
+                    f'<arc curvature="{curv:.10f}" /></geometry>'
+                )
+            s_cum += elen
+        return s_cum, b_xml
+
+    def _laplacian_smooth_pass(
+        start_poly: list[tuple[float, float]],
+        max_local_dev: float,
+        max_iters: int,
+        optimize_drv: bool,
+    ) -> tuple[float, list[str], float, float, list[tuple[float, float]]]:
+        nonlocal best_len, best_pv, best_mf, best_md
+        n_p = len(start_poly)
+        cur = list(start_poly)
+        best_poly = list(start_poly)
+        for _ in range(max_iters):
+            nxt = [cur[0]]
+            for i in range(1, n_p - 1):
+                p_prev, p_i, p_next = cur[i - 1], cur[i], cur[i + 1]
+                l1 = math.hypot(p_i[0] - p_prev[0], p_i[1] - p_prev[1])
+                l2 = math.hypot(p_next[0] - p_i[0], p_next[1] - p_i[1])
+                if l1 + l2 < 1e-4:
+                    nxt.append(p_i)
+                    continue
+                tx = (l2 * p_prev[0] + l1 * p_next[0]) / (l1 + l2)
+                ty = (l2 * p_prev[1] + l1 * p_next[1]) / (l1 + l2)
+                nx = p_i[0] + 0.30 * (tx - p_i[0])
+                ny = p_i[1] + 0.30 * (ty - p_i[1])
+                ox, oy = clean[i]
+                dev = math.hypot(nx - ox, ny - oy)
+                if dev > max_local_dev:
+                    sc = max_local_dev / dev
+                    nx = ox + (nx - ox) * sc
+                    ny = oy + (ny - oy) * sc
+                nxt.append((nx, ny))
+            nxt.append(cur[-1])
+            cur = nxt
+            c_len, c_pv, c_mf, c_md = _fit_planview_core(
+                cur,
+                start_tangent=start_tangent,
+                end_tangent=end_tangent,
+                max_t_left=max_t_left,
+                max_t_right=max_t_right,
+                req_r_pos=req_r_pos,
+                req_r_neg=req_r_neg,
+            )
+            if not c_pv:
+                continue
+            if not optimize_drv:
+                if c_mf > best_mf:
+                    best_len, best_pv, best_mf, best_md = c_len, c_pv, c_mf, c_md
+                    best_poly = list(cur)
                     if best_mf >= 0.12:
-                        return best_len, best_pv
-            if b_mf > best_mf + 0.02:
-                s_cum = 0.0
-                b_xml: list[str] = []
-                for sx, sy, sh, elen, curv in b_elems:
-                    if curv is None:
-                        b_xml.append(
-                            f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
-                            f'hdg="{sh:.8f}" length="{elen:.6f}"><line /></geometry>'
+                        break
+            else:
+                if (not check_folds or c_mf >= 0.12) and c_md > best_md:
+                    best_len, best_pv, best_mf, best_md = c_len, c_pv, c_mf, c_md
+                    best_poly = list(cur)
+                    if best_md >= 0.0:
+                        break
+        return best_len, best_pv, best_mf, best_md, best_poly
+
+    n = len(clean)
+    best_poly = list(clean)
+
+    # Pass A: Anti-fold safeguard (when any lane offset curve folds: best_mf < 0.12)
+    if check_folds and best_mf < 0.12:
+        _, _, _, _, best_poly = _laplacian_smooth_pass(
+            clean, max_local_dev=0.65, max_iters=28, optimize_drv=False
+        )
+        if best_mf < 0.12:
+            t_st_eff, t_en_eff = _planview_end_tangents(best_pv, clean)
+            h0 = (
+                math.atan2(start_tangent[1], start_tangent[0])
+                if start_tangent is not None
+                else math.atan2(t_st_eff[1], t_st_eff[0])
+            )
+            h1 = (
+                math.atan2(end_tangent[1], end_tangent[0])
+                if end_tangent is not None
+                else math.atan2(t_en_eff[1], t_en_eff[0])
+            )
+            biarc_res = _solve_minimax_biarc(
+                clean[0][0],
+                clean[0][1],
+                h0,
+                clean[-1][0],
+                clean[-1][1],
+                h1,
+                max_t_left=max_t_left,
+                max_t_right=max_t_right,
+                req_r_pos=req_r_pos,
+                req_r_neg=req_r_neg,
+            )
+            if biarc_res is not None and biarc_res[0] > best_mf + 0.02:
+                b_mf, b_md, b_elems = biarc_res
+                cum = [0.0]
+                for i in range(1, n):
+                    cum.append(cum[-1] + math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]))
+                tot_c = max(cum[-1], 1e-6)
+                b_pts = _sample_biarc_points(b_elems, [c / tot_c for c in cum])
+                max_dev = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(clean, b_pts))
+                if max_dev <= 2.2:
+                    for lam in (0.25, 0.50, 0.75):
+                        blended = [
+                            ((1.0 - lam) * a[0] + lam * b[0], (1.0 - lam) * a[1] + lam * b[1])
+                            for a, b in zip(clean, b_pts)
+                        ]
+                        blended[0], blended[-1] = clean[0], clean[-1]
+                        c_len, c_pv, c_mf, c_md = _fit_planview_core(
+                            blended,
+                            start_tangent=start_tangent,
+                            end_tangent=end_tangent,
+                            max_t_left=max_t_left,
+                            max_t_right=max_t_right,
+                            req_r_pos=req_r_pos,
+                            req_r_neg=req_r_neg,
                         )
-                    else:
-                        b_xml.append(
-                            f'            <geometry s="{s_cum:.6f}" x="{sx:.6f}" y="{sy:.6f}" '
-                            f'hdg="{sh:.8f}" length="{elen:.6f}">'
-                            f'<arc curvature="{curv:.10f}" /></geometry>'
+                        if c_pv and c_mf > best_mf:
+                            best_len, best_pv, best_mf, best_md = c_len, c_pv, c_mf, c_md
+                            best_poly = blended
+                            if best_mf >= 0.12:
+                                break
+                    if best_mf < 0.12 and b_mf > best_mf + 0.02:
+                        return _emit_biarc_xml(b_elems)
+
+    # Pass B: Drivability safeguard (when lane polygons are non-folding, but a driving lane
+    # centre turns tighter than the target minimum vehicle turning radius: best_md < 0.0).
+    # Strictly bounded within `max_drivability_dev` so roads stay inside their intersection footprint.
+    if check_drv and (not check_folds or best_mf >= 0.12) and best_md < 0.0 and max_drivability_dev > 0.01:
+        local_drv_cap = min(0.50, max_drivability_dev)
+        _, _, _, _, best_poly = _laplacian_smooth_pass(
+            best_poly, max_local_dev=local_drv_cap, max_iters=20, optimize_drv=True
+        )
+        if best_md < 0.0:
+            t_st_eff, t_en_eff = _planview_end_tangents(best_pv, clean)
+            h0 = (
+                math.atan2(start_tangent[1], start_tangent[0])
+                if start_tangent is not None
+                else math.atan2(t_st_eff[1], t_st_eff[0])
+            )
+            h1 = (
+                math.atan2(end_tangent[1], end_tangent[0])
+                if end_tangent is not None
+                else math.atan2(t_en_eff[1], t_en_eff[0])
+            )
+            biarc_res = _solve_minimax_biarc(
+                clean[0][0],
+                clean[0][1],
+                h0,
+                clean[-1][0],
+                clean[-1][1],
+                h1,
+                max_t_left=max_t_left,
+                max_t_right=max_t_right,
+                req_r_pos=req_r_pos,
+                req_r_neg=req_r_neg,
+            )
+            if biarc_res is not None:
+                b_mf, b_md, b_elems = biarc_res
+                if (not check_folds or b_mf >= 0.12) and b_md > best_md + 0.02:
+                    cum = [0.0]
+                    for i in range(1, n):
+                        cum.append(cum[-1] + math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]))
+                    tot_c = max(cum[-1], 1e-6)
+                    b_pts = _sample_biarc_points(b_elems, [c / tot_c for c in cum])
+                    max_dev = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(clean, b_pts))
+                    for lam in (0.25, 0.50, 0.75):
+                        if lam * max_dev > max_drivability_dev + 1e-6:
+                            continue
+                        blended = [
+                            ((1.0 - lam) * a[0] + lam * b[0], (1.0 - lam) * a[1] + lam * b[1])
+                            for a, b in zip(clean, b_pts)
+                        ]
+                        blended[0], blended[-1] = clean[0], clean[-1]
+                        c_len, c_pv, c_mf, c_md = _fit_planview_core(
+                            blended,
+                            start_tangent=start_tangent,
+                            end_tangent=end_tangent,
+                            max_t_left=max_t_left,
+                            max_t_right=max_t_right,
+                            req_r_pos=req_r_pos,
+                            req_r_neg=req_r_neg,
                         )
-                    s_cum += elen
-                return s_cum, b_xml
+                        if c_pv and (not check_folds or c_mf >= 0.12) and c_md > best_md:
+                            best_len, best_pv, best_mf, best_md = c_len, c_pv, c_mf, c_md
+                            if best_md >= 0.0:
+                                return best_len, best_pv
+                    if max_dev <= max_drivability_dev + 1e-6 and b_md > best_md + 0.02:
+                        return _emit_biarc_xml(b_elems)
 
     return best_len, best_pv
 
@@ -1728,6 +1925,53 @@ def _compile_sd_fallback_fragments(
 # Main HD-First + Clipped-SD OpenDRIVE Compiler
 # =============================================================================
 
+def _lanes_curvature_bounds(
+    left_lanes: Sequence[_HdLaneSpec],
+    right_lanes: Sequence[_HdLaneSpec],
+    min_turn_radius: float = 4.5,
+) -> tuple[float, float, float, float]:
+    """
+    Computes (max_t_left, max_t_right, req_r_pos, req_r_neg) from ordered inner-to-outer
+    left/right lane lists.
+      - max_t_left / max_t_right: full active non-sidewalk lateral extent (including
+        `type="none"` spacer lanes) used by the anti-fold guard (1 - t*kappa >= 0.12).
+      - req_r_pos / req_r_neg: minimum reference-line turning radius for positive (left)
+        and negative (right) curvature so every driving-lane centreline achieves
+        R_lc >= min_turn_radius (when min_turn_radius > 0).
+    """
+    max_t_left = sum(max(ln.width_start, ln.width_end) for ln in left_lanes if ln.odr_type != "sidewalk")
+    max_t_right = sum(max(ln.width_start, ln.width_end) for ln in right_lanes if ln.odr_type != "sidewalk")
+    if min_turn_radius <= 0.0:
+        return (max_t_left, max_t_right, 0.0, 0.0)
+
+    req_r_pos = (max_t_left / 0.88) if max_t_left > 0.0 else 0.0
+    req_r_neg = (max_t_right / 0.88) if max_t_right > 0.0 else 0.0
+
+    t_acc = 0.0
+    for ln in left_lanes:
+        if ln.odr_type == "sidewalk":
+            continue
+        w = max(ln.width_start, ln.width_end)
+        if ln.odr_type == "driving":
+            t_c = t_acc + 0.5 * w
+            req_r_pos = max(req_r_pos, t_c + min_turn_radius)
+            req_r_neg = max(req_r_neg, max(min_turn_radius - t_c, 1.5))
+        t_acc += w
+
+    t_acc = 0.0
+    for ln in right_lanes:
+        if ln.odr_type == "sidewalk":
+            continue
+        w = max(ln.width_start, ln.width_end)
+        if ln.odr_type == "driving":
+            t_c = t_acc + 0.5 * w
+            req_r_neg = max(req_r_neg, t_c + min_turn_radius)
+            req_r_pos = max(req_r_pos, max(min_turn_radius - t_c, 1.5))
+        t_acc += w
+
+    return (max_t_left, max_t_right, req_r_pos, req_r_neg)
+
+
 def convert_hdlm_osm_to_xodr(
     osm_xml_or_path: str | Path,
     include_sd_fallback: bool = True,
@@ -1735,6 +1979,8 @@ def convert_hdlm_osm_to_xodr(
     default_sidewalk_width: float = 2.0,
     curb_gutter_buffer_width: float = 0.38,
     synthesize_unmarked_dividers: bool = True,
+    min_turn_radius: float = 4.5,
+    max_drivability_dev: float = 0.60,
 ) -> tuple[str, dict[str, Any]]:
     """
     Compiles a HERE HDLM-enriched OSM file into an OpenDRIVE 1.4 XML string.
@@ -2116,14 +2362,18 @@ def convert_hdlm_osm_to_xodr(
             for ln in right_lanes:
                 ln.width_start, ln.width_end = ln.width_end, ln.width_start
 
-        # Fit planView XML (passing active lateral lane extents so fold-prone cubic
-        # segments automatically use a curvature-minimizing G1 biarc)
-        init_max_t_left = sum(max(ln.width_start, ln.width_end) for ln in left_lanes if ln.odr_type != "sidewalk")
-        init_max_t_right = sum(max(ln.width_start, ln.width_end) for ln in right_lanes if ln.odr_type != "sidewalk")
+        # Fit planView XML (passing active lateral lane extents + driving-lane turning-radius
+        # bounds so fold-prone or overly tight segments automatically smooth within deviation caps)
+        init_ml, init_mr, init_r_pos, init_r_neg = _lanes_curvature_bounds(
+            left_lanes, right_lanes, min_turn_radius=min_turn_radius
+        )
         road_len, pv_xml = _fit_planview_xml(
             ref_pts,
-            max_t_left=init_max_t_left,
-            max_t_right=init_max_t_right,
+            max_t_left=init_ml,
+            max_t_right=init_mr,
+            req_r_pos=init_r_pos,
+            req_r_neg=init_r_neg,
+            max_drivability_dev=max_drivability_dev,
         )
         if road_len < 0.30 or not pv_xml:
             skipped_degenerate += 1
@@ -2438,8 +2688,25 @@ def convert_hdlm_osm_to_xodr(
                 main_pts, stub_pts = _split_polyline_at_dist(nb.ref_pts, orig_len - split_len)
                 frac = (orig_len - split_len) / max(orig_len, 0.1)
 
-            stub_len, stub_pv = _fit_planview_xml(stub_pts)
-            main_len, main_pv = _fit_planview_xml(main_pts)
+            nb_ml, nb_mr, nb_rp, nb_rn = _lanes_curvature_bounds(
+                nb.left_lanes, nb.right_lanes, min_turn_radius=min_turn_radius
+            )
+            stub_len, stub_pv = _fit_planview_xml(
+                stub_pts,
+                max_t_left=nb_ml,
+                max_t_right=nb_mr,
+                req_r_pos=nb_rp,
+                req_r_neg=nb_rn,
+                max_drivability_dev=max_drivability_dev,
+            )
+            main_len, main_pv = _fit_planview_xml(
+                main_pts,
+                max_t_left=nb_ml,
+                max_t_right=nb_mr,
+                req_r_pos=nb_rp,
+                req_r_neg=nb_rn,
+                max_drivability_dev=max_drivability_dev,
+            )
             if stub_len < 0.30 or main_len < 1.0 or not stub_pv or not main_pv:
                 continue
 
@@ -2727,9 +2994,15 @@ def convert_hdlm_osm_to_xodr(
                         for pt, cd in zip(new_ref_pts, cum_d)
                     ]
 
+                dec_w_max = max(new_w_entry, new_w_exit)
+                dec_rp = max(min_turn_radius - 0.5 * dec_w_max, 1.5) if (min_turn_radius > 0.0 and ln.odr_type == "driving") else 0.0
+                dec_rn = (0.5 * dec_w_max + min_turn_radius) if (min_turn_radius > 0.0 and ln.odr_type == "driving") else 0.0
                 new_len, new_pv = _fit_planview_xml(
                     new_ref_pts,
-                    max_t_right=max(new_w_entry, new_w_exit),
+                    max_t_right=dec_w_max,
+                    req_r_pos=dec_rp,
+                    req_r_neg=dec_rn,
+                    max_drivability_dev=max_drivability_dev,
                 )
                 if new_len < 0.30 or not new_pv:
                     continue
@@ -3198,21 +3471,22 @@ def convert_hdlm_osm_to_xodr(
                                 else:
                                     ln.taper_end_len = max(ln.taper_end_len, taper_len)
 
-    def _road_active_lateral_extents(rs: _HdRoadSpec) -> tuple[float, float]:
-        ml = sum(max(ln.width_start, ln.width_end) for ln in rs.left_lanes if ln.odr_type != "sidewalk")
-        mr = sum(max(ln.width_start, ln.width_end) for ln in rs.right_lanes if ln.odr_type != "sidewalk")
-        return (ml, mr)
+    def _road_active_curvature_bounds(rs: _HdRoadSpec) -> tuple[float, float, float, float]:
+        return _lanes_curvature_bounds(rs.left_lanes, rs.right_lanes, min_turn_radius=min_turn_radius)
 
     # Pass 1: Re-fit planView for any corridor road that received a G1 seam tangent pin
     for rid_t, (st_t, en_t) in seam_tangents.items():
         rspec_t = roads[rid_t]
-        ml, mr = _road_active_lateral_extents(rspec_t)
+        ml, mr, rp, rn = _road_active_curvature_bounds(rspec_t)
         new_l, new_pv = _fit_planview_xml(
             rspec_t.ref_pts,
             start_tangent=st_t,
             end_tangent=en_t,
             max_t_left=ml,
             max_t_right=mr,
+            req_r_pos=rp,
+            req_r_neg=rn,
+            max_drivability_dev=max_drivability_dev,
         )
         if new_l >= 0.30 and new_pv:
             rspec_t.length = new_l
@@ -3331,13 +3605,16 @@ def convert_hdlm_osm_to_xodr(
     # Re-fit planView for all junction connecting roads that received G1 seam tangent pins
     for rid_j, (st_j, en_j) in junc_seam_tangents.items():
         rspec_j = roads[rid_j]
-        ml, mr = _road_active_lateral_extents(rspec_j)
+        ml, mr, rp, rn = _road_active_curvature_bounds(rspec_j)
         new_l, new_pv = _fit_planview_xml(
             rspec_j.ref_pts,
             start_tangent=st_j,
             end_tangent=en_j,
             max_t_left=ml,
             max_t_right=mr,
+            req_r_pos=rp,
+            req_r_neg=rn,
+            max_drivability_dev=max_drivability_dev,
         )
         if new_l >= 0.30 and new_pv:
             rspec_j.length = new_l
@@ -3879,6 +4156,12 @@ def convert_hdlm_osm_to_xodr(
                 return w_base + (0.02 - w_base) * (3.0 * u * u - 2.0 * u * u * u)
             return w_lin
 
+        lane_osm_way_by_id: dict[int, str] = {
+            ln.odr_lane_id: ln.osm_way_id
+            for ln in (rspec.left_lanes + rspec.right_lanes)
+            if ln.osm_way_id
+        }
+
         def _emit_lane_xml(
             lane_desc: tuple[int, str, float, float, str, str, float | None, float, float, list[tuple[float, float, str, str]]],
             sec_idx: int,
@@ -3912,6 +4195,11 @@ def convert_hdlm_osm_to_xodr(
                 _emit_roadmarks_for_section(mk, col, mark_segs, s0, s1, always_emit=False)
             if spd is not None and ltype in ODR_CARRIAGEWAY_TYPES:
                 xml_parts.append(f'                        <speed sOffset="0" max="{spd:.0f}" unit="km/h" />')
+            if sec_idx == 0 and lid in lane_osm_way_by_id:
+                ow_esc = xml_escape(lane_osm_way_by_id[lid])
+                xml_parts.append(
+                    f'                        <userData><carlaLaneSource osmWayId="{ow_esc}" /></userData>'
+                )
             xml_parts.append("                    </lane>")
 
         has_active_inner_lane = any(
@@ -3950,6 +4238,10 @@ def convert_hdlm_osm_to_xodr(
                 xml_parts.append("                </right>")
             xml_parts.append("            </laneSection>")
         xml_parts.append("        </lanes>")
+        lg_esc = xml_escape(rspec.lane_group_id)
+        xml_parts.append(
+            f'        <userData><carlaSource source="hdlm" hereLaneGroup="{lg_esc}" /></userData>'
+        )
         xml_parts.append("    </road>")
 
     # Append clipped SD fallback roads
@@ -4264,3 +4556,506 @@ def generate_hdlm_stop_line_meshes(
             count += 1
 
     return vertices, triangles, normals, uvs, count
+
+
+# =============================================================================
+# Offline OpenDRIVE Drivability, Offset-Fold & Seam Continuity Validator
+# =============================================================================
+
+def validate_xodr_drivability(
+    xodr_xml: str,
+    carla_map: Any = None,
+    min_turn_radius: float = 4.1,
+    max_seam_gap: float = 0.05,
+    max_seam_heading_deg: float = 2.0,
+) -> dict[str, Any]:
+    """
+    Validates an OpenDRIVE XML string (using native `carla.Map` waypoints when supplied)
+    for physical vehicle drivability and seam continuity across both HDLM and SD roads:
+      1. Minimum driving-lane-centre turning radius (`R_lc < min_turn_radius`).
+      2. Offset-curve fold checks (`1 - t_edge * kappa <= 0`) on active non-sidewalk lanes.
+      3. Degenerate sharp micro-arcs (`length < 0.25 m` and `|curvature| > 0.5 /m`).
+      4. Driving-lane endpoint position gaps (`> max_seam_gap`) and heading jumps
+         (`> max_seam_heading_deg`) across corridor and junction seams.
+
+    Returns a structured report dict with counts and per-defect diagnostics naming
+    OpenDRIVE road/lane IDs, HERE lane group IDs, OSM way IDs, and HD/SD source tags.
+    """
+    root = ET.fromstring(xodr_xml)
+
+    # Identify HD junctions as a fallback classifier for older bundles lacking <userData>
+    hd_junc_ids: set[str] = set()
+    for j_el in root.findall("junction"):
+        jname = j_el.get("name", "")
+        if jname.startswith("HD_Junction_"):
+            hd_junc_ids.add(j_el.get("id", ""))
+
+    roads_by_id: dict[int, ET.Element] = {}
+    road_meta: dict[int, dict[str, Any]] = {}
+    lane_osm_ids: dict[tuple[int, int], str] = {}
+
+    tight_lanes: list[dict[str, Any]] = []
+    folded_roads: list[dict[str, Any]] = []
+    micro_arcs: list[dict[str, Any]] = []
+    seam_defects: list[dict[str, Any]] = []
+
+    hd_driving_lanes = 0
+    sd_driving_lanes = 0
+
+    for r in root.findall("road"):
+        rid = int(r.get("id", "0"))
+        rname = r.get("name", "")
+        rlen = float(r.get("length", "0.0"))
+        junc_str = r.get("junction", "-1")
+        is_junc = junc_str != "-1"
+
+        src_el = r.find("userData/carlaSource")
+        if src_el is not None:
+            source = "HD" if src_el.get("source", "").lower() == "hdlm" else "SD"
+            here_lg = src_el.get("hereLaneGroup", "")
+        else:
+            is_hd_guess = rname.startswith("HD_") or (junc_str in hd_junc_ids)
+            source = "HD" if is_hd_guess else "SD"
+            here_lg = rname[3:] if rname.startswith("HD_") else ""
+
+        roads_by_id[rid] = r
+        road_meta[rid] = {
+            "road_id": rid,
+            "road_name": rname,
+            "length": rlen,
+            "junction": junc_str,
+            "is_junction": is_junc,
+            "source": source,
+            "here_lane_group": here_lg,
+        }
+
+        # Collect lane widths, driving lane IDs, and OSM lane way IDs
+        lsec = r.find("lanes/laneSection")
+        if lsec is None:
+            continue
+        driving_lids: list[int] = []
+        t_left_edge = 0.0
+        t_right_edge = 0.0
+        for side in ("left", "right"):
+            side_el = lsec.find(side)
+            if side_el is None:
+                continue
+            for ln in side_el.findall("lane"):
+                lid = int(ln.get("id", "0"))
+                ltype = ln.get("type", "")
+                ls_el = ln.find("userData/carlaLaneSource")
+                if ls_el is not None and ls_el.get("osmWayId"):
+                    lane_osm_ids[(rid, lid)] = ls_el.get("osmWayId", "")
+                if ltype != "sidewalk":
+                    w_el = ln.find("width")
+                    w_a = float(w_el.get("a", "0.0")) if w_el is not None else 0.0
+                    w_b = float(w_el.get("b", "0.0")) if w_el is not None else 0.0
+                    w_max = max(w_a, w_a + w_b * rlen, 0.0)
+                    if side == "left":
+                        t_left_edge += w_max
+                    else:
+                        t_right_edge += w_max
+                if ltype == "driving":
+                    driving_lids.append(lid)
+
+        if source == "HD":
+            hd_driving_lanes += len(driving_lids)
+        else:
+            sd_driving_lanes += len(driving_lids)
+
+        # Analytic planView curvature check: offset-curve fold + micro-arc spikes
+        pv = r.find("planView")
+        if pv is not None:
+            min_fold_f = 1.0
+            worst_fold_s = 0.0
+            for g in pv.findall("geometry"):
+                s0 = float(g.get("s", "0.0"))
+                gL = float(g.get("length", "0.0"))
+                children = list(g)
+                if not children:
+                    continue
+                ch = children[0]
+                if ch.tag == "arc":
+                    k = float(ch.get("curvature", "0.0"))
+                    if gL < 0.25 and abs(k) > 0.5:
+                        micro_arcs.append({
+                            "road_id": rid,
+                            "road_name": rname,
+                            "source": source,
+                            "here_lane_group": here_lg,
+                            "s": round(s0, 3),
+                            "length_m": round(gL, 4),
+                            "curvature": round(k, 4),
+                            "radius_m": round(1.0 / abs(k), 4),
+                        })
+                    f = 1.0
+                    if t_left_edge > 0.0:
+                        f = min(f, 1.0 - t_left_edge * k)
+                    if t_right_edge > 0.0:
+                        f = min(f, 1.0 + t_right_edge * k)
+                    if f < min_fold_f:
+                        min_fold_f = f
+                        worst_fold_s = s0 + 0.5 * gL
+                elif ch.tag == "paramPoly3":
+                    bU = float(ch.get("bU", "1.0"))
+                    cU = float(ch.get("cU", "0.0"))
+                    dU = float(ch.get("dU", "0.0"))
+                    bV = float(ch.get("bV", "0.0"))
+                    cV = float(ch.get("cV", "0.0"))
+                    dV = float(ch.get("dV", "0.0"))
+                    pr = ch.get("pRange", "normalized")
+                    p_max = 1.0 if pr == "normalized" else gL
+                    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                        p = frac * p_max
+                        du = bU + 2.0 * cU * p + 3.0 * dU * p * p
+                        dv = bV + 2.0 * cV * p + 3.0 * dV * p * p
+                        ddu = 2.0 * cU + 6.0 * dU * p
+                        ddv = 2.0 * cV + 6.0 * dV * p
+                        spd = math.hypot(du, dv)
+                        if spd > 1e-9:
+                            k = (du * ddv - dv * ddu) / (spd * spd * spd)
+                            f = 1.0
+                            if t_left_edge > 0.0:
+                                f = min(f, 1.0 - t_left_edge * k)
+                            if t_right_edge > 0.0:
+                                f = min(f, 1.0 + t_right_edge * k)
+                            if f < min_fold_f:
+                                min_fold_f = f
+                                worst_fold_s = s0 + frac * gL
+            if min_fold_f <= 0.0:
+                folded_roads.append({
+                    "road_id": rid,
+                    "road_name": rname,
+                    "source": source,
+                    "is_junction": is_junc,
+                    "here_lane_group": here_lg,
+                    "min_fold_factor": round(min_fold_f, 4),
+                    "s": round(worst_fold_s, 2),
+                })
+
+        # Native carla.Map driving-lane-centre 3-point turning radius check
+        if carla_map is not None and driving_lids and rlen >= 0.5:
+            step = 0.25 if rlen <= 40.0 else 0.5
+            n_steps = int(rlen / step)
+            if n_steps >= 2:
+                for lid in driving_lids:
+                    pts: list[tuple[float, float, float]] = []
+                    for i in range(n_steps + 1):
+                        s_val = min(i * step, max(rlen - 1e-3, 0.0))
+                        wp = carla_map.get_waypoint_xodr(rid, lid, s_val)
+                        if wp is not None:
+                            loc = wp.transform.location
+                            pts.append((wp.s, loc.x, loc.y))
+                    if len(pts) < 3:
+                        continue
+                    min_r = float("inf")
+                    worst_s = 0.0
+                    for a, b, c in zip(pts, pts[1:], pts[2:]):
+                        ax, ay = a[1], a[2]
+                        bx, by = b[1], b[2]
+                        cx, cy = c[1], c[2]
+                        cross = abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+                        if cross > 1e-9:
+                            rad = (
+                                math.hypot(bx - ax, by - ay)
+                                * math.hypot(cx - bx, cy - by)
+                                * math.hypot(cx - ax, cy - ay)
+                                / (2.0 * cross)
+                            )
+                            if rad < min_r:
+                                min_r = rad
+                                worst_s = b[0]
+                    if min_r < min_turn_radius:
+                        tight_lanes.append({
+                            "road_id": rid,
+                            "lane_id": lid,
+                            "road_name": rname,
+                            "source": source,
+                            "is_junction": is_junc,
+                            "junction": junc_str,
+                            "here_lane_group": here_lg,
+                            "osm_way_id": lane_osm_ids.get((rid, lid), ""),
+                            "min_radius_m": round(min_r, 4),
+                            "s": round(worst_s, 2),
+                            "length_m": round(rlen, 2),
+                        })
+
+    # Seam continuity check (corridor + junction driving-lane transitions via carla.Map)
+    if carla_map is not None:
+        checked_seams: set[tuple[int, int, str, int, int, str]] = set()
+
+        def _check_lane_seam(
+            ra_id: int, la_id: int, end_a: str,
+            rb_id: int, lb_id: int, end_b: str,
+        ) -> None:
+            if ra_id == rb_id or ra_id not in road_meta or rb_id not in road_meta:
+                return
+            key = (
+                (ra_id, la_id, end_a, rb_id, lb_id, end_b)
+                if (ra_id, la_id, end_a) <= (rb_id, lb_id, end_b)
+                else (rb_id, lb_id, end_b, ra_id, la_id, end_a)
+            )
+            if key in checked_seams:
+                return
+            checked_seams.add(key)
+
+            len_a = road_meta[ra_id]["length"]
+            len_b = road_meta[rb_id]["length"]
+            if len_a < 0.05 or len_b < 0.05:
+                return
+            sa = 1e-3 if end_a == "start" else max(len_a - 1e-3, 0.0)
+            sb = 1e-3 if end_b == "start" else max(len_b - 1e-3, 0.0)
+            wp_a = carla_map.get_waypoint_xodr(ra_id, la_id, sa)
+            wp_b = carla_map.get_waypoint_xodr(rb_id, lb_id, sb)
+            if wp_a is None or wp_b is None:
+                return
+            gap = math.hypot(
+                wp_a.transform.location.x - wp_b.transform.location.x,
+                wp_a.transform.location.y - wp_b.transform.location.y,
+            )
+            ya = wp_a.transform.rotation.yaw
+            yb = wp_b.transform.rotation.yaw
+            d_yaw = abs((ya - yb + 180.0) % 360.0 - 180.0)
+            # Opposite contact orientations (start<->start or end<->end) can flip yaw by 180 deg
+            if end_a == end_b and d_yaw > 90.0:
+                d_yaw = abs(180.0 - d_yaw)
+            if gap > max_seam_gap or d_yaw > max_seam_heading_deg:
+                ma = road_meta[ra_id]
+                mb = road_meta[rb_id]
+                src = "HD" if (ma["source"] == "HD" and mb["source"] == "HD") else "SD"
+                seam_defects.append({
+                    "from_road": ra_id,
+                    "from_lane": la_id,
+                    "from_end": end_a,
+                    "to_road": rb_id,
+                    "to_lane": lb_id,
+                    "to_end": end_b,
+                    "source": src,
+                    "is_junction": ma["is_junction"] or mb["is_junction"],
+                    "from_here_lg": ma["here_lane_group"],
+                    "to_here_lg": mb["here_lane_group"],
+                    "gap_m": round(gap, 4),
+                    "heading_deg": round(d_yaw, 3),
+                })
+
+        # 1. Direct road-to-road links (corridor<->corridor & connecting->corridor)
+        for rid, r in roads_by_id.items():
+            link = r.find("link")
+            if link is None:
+                continue
+            lsecs = r.findall("lanes/laneSection")
+            if not lsecs:
+                continue
+            for end_name, tag_name, lsec_el in (
+                ("start", "predecessor", lsecs[0]),
+                ("end", "successor", lsecs[-1]),
+            ):
+                lk = link.find(tag_name)
+                if lk is None or lk.get("elementType") != "road":
+                    continue
+                nb_id = int(lk.get("elementId", "-1"))
+                nb_cp = lk.get("contactPoint", "")
+                if nb_cp not in ("start", "end"):
+                    continue
+                for side in ("left", "right"):
+                    s_el = lsec_el.find(side)
+                    if s_el is None:
+                        continue
+                    for ln in s_el.findall("lane"):
+                        if ln.get("type") != "driving":
+                            continue
+                        lid = int(ln.get("id", "0"))
+                        llk = ln.find(f"link/{tag_name}")
+                        if llk is not None:
+                            nb_lid = int(llk.get("id", "0"))
+                            if nb_lid != 0:
+                                _check_lane_seam(rid, lid, end_name, nb_id, nb_lid, nb_cp)
+
+        # 2. Junction <connection> links (incoming road -> connecting road)
+        for j_el in root.findall("junction"):
+            jid_str = j_el.get("id", "")
+            for conn in j_el.findall("connection"):
+                in_id = int(conn.get("incomingRoad", "-1"))
+                cn_id = int(conn.get("connectingRoad", "-1"))
+                cp = conn.get("contactPoint", "start")
+                if in_id == cn_id or in_id not in roads_by_id or cn_id not in roads_by_id or cp not in ("start", "end"):
+                    continue
+                # Determine which end of incomingRoad touches connectingRoad's `cp` end:
+                # 1) Prefer connectingRoad's explicit predecessor/successor contactPoint
+                cn_r = roads_by_id[cn_id]
+                cn_link = cn_r.find("link")
+                in_end: str | None = None
+                if cn_link is not None:
+                    cn_tag = "predecessor" if cp == "start" else "successor"
+                    cn_lk = cn_link.find(cn_tag)
+                    if (
+                        cn_lk is not None
+                        and cn_lk.get("elementType") == "road"
+                        and int(cn_lk.get("elementId", "-1")) == in_id
+                        and cn_lk.get("contactPoint") in ("start", "end")
+                    ):
+                        in_end = cn_lk.get("contactPoint")
+                # 2) Fallback: incomingRoad's <link> pointing to this junction
+                if in_end is None:
+                    in_r = roads_by_id[in_id]
+                    in_link = in_r.find("link")
+                    if in_link is not None:
+                        pr = in_link.find("predecessor")
+                        su = in_link.find("successor")
+                        pr_j = pr is not None and pr.get("elementType") == "junction" and pr.get("elementId") == jid_str
+                        su_j = su is not None and su.get("elementType") == "junction" and su.get("elementId") == jid_str
+                        if pr_j and not su_j:
+                            in_end = "start"
+                        elif su_j and not pr_j:
+                            in_end = "end"
+                # 3) Final fallback: pick whichever end of incomingRoad is geometrically closer
+                if in_end is None:
+                    len_in = road_meta[in_id]["length"]
+                    len_cn = road_meta[cn_id]["length"]
+                    s_cn = 1e-3 if cp == "start" else max(len_cn - 1e-3, 0.0)
+                    first_ll = conn.find("laneLink")
+                    fl0 = int(first_ll.get("from", "0")) if first_ll is not None else 0
+                    tl0 = int(first_ll.get("to", "0")) if first_ll is not None else 0
+                    wp_cn = carla_map.get_waypoint_xodr(cn_id, tl0, s_cn) if tl0 != 0 else None
+                    wp_in_s = carla_map.get_waypoint_xodr(in_id, fl0, 1e-3) if fl0 != 0 else None
+                    wp_in_e = carla_map.get_waypoint_xodr(in_id, fl0, max(len_in - 1e-3, 0.0)) if fl0 != 0 else None
+                    if wp_cn is not None and wp_in_s is not None and wp_in_e is not None:
+                        ds = math.hypot(
+                            wp_cn.transform.location.x - wp_in_s.transform.location.x,
+                            wp_cn.transform.location.y - wp_in_s.transform.location.y,
+                        )
+                        de = math.hypot(
+                            wp_cn.transform.location.x - wp_in_e.transform.location.x,
+                            wp_cn.transform.location.y - wp_in_e.transform.location.y,
+                        )
+                        in_end = "start" if ds <= de else "end"
+                    else:
+                        in_end = "end"
+                # Check driving laneLinks
+                cn_lsec = cn_r.find("lanes/laneSection")
+                cn_drv = set()
+                if cn_lsec is not None:
+                    for side in ("left", "right"):
+                        for ln in cn_lsec.findall(f"{side}/lane"):
+                            if ln.get("type") == "driving":
+                                cn_drv.add(int(ln.get("id", "0")))
+                for ll in conn.findall("laneLink"):
+                    fl = int(ll.get("from", "0"))
+                    tl = int(ll.get("to", "0"))
+                    if fl != 0 and tl in cn_drv:
+                        _check_lane_seam(in_id, fl, in_end, cn_id, tl, cp)
+
+    tight_lanes.sort(key=lambda x: x["min_radius_m"])
+    folded_roads.sort(key=lambda x: x["min_fold_factor"])
+    micro_arcs.sort(key=lambda x: -abs(x["curvature"]))
+    seam_defects.sort(key=lambda x: -(x["gap_m"] + 0.05 * x["heading_deg"]))
+
+    hd_tight = [x for x in tight_lanes if x["source"] == "HD"]
+    sd_tight = [x for x in tight_lanes if x["source"] == "SD"]
+    hd_folds = [x for x in folded_roads if x["source"] == "HD"]
+    sd_folds = [x for x in folded_roads if x["source"] == "SD"]
+    hd_seams = [x for x in seam_defects if x["source"] == "HD"]
+    sd_seams = [x for x in seam_defects if x["source"] == "SD"]
+
+    return {
+        "thresholds": {
+            "min_turn_radius_m": min_turn_radius,
+            "max_seam_gap_m": max_seam_gap,
+            "max_seam_heading_deg": max_seam_heading_deg,
+        },
+        "counts": {
+            "hd_driving_lanes": hd_driving_lanes,
+            "sd_driving_lanes": sd_driving_lanes,
+            "hd_tight_lanes": len(hd_tight),
+            "sd_tight_lanes": len(sd_tight),
+            "hd_folded_roads": len(hd_folds),
+            "sd_folded_roads": len(sd_folds),
+            "micro_arcs": len(micro_arcs),
+            "hd_seam_defects": len(hd_seams),
+            "sd_seam_defects": len(sd_seams),
+        },
+        "tight_lanes": tight_lanes,
+        "folded_roads": folded_roads,
+        "micro_arcs": micro_arcs,
+        "seam_defects": seam_defects,
+        "has_hd_issues": bool(hd_tight or hd_folds or hd_seams or any(m["source"] == "HD" for m in micro_arcs)),
+        "has_any_issues": bool(tight_lanes or folded_roads or seam_defects or micro_arcs),
+    }
+
+
+def format_drivability_report(
+    report: dict[str, Any],
+    max_hd_tight: int = 8,
+    max_sd_tight: int = 4,
+    max_seams: int = 5,
+    prefix: str = "[carla-map]",
+) -> list[str]:
+    """Formats a `validate_xodr_drivability` result into concise, actionable log lines."""
+    c = report["counts"]
+    th = report["thresholds"]
+    r_min = th["min_turn_radius_m"]
+    lines: list[str] = []
+
+    if not report["has_any_issues"]:
+        lines.append(
+            f"{prefix} Drivability check passed: {c['hd_driving_lanes']} HD + {c['sd_driving_lanes']} SD "
+            f"driving lanes (all R_lc >= {r_min:.2f} m, 0 folds, 0 seam defects)."
+        )
+        return lines
+
+    lines.append(
+        f"{prefix} Drivability audit (R_min={r_min:.2f} m, seam<={th['max_seam_gap_m']:.2f} m / "
+        f"{th['max_seam_heading_deg']:.1f} deg): "
+        f"HD tight={c['hd_tight_lanes']}/{c['hd_driving_lanes']}, folds={c['hd_folded_roads']}, "
+        f"seams={c['hd_seam_defects']} | "
+        f"SD tight={c['sd_tight_lanes']}/{c['sd_driving_lanes']}, folds={c['sd_folded_roads']}, "
+        f"seams={c['sd_seam_defects']} | micro-arcs={c['micro_arcs']}"
+    )
+
+    hd_tight = [x for x in report["tight_lanes"] if x["source"] == "HD"]
+    if hd_tight:
+        lines.append(f"{prefix}   Tightest HD driving lanes (R_lc < {r_min:.2f} m):")
+        for x in hd_tight[:max_hd_tight]:
+            here_s = f" HERE_LG={x['here_lane_group']}" if x["here_lane_group"] else ""
+            osm_s = f" OSM_way={x['osm_way_id']}" if x["osm_way_id"] else ""
+            kind = "junc" if x["is_junction"] else "corr"
+            lines.append(
+                f"{prefix}     - road {x['road_id']} lane {x['lane_id']} ({kind}, '{x['road_name']}'):"
+                f" R_lc={x['min_radius_m']:.2f} m at s={x['s']:.2f} m{here_s}{osm_s}"
+            )
+        if len(hd_tight) > max_hd_tight:
+            lines.append(f"{prefix}     ... and {len(hd_tight) - max_hd_tight} more HD tight lanes.")
+
+    sd_tight = [x for x in report["tight_lanes"] if x["source"] == "SD"]
+    if sd_tight:
+        lines.append(f"{prefix}   Tightest SD fallback driving lanes (R_lc < {r_min:.2f} m):")
+        for x in sd_tight[:max_sd_tight]:
+            kind = "junc" if x["is_junction"] else "corr"
+            lines.append(
+                f"{prefix}     - road {x['road_id']} lane {x['lane_id']} ({kind}, '{x['road_name']}'):"
+                f" R_lc={x['min_radius_m']:.2f} m at s={x['s']:.2f} m"
+            )
+        if len(sd_tight) > max_sd_tight:
+            lines.append(f"{prefix}     ... and {len(sd_tight) - max_sd_tight} more SD tight lanes.")
+
+    if report["folded_roads"]:
+        lines.append(f"{prefix}   Offset-folded roads (1 - t*k <= 0):")
+        for f in report["folded_roads"][:5]:
+            here_s = f" HERE_LG={f['here_lane_group']}" if f["here_lane_group"] else ""
+            lines.append(
+                f"{prefix}     - [{f['source']}] road {f['road_id']} ('{f['road_name']}'):"
+                f" min(1-t*k)={f['min_fold_factor']:.3f} at s={f['s']:.2f} m{here_s}"
+            )
+
+    if report["seam_defects"]:
+        lines.append(f"{prefix}   Seam continuity warnings:")
+        for s in report["seam_defects"][:max_seams]:
+            lg_s = f" HERE_LG={s['from_here_lg']}->{s['to_here_lg']}" if (s["from_here_lg"] or s["to_here_lg"]) else ""
+            lines.append(
+                f"{prefix}     - [{s['source']}] road {s['from_road']}/{s['from_lane']} -> "
+                f"road {s['to_road']}/{s['to_lane']}: gap={s['gap_m']:.3f} m, d_yaw={s['heading_deg']:.2f} deg{lg_s}"
+            )
+        if len(report["seam_defects"]) > max_seams:
+            lines.append(f"{prefix}     ... and {len(report['seam_defects']) - max_seams} more seam warnings.")
+
+    return lines

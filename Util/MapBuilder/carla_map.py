@@ -274,8 +274,10 @@ try:
     )
     from Util.MapBuilder.osm_hdlm_xodr import (
         convert_hdlm_osm_to_xodr,
+        format_drivability_report,
         generate_hdlm_stop_line_meshes,
         has_hdlm_lanes,
+        validate_xodr_drivability,
     )
     from Util.MapBuilder.osm_terrain import (
         build_osm_terrain_layers,
@@ -427,8 +429,10 @@ except ImportError:
     )
     from osm_hdlm_xodr import (
         convert_hdlm_osm_to_xodr,
+        format_drivability_report,
         generate_hdlm_stop_line_meshes,
         has_hdlm_lanes,
+        validate_xodr_drivability,
     )
     from osm_terrain import (
         build_osm_terrain_layers,
@@ -1155,6 +1159,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             synth_div = recipe_dict.get("opendrive_parameters", {}).get("synthesize_unmarked_dividers", True)
             if getattr(args, "no_synthesize_dividers", False):
                 synth_div = False
+            min_turn_r_cfg = float(getattr(args, "min_turn_radius", 4.1))
+            smooth_target_r = max(4.5, min_turn_r_cfg + 0.4) if min_turn_r_cfg > 0.0 else 0.0
             mode_label = "HD-first + clipped SD fallback" if include_sd else "HD-only"
             print(f"[carla-map] Detected HERE HDLM lane network in {osm_path.name}; compiling OpenDRIVE ({mode_label}, synthesize_unmarked_dividers={synth_div})...")
             xodr_xml_content, hdlm_stats = convert_hdlm_osm_to_xodr(
@@ -1163,6 +1169,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 add_corridor_sidewalks=True,
                 default_sidewalk_width=2.0,
                 synthesize_unmarked_dividers=synth_div,
+                min_turn_radius=smooth_target_r,
             )
             used_hdlm_roads = True
             print(
@@ -1203,15 +1210,38 @@ def cmd_build(args: argparse.Namespace) -> int:
         xodr_xml_content = clean_junction_sidewalks(xodr_xml_content)
         final_xodr_path.write_text(xodr_xml_content, encoding="utf-8")
 
-    # Validate OpenDRIVE with carla.Map
+    # Validate OpenDRIVE with carla.Map (syntax/topology + offline drivability & seam audit)
     try:
         carla_map = carla.Map(map_name, xodr_xml_content)
         waypoints = carla_map.generate_waypoints(2.0)
         topology = carla_map.get_topology()
-        print(f"[carla-map] OpenDRIVE validated successfully: {len(topology)} road segments, {len(waypoints)} waypoints.")
+        print(f"[carla-map] OpenDRIVE parsed successfully: {len(topology)} road segments, {len(waypoints)} waypoints.")
     except Exception as exc:
         print(f"[carla-map] ERROR: OpenDRIVE validation failed: {exc}")
         return 1
+
+    min_turn_r = float(getattr(args, "min_turn_radius", 4.1))
+    strict_drv = bool(getattr(args, "strict_drivability", False))
+    try:
+        drv_report = validate_xodr_drivability(
+            xodr_xml_content,
+            carla_map=carla_map,
+            min_turn_radius=min_turn_r,
+        )
+        for line in format_drivability_report(drv_report):
+            print(line)
+        if strict_drv and drv_report["has_any_issues"]:
+            c = drv_report["counts"]
+            print(
+                f"[carla-map] ERROR: Strict drivability check failed "
+                f"(HD tight={c['hd_tight_lanes']}, SD tight={c['sd_tight_lanes']}, "
+                f"folds={c['hd_folded_roads'] + c['sd_folded_roads']}, "
+                f"seams={c['hd_seam_defects'] + c['sd_seam_defects']}, "
+                f"micro-arcs={c['micro_arcs']})."
+            )
+            return 1
+    except Exception as exc:
+        print(f"[carla-map] Warning: Offline drivability audit skipped due to error: {exc}")
 
     # -------------------------------------------------------------------------
     # 2. Traffic Manager Cache (.bin) Compilation
@@ -3768,6 +3798,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
                         errors.append("OpenDRIVE contains 0 topology roads.")
                     else:
                         checks_passed += 1
+                        min_turn_r = float(getattr(args, "min_turn_radius", 4.1))
+                        strict_drv = bool(getattr(args, "strict_drivability", False))
+                        drv_report = validate_xodr_drivability(
+                            xodr_content,
+                            carla_map=test_map,
+                            min_turn_radius=min_turn_r,
+                        )
+                        for line in format_drivability_report(drv_report):
+                            print(line)
+                        if strict_drv and drv_report["has_any_issues"]:
+                            c = drv_report["counts"]
+                            errors.append(
+                                f"Strict drivability check failed (R_min={min_turn_r:.2f} m): "
+                                f"HD tight={c['hd_tight_lanes']}, SD tight={c['sd_tight_lanes']}, "
+                                f"folds={c['hd_folded_roads'] + c['sd_folded_roads']}, "
+                                f"seams={c['hd_seam_defects'] + c['sd_seam_defects']}, "
+                                f"micro-arcs={c['micro_arcs']}."
+                            )
+                        else:
+                            checks_passed += 1
                 except Exception as exc:
                     errors.append(f"OpenDRIVE XML failed CARLA parser validation: {exc}")
 
@@ -4189,6 +4239,8 @@ def main() -> int:
     p_build.add_argument("--models-manifest", help="Optional manifest.json describing OSM-referenced 3D model placements")
     p_build.add_argument("--no-osm-3d-models", action="store_true", help="Disable ingestion of OSM 3d:model / model references")
     p_build.add_argument("--road-source", choices=["auto", "hd", "sd"], default="auto", help="Road OpenDRIVE source: auto (HD-first + clipped SD fallback), hd (HD-only), or sd (legacy Osm2Odr)")
+    p_build.add_argument("--min-turn-radius", type=float, default=4.1, help="Minimum driving-lane-centre turning radius in meters for drivability audit and HDLM smoothing target (default: 4.1)")
+    p_build.add_argument("--strict-drivability", action="store_true", help="Fail build if OpenDRIVE drivability checks detect tight turns, offset folds, or seam defects")
     p_build.add_argument("--no-synthesize-dividers", action="store_true", help="Disable synthesizing dashed lane dividers on unmarked corridor and intersection boundaries (emit only observed HERE markings)")
     p_build.add_argument("--layer-elevation", type=float, default=None, help="Height separating OSM layers in meters (default: 0.0 or from recipe)")
     p_build.add_argument("--no-terrain", action="store_true", help="Disable procedural OSM terrain and landuse polygon generation")
@@ -4227,6 +4279,8 @@ def main() -> int:
     # verify
     p_verify = subparsers.add_parser("verify", help="Validate bundle structure, .cmesh headers, and OpenDRIVE")
     p_verify.add_argument("target", help="Path to .carlamap directory or .tar.gz bundle archive")
+    p_verify.add_argument("--min-turn-radius", type=float, default=4.1, help="Minimum driving-lane-centre turning radius threshold in meters (default: 4.1)")
+    p_verify.add_argument("--strict-drivability", action="store_true", help="Fail verification if OpenDRIVE drivability checks detect tight turns, offset folds, or seam defects")
 
     # install
     p_install = subparsers.add_parser("install", help="Install a .carlamap bundle into a CARLA server")
