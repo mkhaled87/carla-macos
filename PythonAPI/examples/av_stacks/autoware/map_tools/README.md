@@ -84,9 +84,21 @@ The driver orchestrates:
   autoware-contents maps). OpenDRIVE-derived data passes through unflipped;
   live actor/sensor data is flipped (`y := -y`). See `carla_common.py`.
 
+### Resuming a point-cloud sweep
+
+For long scans, pass `--checkpoint /path/to/scan.npz` to
+`generate_pointcloud_map.py`. Restart the server with the same map and rerun
+the same command to resume. Checkpoints are saved atomically after each
+downsampling batch; work since the latest checkpoint must be repeated after
+an interruption. They can be large and are retained after the PCD is written.
+Changing the map, capture poses, sensor settings, or clock settings rejects the
+checkpoint. If the point limit is reached, increase `--max-points` and resume.
+Avoid moving actors or changing the scene between runs.
+
 ## Tests
 
 ```bash
 python3 tests/test_pcd_io.py      # PCD writer/reader/voxel unit tests (numpy only)
+python3 tests/test_pointcloud_checkpoint.py
 bash -n fetch_prebuilt_maps.sh    # syntax check
 ```

@@ -24,10 +24,14 @@ ticking client. See carla_common.TickPolicy.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import os
 import queue
+import struct
 import sys
+import tempfile
 
 import numpy as np
 
@@ -72,6 +76,7 @@ def parse_args(argv=None):
                         "without it a synchronous world must be ticked by another client")
     p.add_argument("--keep-carla-frame", action="store_true",
                    help="debug: skip the final y flip and write CARLA left-handed coordinates")
+    p.add_argument("--checkpoint", help="save and resume progress in this checkpoint file")
     return p.parse_args(argv)
 
 
@@ -131,6 +136,63 @@ def drain_queue(q):
             return
 
 
+def checkpoint_metadata(carla_map, poses, settings, args):
+    pose_hash = hashlib.sha256()
+    for pose in poses:
+        p, r = pose.location, pose.rotation
+        pose_hash.update(struct.pack("<6d", p.x, p.y, p.z, r.roll, r.pitch, r.yaw))
+    options = (
+        "resolution", "waypoint_step", "capture_spacing", "lidar_height", "range",
+        "channels", "points_per_second", "upper_fov", "lower_fov",
+        "scans_per_pose", "settle_frames", "keep_carla_frame",
+    )
+    return json.dumps({
+        "version": 1,
+        "map_name": carla_map.name,
+        "opendrive_sha256": hashlib.sha256(carla_map.to_opendrive().encode("utf-8")).hexdigest(),
+        "poses_sha256": pose_hash.hexdigest(),
+        "pose_count": len(poses),
+        "synchronous_mode": settings.synchronous_mode,
+        "fixed_delta_seconds": settings.fixed_delta_seconds,
+        "options": {name: getattr(args, name) for name in options},
+    }, sort_keys=True)
+
+
+def save_checkpoint(path, metadata, next_index, cloud):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".pointcloud-checkpoint-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            np.savez(stream, metadata=metadata, next_index=next_index, cloud=cloud)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load_checkpoint(path, metadata, pose_count):
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            stored_metadata = str(data["metadata"].item())
+            next_index = int(data["next_index"].item())
+            cloud = data["cloud"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise RuntimeError(f"Cannot read checkpoint {path}: {exc}") from exc
+    if stored_metadata != metadata:
+        raise RuntimeError("Checkpoint does not match the current map, poses, or scan settings")
+    if not 0 <= next_index <= pose_count or cloud.ndim != 2 or cloud.shape[1] != 4:
+        raise RuntimeError("Checkpoint has invalid progress or point-cloud shape")
+    if cloud.dtype != np.float32 or any(
+        not np.isfinite(cloud[i:i + 1_000_000]).all()
+        for i in range(0, len(cloud), 1_000_000)
+    ):
+        raise RuntimeError("Checkpoint contains invalid point-cloud data")
+    return next_index, cloud
+
+
 def build_pointcloud(world, args):
     carla = import_carla()
     policy = TickPolicy(world, allow_tick=args.tick)
@@ -143,22 +205,38 @@ def build_pointcloud(world, args):
     print(f"{len(waypoints)} waypoints -> {len(poses)} capture poses "
           f"(spacing {args.capture_spacing} m)", flush=True)
 
-    bp = make_lidar_blueprint(world, args)
-    first = poses[0]
-    spawn_tf = carla.Transform(
-        carla.Location(first.location.x, first.location.y, first.location.z + args.lidar_height),
-        carla.Rotation(),
-    )
-    sensor = world.spawn_actor(bp, spawn_tf)
+    metadata = None
+    next_index = 0
+    cloud = np.empty((0, 4), dtype=np.float32)
+    if args.checkpoint:
+        if os.path.realpath(args.checkpoint) == os.path.realpath(args.out):
+            raise RuntimeError("Checkpoint and output paths must be different")
+        metadata = checkpoint_metadata(carla_map, poses, world.get_settings(), args)
+        if os.path.exists(args.checkpoint):
+            next_index, cloud = load_checkpoint(args.checkpoint, metadata, len(poses))
+            print(f"Resuming from pose {next_index}/{len(poses)} "
+                  f"with {cloud.shape[0]:,} points", flush=True)
+            if cloud.shape[0] > args.max_points:
+                raise RuntimeError("Checkpoint exceeds --max-points; increase it to resume")
+
     q = queue.Queue()
-    sensor.listen(q.put)
+    sensor = None
+    if next_index < len(poses):
+        bp = make_lidar_blueprint(world, args)
+        first = poses[next_index]
+        spawn_tf = carla.Transform(
+            carla.Location(first.location.x, first.location.y, first.location.z + args.lidar_height),
+            carla.Rotation(),
+        )
+        sensor = world.spawn_actor(bp, spawn_tf)
+        sensor.listen(q.put)
 
     raw_chunks = []
     raw_count = 0
-    cloud = np.empty((0, 4), dtype=np.float32)
     budget_hit = False
     try:
-        for i, pose in enumerate(poses):
+        for i in range(next_index, len(poses)):
+            pose = poses[i]
             tf = carla.Transform(
                 carla.Location(pose.location.x, pose.location.y, pose.location.z + args.lidar_height),
                 carla.Rotation(),
@@ -179,32 +257,49 @@ def build_pointcloud(world, args):
                 except queue.Empty:
                     raise RuntimeError(policy.timeout_hint())
                 pts = measurement_to_world_points(meas)
+                if args.checkpoint and not np.isfinite(pts).all():
+                    raise RuntimeError(f"Non-finite lidar data at pose {i + 1}")
                 if pts.shape[0]:
                     raw_chunks.append(pts)
                     raw_count += pts.shape[0]
             if raw_count >= RAW_CHUNK_LIMIT:
                 merged = np.vstack([cloud] + raw_chunks) if raw_chunks else cloud
                 cloud = voxel_downsample(merged, args.resolution)
+                del merged
                 raw_chunks, raw_count = [], 0
+                if args.checkpoint:
+                    save_checkpoint(args.checkpoint, metadata, i + 1, cloud)
                 if cloud.shape[0] > args.max_points:
                     budget_hit = True
             if (i + 1) % 10 == 0 or i == len(poses) - 1 or budget_hit:
                 print(f"  pose {i + 1}/{len(poses)}  downsampled={cloud.shape[0]:,}  "
                       f"pending_raw={raw_count:,}", flush=True)
             if budget_hit:
+                if args.checkpoint:
+                    raise RuntimeError(
+                        f"--max-points ({args.max_points:,}) exceeded at pose {i + 1}; "
+                        "increase it and resume from the checkpoint"
+                    )
                 print(f"WARNING: --max-points ({args.max_points:,}) exceeded; stopping the sweep "
                       f"early with partial coverage.", flush=True)
                 break
     finally:
-        sensor.stop()
-        sensor.destroy()
+        if sensor is not None:
+            sensor.stop()
+            sensor.destroy()
 
     merged = np.vstack([cloud] + raw_chunks) if raw_chunks else cloud
     cloud = voxel_downsample(merged, args.resolution)
+    del merged
     if cloud.shape[0] > args.max_points:
+        if args.checkpoint:
+            save_checkpoint(args.checkpoint, metadata, len(poses), cloud)
+            raise RuntimeError("Final cloud exceeds --max-points; increase it and resume")
         print(f"WARNING: truncating final cloud {cloud.shape[0]:,} -> {args.max_points:,} points",
               flush=True)
         cloud = cloud[: args.max_points]
+    if args.checkpoint:
+        save_checkpoint(args.checkpoint, metadata, len(poses), cloud)
     if not args.keep_carla_frame:
         # CARLA left-handed -> Autoware right-handed map frame (see carla_common).
         cloud[:, 1] *= -1.0

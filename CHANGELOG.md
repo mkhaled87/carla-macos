@@ -1,5 +1,7 @@
 ## LATEST Changes
 
+* Added optional checkpoint and resume support to the Autoware point-cloud map generator.
+
 <<<<<<< HEAD
 ### New features
 
