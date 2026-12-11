@@ -815,11 +815,24 @@ echo '{"ok": true, "load": true, "save": true, "seconds": 1.0, "error": ""}' > "
 
 
 class TestBuild(PackTestBase):
+    def setUp(self):
+        super().setUp()
+        self.repair_record = self.tmp / "material-repair-ran"
+        self.fake_editor('echo ran > "{}"\nprintf "ok\\n" > "$CARLA_RELEASE_MATERIAL_REPAIR_RESULT"\n'
+                         .format(self.repair_record))
+
+    def fake_editor(self, body):
+        editor = cp.editor_cmd(self.engine)
+        write(editor, "#!/bin/sh\n" + body)
+        os.chmod(str(editor), 0o755)
+
     def test_dry_run_prints_uat_command(self):
         self.init_and_add()
         rc, out, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
                            "--engine", self.engine, "--dry-run")
         self.assertEqual(rc, 0, err)
+        self.assertIn("run_release_material_repair.py", out)
+        self.assertFalse(self.repair_record.exists())
         cmd = out.strip().splitlines()[-1]
         self.assertTrue(cmd.startswith(str(self.engine / "Engine/Build/BatchFiles/RunUAT.sh") + " BuildCookRun"))
         for flag in ("-project=" + str(self.project), " -nocompileeditor ", " -nop4 ", " -skipbuild ",
@@ -932,6 +945,7 @@ class TestBuild(PackTestBase):
         rc, out, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
                            "--skip-cook", "--staged", staged, "--out", self.tmp / "out")
         self.assertEqual(rc, 0, err)
+        self.assertFalse(self.repair_record.exists())
         self.assertIn("was not staged", err)
         out_pack = self.tmp / "out" / PACK
         self.assertEqual((out_pack / "Content" / "Maps" / "OpenDrive" / "TestTown.xodr").read_text(), "<OpenDRIVE/>")
@@ -1020,8 +1034,9 @@ class TestBuild(PackTestBase):
         """A RunUAT.sh that records the .uplugin as the cooker would see it, then exits."""
         record = self.tmp / "uplugin-during-cook.json"
         write(self.engine / "Engine" / "Build" / "BatchFiles" / "RunUAT.sh",
-              '#!/bin/sh\nfor a in "$@"; do case "$a" in -dlcname=*) cp "${a#-dlcname=}" "%s";; esac; done\n'
-              'exit %d\n' % (record, exit_code))
+              '#!/bin/sh\ntest -f "%s" || exit 98\n'
+              'for a in "$@"; do case "$a" in -dlcname=*) cp "${a#-dlcname=}" "%s";; esac; done\n'
+              'exit %d\n' % (self.repair_record, record, exit_code))
         os.chmod(str(self.engine / "Engine" / "Build" / "BatchFiles" / "RunUAT.sh"), 0o755)
         return record
 
@@ -1045,6 +1060,7 @@ class TestBuild(PackTestBase):
         rc, out, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
                            "--engine", self.engine, "--staged", staged, "--out", self.tmp / "out")
         self.assertEqual(rc, 0, err)
+        self.assertTrue(self.repair_record.exists())
         seen = json.loads(record.read_text())
         self.assertFalse(seen["ExplicitlyLoaded"])
         self.assertFalse(seen["EnabledByDefault"])
@@ -1058,6 +1074,19 @@ class TestBuild(PackTestBase):
         self.assertEqual(rc, 0, err)
         self.assertFalse(record.exists())
         self.assertEqual(uplugin.read_bytes(), original)
+
+    def test_build_stops_before_uat_if_material_repair_fails(self):
+        self.init_and_add()
+        record = self.fake_uat(0)
+        for body, message in (("exit 7\n", "editor exited with code 7"),
+                              ("exit 0\n", "did not report success")):
+            with self.subTest(message=message):
+                self.fake_editor(body)
+                rc, _, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
+                                 "--engine", self.engine, "--out", self.tmp / "out")
+                self.assertEqual(rc, 1)
+                self.assertIn("release material repair failed", err)
+                self.assertFalse(record.exists())
 
     def test_build_restores_descriptor_when_uat_fails_or_is_interrupted(self):
         self.init_and_add()

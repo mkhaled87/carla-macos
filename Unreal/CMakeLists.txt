@@ -537,6 +537,12 @@ base content folder."
       -game
       ${CARLA_UE_BUILDSCW_FLAG}
     COMMAND
+      ${CARLA_UE_DLSS_ENV_COMMAND}
+      ${CARLA_CONTENT_PACKS_PYTHON}
+      ${CARLA_WORKSPACE_PATH}/Util/ContentRepair/run_release_material_repair.py
+      --engine ${CARLA_UNREAL_ENGINE_PATH}
+      --project ${CARLA_UE_PROJECT_PATH}
+    COMMAND
       ${CARLA_UE_UAT_COMMAND_PREFIX}
       BuildCookRun
       -project=${CARLA_UE_PROJECT_PATH}

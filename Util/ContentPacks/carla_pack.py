@@ -1881,10 +1881,22 @@ def cmd_build(args):
     cmd = uat_command(engine or "$" + ENGINE_ENV, project, uplugin, release, releases_root,
                       platform, args.config, maps, staging_dir, args.uat_arg,
                       include_base_content=not args.no_base_content)
+    repair = Path(__file__).resolve().parent.parent / "ContentRepair" / "run_release_material_repair.py"
+    repair_cmd = [sys.executable, str(repair), "--engine", str(engine or "$" + ENGINE_ENV),
+                  "--project", str(project)]
     if args.dry_run:
+        print(" ".join(shell_quote(c) for c in repair_cmd))
         print(" ".join(shell_quote(c) for c in cmd))
         return 0
     if not args.skip_cook:
+        if not repair.is_file():
+            raise PackError("release material repair runner not found: {}".format(repair))
+        try:
+            rc = subprocess.run(repair_cmd).returncode
+        except OSError as e:
+            raise PackError("cannot run release material repair: {}".format(e))
+        if rc != 0:
+            raise PackError("release material repair failed with exit code {}".format(rc))
         info("cooking {} as DLC based on {} ...".format(name, release))
         info(" ".join(shell_quote(c) for c in cmd))
         # the cooker only mounts /<Pack>/ while the descriptor is not ExplicitlyLoaded

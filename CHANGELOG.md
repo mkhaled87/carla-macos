@@ -1,5 +1,8 @@
 ## LATEST Changes
 
+* Included NVIDIA Vulkan and EGL loader manifests in release Docker images and ensured JSON-referenced bench, planter and trashcan meshes are cooked even when maps are restricted.
+* Run the guarded release material repair before package and content-pack cooks.
+
 <<<<<<< HEAD
 ### New features
 
