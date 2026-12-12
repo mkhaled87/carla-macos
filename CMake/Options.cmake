@@ -320,6 +320,12 @@ carla_option (
   OFF
 )
 
+carla_option (
+  CARLA_SKIP_CONTENT_REPAIR
+  "Skip running Util/ContentRepair/run_release_material_repair.py before package and content-pack cooks (e.g., when using newer upstream content where the materials are already fixed)."
+  OFF
+)
+
 set (
   CARLA_MAPS_TO_COOK
   ""

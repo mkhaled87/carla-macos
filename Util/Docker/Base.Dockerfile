@@ -70,6 +70,7 @@ RUN apt-get update && \
         libxdamage1 \
         libpango1.0-dev \
         libasound2-dev \
+        libfreetype-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Enable git lfs

@@ -97,6 +97,9 @@ function (carla_add_content_pack_target PACK_NAME)
   if (NOT "${CARLA_UNREAL_ENGINE_PATH}" STREQUAL "")
     list (APPEND COMMON_ARGS --engine ${CARLA_UNREAL_ENGINE_PATH})
   endif ()
+  if (CARLA_SKIP_CONTENT_REPAIR)
+    list (APPEND COMMON_ARGS --skip-material-repair)
+  endif ()
   carla_add_custom_target (
     pack-${PACK_NAME}
     "Cook content pack ${PACK_NAME} as DLC against the base release and tar it."
@@ -158,6 +161,9 @@ set (CARLA_ADDITIONAL_MAPS_ARGS
 )
 if (NOT "${CARLA_UNREAL_ENGINE_PATH}" STREQUAL "")
   list (APPEND CARLA_ADDITIONAL_MAPS_ARGS --engine ${CARLA_UNREAL_ENGINE_PATH})
+endif ()
+if (CARLA_SKIP_CONTENT_REPAIR)
+  list (APPEND CARLA_ADDITIONAL_MAPS_ARGS --skip-material-repair)
 endif ()
 
 carla_add_custom_target (

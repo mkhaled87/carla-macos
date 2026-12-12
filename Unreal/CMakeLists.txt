@@ -525,6 +525,18 @@ base content folder."
     )
   endif ()
 
+  set (CARLA_PACKAGE_REPAIR_COMMANDS)
+  if (NOT CARLA_SKIP_CONTENT_REPAIR)
+    set (CARLA_PACKAGE_REPAIR_COMMANDS
+      COMMAND
+        ${CARLA_UE_DLSS_ENV_COMMAND}
+        ${CARLA_CONTENT_PACKS_PYTHON}
+        ${CARLA_WORKSPACE_PATH}/Util/ContentRepair/run_release_material_repair.py
+        --engine ${CARLA_UNREAL_ENGINE_PATH}
+        --project ${CARLA_UE_PROJECT_PATH}
+    )
+  endif ()
+
   carla_add_custom_target (
     ${TARGET_NAME}
     "Create a CARLA package in ${PACKAGE_CONFIGURATION} mode."
@@ -536,12 +548,7 @@ base content folder."
       -project=${CARLA_UE_PROJECT_PATH}
       -game
       ${CARLA_UE_BUILDSCW_FLAG}
-    COMMAND
-      ${CARLA_UE_DLSS_ENV_COMMAND}
-      ${CARLA_CONTENT_PACKS_PYTHON}
-      ${CARLA_WORKSPACE_PATH}/Util/ContentRepair/run_release_material_repair.py
-      --engine ${CARLA_UNREAL_ENGINE_PATH}
-      --project ${CARLA_UE_PROJECT_PATH}
+    ${CARLA_PACKAGE_REPAIR_COMMANDS}
     COMMAND
       ${CARLA_UE_UAT_COMMAND_PREFIX}
       BuildCookRun

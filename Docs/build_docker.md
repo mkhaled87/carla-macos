@@ -58,7 +58,7 @@ docker build -t carlasim/carla:1.0 .
 
 A package you build yourself with the `package` target is also left extracted in the build directory, for example `Build/Release/Package/Carla-<version>-Linux-Shipping/` with the `Release` preset: run `docker build` from that folder. The image is then run as described below.
 
-Before a package cook, the build runs `Util/ContentRepair/fix_release_materials.py` in Unreal Editor to repair four upstream content materials. It modifies the separate content checkout, is safe to rerun, and stops the build if its expected inputs have changed. Record the source and content revisions used for a release. For a direct Unreal or UAT cook outside the package targets, run `python3 Util/ContentRepair/run_release_material_repair.py --engine /path/to/UnrealEngine --project Unreal/CarlaUnreal/CarlaUnreal.uproject` first.
+Before a package cook, the build runs `Util/ContentRepair/fix_release_materials.py` in Unreal Editor to repair four upstream content materials. It modifies the separate content checkout, is safe to rerun, and stops the build if its expected inputs have changed (pass `-DCARLA_SKIP_CONTENT_REPAIR=ON` to CMake to opt out when using newer upstream content). Record the source and content revisions used for a release. For a direct Unreal or UAT cook outside the package targets, run `python3 Util/ContentRepair/run_release_material_repair.py --engine /path/to/UnrealEngine --project Unreal/CarlaUnreal/CarlaUnreal.uproject` first.
 
 Packages built from this source include NVIDIA Vulkan and EGL vendor manifests in their Dockerfile, so no additional loader configuration is needed when running the resulting image with the NVIDIA Container Toolkit. Published or older images may use a different Dockerfile.
 
@@ -79,7 +79,7 @@ docker run \
 ```sh
 docker run \
     --runtime=nvidia \
-    --gpus device=0 \
+    --gpus all \
     --net=host \
     carlasim/carla:1.0 bash CarlaUnreal.sh -RenderOffScreen -nosound
 ```

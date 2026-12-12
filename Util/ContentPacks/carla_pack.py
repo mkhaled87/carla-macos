@@ -1822,8 +1822,9 @@ def cmd_create(args):
     return cmd_build(argparse.Namespace(
         pack=str(pack_dir), base=str(base), maps=None, config=args.config, platform=args.platform,
         engine=args.engine, out=args.out, work=None, staged=None, asset_registry=None, uat_arg=[],
-        no_base_content=False, rename=False, skip_cook=False, dry_run=args.dry_run,
-        root=args.root, project=args.project))
+        no_base_content=False, rename=False, skip_cook=False,
+        skip_material_repair=getattr(args, "skip_material_repair", False),
+        dry_run=args.dry_run, root=args.root, project=args.project))
 
 
 def cmd_build(args):
@@ -1881,22 +1882,25 @@ def cmd_build(args):
     cmd = uat_command(engine or "$" + ENGINE_ENV, project, uplugin, release, releases_root,
                       platform, args.config, maps, staging_dir, args.uat_arg,
                       include_base_content=not args.no_base_content)
+    skip_repair = getattr(args, "skip_material_repair", False)
     repair = Path(__file__).resolve().parent.parent / "ContentRepair" / "run_release_material_repair.py"
     repair_cmd = [sys.executable, str(repair), "--engine", str(engine or "$" + ENGINE_ENV),
                   "--project", str(project)]
     if args.dry_run:
-        print(" ".join(shell_quote(c) for c in repair_cmd))
+        if not skip_repair:
+            print(" ".join(shell_quote(c) for c in repair_cmd))
         print(" ".join(shell_quote(c) for c in cmd))
         return 0
     if not args.skip_cook:
-        if not repair.is_file():
-            raise PackError("release material repair runner not found: {}".format(repair))
-        try:
-            rc = subprocess.run(repair_cmd).returncode
-        except OSError as e:
-            raise PackError("cannot run release material repair: {}".format(e))
-        if rc != 0:
-            raise PackError("release material repair failed with exit code {}".format(rc))
+        if not skip_repair:
+            if not repair.is_file():
+                raise PackError("release material repair runner not found: {}".format(repair))
+            try:
+                rc = subprocess.run(repair_cmd).returncode
+            except OSError as e:
+                raise PackError("cannot run release material repair: {}".format(e))
+            if rc != 0:
+                raise PackError("release material repair failed with exit code {}".format(rc))
         info("cooking {} as DLC based on {} ...".format(name, release))
         info(" ".join(shell_quote(c) for c in cmd))
         # the cooker only mounts /<Pack>/ while the descriptor is not ExplicitlyLoaded
@@ -2427,6 +2431,8 @@ def build_parser():
     sp.add_argument("--out", default=None, help="output dir (default: <pack>/Saved/CarlaPack/out)")
     sp.add_argument("--import", dest="import_map", action="store_true",
                     help="copy the maps under /<Pack>/ with the editor instead of shipping them in place")
+    sp.add_argument("--skip-material-repair", action="store_true",
+                    help="skip the pre-cook release material repair (e.g., for newer content)")
     sp.add_argument("--dry-run", action="store_true", help="init and add, then only print the cook command")
     sp.set_defaults(func=cmd_create)
 
@@ -2458,6 +2464,8 @@ def build_parser():
                          "UAT's <Pack>CarlaUnreal-<Platform>.* (the server mounts either; off by default)")
     sp.add_argument("--skip-cook", action="store_true", help="do not run UAT; package what is "
                     "already under --staged")
+    sp.add_argument("--skip-material-repair", action="store_true",
+                    help="skip the pre-cook release material repair (e.g., for newer content)")
     sp.add_argument("--dry-run", action="store_true",
                     help="print the UAT command line and exit (a tarball --base is still extracted "
                          "into the work dir; the pack sources are not touched)")

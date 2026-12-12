@@ -58,7 +58,7 @@ WALKERS = {"Walkers": [{"Id": "9001", "Class": "/TestPack/Blueprints/Walkers/BP_
 
 class PackTestBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="carla-pack-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="carla-pack-test-")).resolve()
         self.project_dir = self.tmp / "Unreal" / "CarlaUnreal"
         self.project = write(self.project_dir / "CarlaUnreal.uproject", "{}")
         self.root = self.project_dir / "Plugins" / "Packs"
@@ -366,7 +366,7 @@ echo '{"ok": true, "load": true, "save": true, "seconds": 1.0, "error": ""}' > "
 """
 
     def fake_editor(self, script=None):
-        editor = self.engine / "Engine" / "Binaries" / "Linux" / "UnrealEditor-Cmd"
+        editor = cp.editor_cmd(self.engine)
         write(editor, script or self.FAKE_EDITOR)
         editor.chmod(0o755)
         return editor
@@ -1087,6 +1087,30 @@ class TestBuild(PackTestBase):
                 self.assertEqual(rc, 1)
                 self.assertIn("release material repair failed", err)
                 self.assertFalse(record.exists())
+
+    def test_skip_material_repair_omits_editor_and_runs_uat(self):
+        self.init_and_add()
+        rc, out, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
+                           "--engine", self.engine, "--skip-material-repair", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("run_release_material_repair.py", out)
+        self.assertFalse(self.repair_record.exists())
+
+        # Even if the editor would fail, --skip-material-repair bypasses it and invokes UAT directly
+        self.fake_editor("exit 99\n")
+        uat_ran = self.tmp / "uat-ran"
+        write(self.engine / "Engine" / "Build" / "BatchFiles" / "RunUAT.sh",
+              '#!/bin/sh\necho ran > "%s"\nexit 0\n' % uat_ran)
+        os.chmod(str(self.engine / "Engine" / "Build" / "BatchFiles" / "RunUAT.sh"), 0o755)
+        staged = self.tmp / "Staged"
+        self.fake_staged(staged)
+        self.fake_unrealpak()
+        rc, _, err = run("build", PACK, "--project", self.project, "--base", self.base_tar,
+                         "--engine", self.engine, "--staged", staged, "--out", self.tmp / "out",
+                         "--skip-material-repair")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(uat_ran.exists())
+        self.assertFalse(self.repair_record.exists())
 
     def test_build_restores_descriptor_when_uat_fails_or_is_interrupted(self):
         self.init_and_add()

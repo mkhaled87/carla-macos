@@ -15,12 +15,15 @@ def main():
     parser.add_argument("--project", type=Path, required=True)
     args = parser.parse_args()
 
+    engine = args.engine.expanduser().resolve()
+    project = args.project.expanduser().resolve()
+
     if os.name == "nt":
-        editor = args.engine / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+        editor = engine / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
     elif sys.platform == "darwin":
-        editor = args.engine / "Engine/Binaries/Mac/UnrealEditor-Cmd"
+        editor = engine / "Engine/Binaries/Mac/UnrealEditor-Cmd"
     else:
-        editor = args.engine / "Engine/Binaries/Linux/UnrealEditor-Cmd"
+        editor = engine / "Engine/Binaries/Linux/UnrealEditor-Cmd"
     script = Path(__file__).resolve().with_name("fix_release_materials.py")
 
     with tempfile.TemporaryDirectory(prefix="carla-material-repair-") as directory:
@@ -28,7 +31,7 @@ def main():
         env = os.environ.copy()
         env["CARLA_RELEASE_MATERIAL_REPAIR_RESULT"] = str(result)
         command = [
-            str(editor), str(args.project), "-run=pythonscript", "-script={}".format(script),
+            str(editor), str(project), "-run=pythonscript", "-script={}".format(script),
             "-unattended", "-nop4", "-nosplash", "-nosound", "-NullRHI",
             "-stdout", "-FullStdOutLogOutput",
         ]

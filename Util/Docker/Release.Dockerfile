@@ -27,8 +27,6 @@ USER carla
 
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV NVIDIA_DRIVER_CAPABILITIES=all
-ENV VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
-ENV __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
 ENV SDL_VIDEODRIVER="x11"
 
 # You can also run CARLA in offscreen mode with -RenderOffScreen
