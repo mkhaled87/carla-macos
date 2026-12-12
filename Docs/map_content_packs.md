@@ -32,6 +32,8 @@ cmake --build Build --target package-additional-maps
 
 `package-additional-maps-dry-run` prints the cook command without running it. The same works without CMake: `carla-pack create MyTowns --maps-file my_maps.json` (or the map names as arguments). See [Existing CARLA towns](content_authoring_packs.md#a-existing-carla-towns) for the options.
 
+Content-pack cooks also run the guarded release material repair first. This modifies the separate content checkout and fails the build if the expected material inputs have changed. `--dry-run` and `--skip-cook` do not run the repair.
+
 ## Towns in AdditionalMaps
 
 | Map name | Summary | |

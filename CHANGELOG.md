@@ -1,8 +1,9 @@
 ## LATEST Changes
 
+* Included NVIDIA Vulkan and EGL loader manifests in release Docker images and ensured JSON-referenced bench, planter and trashcan meshes are cooked even when maps are restricted.
+* Run the guarded release material repair before package and content-pack cooks (opt out with `-DCARLA_SKIP_CONTENT_REPAIR=ON` or `--skip-material-repair`).
 * Added optional checkpoint and resume support to the Autoware point-cloud map generator.
 
-<<<<<<< HEAD
 ### New features
 
 #### Unreal Engine 5.8

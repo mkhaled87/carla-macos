@@ -58,6 +58,10 @@ docker build -t carlasim/carla:1.0 .
 
 A package you build yourself with the `package` target is also left extracted in the build directory, for example `Build/Release/Package/Carla-<version>-Linux-Shipping/` with the `Release` preset: run `docker build` from that folder. The image is then run as described below.
 
+Before a package cook, the build runs `Util/ContentRepair/fix_release_materials.py` in Unreal Editor to repair four upstream content materials. It modifies the separate content checkout, is safe to rerun, and stops the build if its expected inputs have changed. Record the source and content revisions used for a release. For a direct Unreal or UAT cook outside the package targets, run `python3 Util/ContentRepair/run_release_material_repair.py --engine /path/to/UnrealEngine --project Unreal/CarlaUnreal/CarlaUnreal.uproject` first.
+
+Packages built from this source include NVIDIA Vulkan and EGL vendor manifests in their Dockerfile, so no additional loader configuration is needed when running the resulting image with the NVIDIA Container Toolkit. Published or older images may use a different Dockerfile.
+
 ---
 ## Run the image
 
@@ -75,9 +79,8 @@ docker run \
 ```sh
 docker run \
     --runtime=nvidia \
+    --gpus device=0 \
     --net=host \
-    --env=NVIDIA_VISIBLE_DEVICES=all \
-    --env=NVIDIA_DRIVER_CAPABILITIES=all \
     carlasim/carla:1.0 bash CarlaUnreal.sh -RenderOffScreen -nosound
 ```
 
@@ -110,7 +113,7 @@ docker run \
 ```
 
 !!! Note
-    `--net=host` gives the container the host's ports directly. Without it, publish the ports CARLA uses explicitly: `-p 2000-2002:2000-2002`. The native ROS 2 interface is started the same way as outside a container, by appending `-ros2` to the `CarlaUnreal.sh` command.
+    `--net=host` gives the container the host's ports directly and exposes its services on the host network. Without it, publish the ports CARLA uses explicitly, for example `-p 127.0.0.1:2000-2002:2000-2002` for local clients. Native ROS 2 may require additional network configuration; enable it with `-ros2`, for example `-ros2 -rmw=cyclonedds -ros-domain-id=0`.
 
 ---
 ## Get the client library
