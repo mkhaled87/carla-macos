@@ -75,8 +75,6 @@ TrafficManagerLocal::TrafficManagerLocal(
                                       collision_frame,
                                       tl_frame,
                                       control_frame,
-                                      random_device,
-                                      local_map,
                                       large_vehicles)),
 
     vehicle_light_stage(VehicleLightStage(vehicle_id_list,
@@ -564,7 +562,7 @@ std::vector<ActorId> TrafficManagerLocal::GetRegisteredVehiclesIDs() {
 
 void TrafficManagerLocal::SetRandomDeviceSeed(const uint64_t _seed) {
   seed = _seed;
-  random_device = RandomGenerator(seed);
+  random_device = UniformPRNG(seed);
   world.ResetAllTrafficLights();
 }
 

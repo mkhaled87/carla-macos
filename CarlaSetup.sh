@@ -143,6 +143,21 @@ if [ $skip_prerequisites -eq 0 ]; then
     else
         echo "Installing prerequisites..."
         bash -x Util/SetupUtils/InstallPrerequisites.sh --python-path="$python_path"
+
+        # Environment changes made by the prerequisite child process do not
+        # propagate here.
+        cmake_minimum_version=3.28.0
+        cmake_bin_path=/opt/cmake-3.28.3-linux-x86_64/bin
+        cmake_version=$(
+            cmake --version 2>/dev/null |
+                grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' |
+                head -n 1
+        )
+        if [ -x "$cmake_bin_path/cmake" ] && \
+            { [ -z "$cmake_version" ] ||
+                ! dpkg --compare-versions "$cmake_version" ge "$cmake_minimum_version"; }; then
+            export PATH="$cmake_bin_path:$PATH"
+        fi
     fi
 else
     echo "Skipping prerequisites install step."
@@ -191,12 +206,7 @@ else
         GIT_LOCAL_TOKEN=${GIT_CREDENTIALS_INFO[1]}
         UE5_URL=https://$GIT_LOCAL_USER:$GIT_LOCAL_TOKEN@github.com/CarlaUnreal/UnrealEngine.git
     fi
-    CARLA_UNREAL_COMMIT="0703595a065dee51538720027ce9cc05bd464517"
-    git clone -b ue58-dev-carla $UE5_URL UnrealEngine5_carla
-    pushd UnrealEngine5_carla
-    echo "Checking out pinned Unreal Engine commit $CARLA_UNREAL_COMMIT..."
-    git checkout $CARLA_UNREAL_COMMIT
-    popd
+    git clone --single-branch --depth 1 -b ue58-dev-carla $UE5_URL UnrealEngine5_carla
     export CARLA_UNREAL_ENGINE_PATH="$(cd UnrealEngine5_carla && pwd)"
     popd
 fi

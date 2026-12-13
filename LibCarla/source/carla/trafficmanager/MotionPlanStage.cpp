@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 #include "carla/client/TrafficSign.h"
 #include "carla/client/TrafficLight.h"
@@ -44,8 +45,6 @@ MotionPlanStage::MotionPlanStage(
   const CollisionFrame&collision_frame,
   const TLFrame &tl_frame,
   ControlFrame &output_array,
-  RandomGenerator &random_device,
-  const LocalMapPtr &local_map,
   std::unordered_map<ActorId, std::pair<float, bool>> &large_vehicles)
     : vehicle_id_list(vehicle_id_list),
     simulation_state(simulation_state),
@@ -60,8 +59,6 @@ MotionPlanStage::MotionPlanStage(
     collision_frame(collision_frame),
     tl_frame(tl_frame),
     output_array(output_array),
-    random_device(random_device),
-    local_map(local_map),
     large_vehicles(large_vehicles) {}
 
 void MotionPlanStage::SetCycleTimestamp(const cc::Timestamp &timestamp) {
@@ -669,8 +666,12 @@ float MotionPlanStage::GetLandmarkTargetVelocity(const SimpleWaypoint& waypoint,
       } else if (landmark_type == "205") {  // Yield
         minimum_velocity = YIELD_TARGET_VELOCITY;
       } else if (landmark_type == "274") {  // Speed limit
-        float value = static_cast<float>(landmark->GetValue()) / 3.6f;
-        value = parameters.GetVehicleTargetVelocity(actor_id, value);
+        const std::optional<double> limit = landmark->GetSpeedLimitKmh();
+        if (!limit.has_value()) {
+          continue;
+        }
+        const float value = parameters.GetVehicleTargetVelocity(
+            actor_id, static_cast<float>(*limit)) / 3.6f;
         minimum_velocity = (value < max_target_velocity) ? value : max_target_velocity;
       } else {
         continue;

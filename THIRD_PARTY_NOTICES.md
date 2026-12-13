@@ -37,8 +37,8 @@ The following third-party libraries are bundled as dynamic libraries, static lib
 | **esmini** (`libesminiLib.dylib`, `libesminiRMLib.dylib`) | `v3.10.2` | **MPL-2.0** | [`LICENSES/MPL-2.0.txt`](LICENSES/MPL-2.0.txt) | <https://github.com/esmini/esmini/releases/tag/v3.10.2> |
 | **Eclipse Cyclone DDS** (`libddsc.dylib`) | `0.10.5` | **EPL-2.0** or **EDL-1.0** | [`LICENSES/CycloneDDS-EPL-2.0-and-EDL-1.0.txt`](LICENSES/CycloneDDS-EPL-2.0-and-EDL-1.0.txt), [`LICENSES/CycloneDDS-NOTICE.md`](LICENSES/CycloneDDS-NOTICE.md) | <https://github.com/eclipse-cyclonedds/cyclonedds/tree/0.10.5> |
 | **Eclipse Zenoh-C** (`libzenohc.a`) | `1.8.0` | **EPL-2.0 OR Apache-2.0** *(Apache-2.0 elected)* | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eclipse-zenoh/zenoh-c/tree/1.8.0> |
-| **eProsima Fast-DDS** (`libfastrtps.dylib`) | `v2.14.6` | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eProsima/Fast-DDS/tree/v2.14.6> |
-| **eProsima Fast-CDR** (`libfastcdr.dylib`) | `2.2.x` (`2.2.7`) | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eProsima/Fast-CDR> |
+| **eProsima Fast-DDS** (`libfastrtps.dylib`) | `v2.14.7` | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eProsima/Fast-DDS/tree/v2.14.7> |
+| **eProsima Fast-CDR** (`libfastcdr.dylib`) | `2.2.x` (`2.2.8`) | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eProsima/Fast-CDR> |
 | **`foonathan_memory_vendor`** | `master` | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/eProsima/foonathan_memory_vendor> |
 | **`foonathan/memory`** (`libfoonathan_memory.dylib`) | `0.7.4` | **Zlib** | [`LICENSES/Zlib-foonathan_memory.txt`](LICENSES/Zlib-foonathan_memory.txt) | <https://github.com/foonathan/memory> |
 | **Intel oneTBB** (`libtbb.12.dylib`, `libtbbmalloc.2.dylib`) | `v2022.3.0` | **Apache-2.0** | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) | <https://github.com/uxlfoundation/oneTBB/tree/v2022.3.0> |

@@ -9,9 +9,6 @@ using EpicGames.Core;
 public class Carla :
   ModuleRules
 {
-  [CommandLine("-verbose")]
-  bool Verbose = false;
-
   [CommandLine("-carsim")]
   bool EnableCarSim = false;
 
@@ -37,7 +34,7 @@ public class Carla :
     bUseRTTI = true;
     // UE 5.8 escalates -Wshadow to an error by default; keep it as a warning
     // until the existing field-shadowing in V2X/PathLossModel et al. is cleaned up.
-    ShadowVariableWarningLevel = WarningLevel.Warning;
+    CppCompileWarningSettings.ShadowVariableWarningLevel = WarningLevel.Warning;
     
     void AddDynamicLibrary(string library)
     {
@@ -152,7 +149,7 @@ public class Carla :
       "MeshDescription",
       "Projects",
       // Runtime PCG scattering (street furniture) on AOpenDriveGenerator;
-      // PCG is an engine plugin, EnabledByDefault, no .uproject entry needed.
+      // the PCG plugin is declared in Carla.uplugin.
       "PCG"
     });
 
@@ -205,10 +202,10 @@ public class Carla :
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfoonathan_memory-0.7.4.so"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastcdr.so"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastcdr.so.2"));
-        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastcdr.so.2.2.7"));
+        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastcdr.so.2.2.8"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastrtps.so"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastrtps.so.2.14"));
-        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastrtps.so.2.14.6"));
+        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libfastrtps.so.2.14.7"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libddsc.so"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libddsc.so.0"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesLinuxPath, "libddsc.so.0.10.5"));
@@ -225,10 +222,10 @@ public class Carla :
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfoonathan_memory-0.7.4.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastcdr.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastcdr.2.dylib"));
-        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastcdr.2.2.7.dylib"));
+        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastcdr.2.2.8.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastrtps.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastrtps.2.14.dylib"));
-        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastrtps.2.14.6.dylib"));
+        RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libfastrtps.2.14.7.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libddsc.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libddsc.0.dylib"));
         RuntimeDependencies.Add(Path.Combine(CarlaPluginBinariesMacPath, "libddsc.0.10.5.dylib"));
