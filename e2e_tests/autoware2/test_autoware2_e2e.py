@@ -208,7 +208,7 @@ def wait_for_carla_ready(
     pythonapi_dir = carla_root / "PythonAPI"
     for p in (str(pythonapi_dir), str(pythonapi_dir / "carla")):
         if os.path.isdir(p) and p not in sys.path:
-            sys.path.insert(0, p)
+            sys.path.append(p)
     import carla  # noqa: E402
 
     deadline = time.monotonic() + timeout_sec

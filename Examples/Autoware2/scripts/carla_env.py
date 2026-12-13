@@ -34,12 +34,14 @@ def find_carla_root() -> Path:
 
 
 def setup_pythonapi() -> Path:
-    """Add CARLA PythonAPI and esmini directories to sys.path and import carla."""
+    """Expose CARLA PythonAPI (including `esmini`) without shadowing an installed `carla` wheel."""
     carla_root = find_carla_root()
     pythonapi_dir = carla_root / "PythonAPI"
     carla_pkg_dir = pythonapi_dir / "carla"
+    # Append rather than prepend so a pip-installed `carla` wheel in site-packages
+    # is never shadowed by the uncompiled `PythonAPI/carla/` source directory on a clean checkout.
     for path in (pythonapi_dir, carla_pkg_dir):
         path_str = str(path)
         if path.is_dir() and path_str not in sys.path:
-            sys.path.insert(0, path_str)
+            sys.path.append(path_str)
     return carla_root
