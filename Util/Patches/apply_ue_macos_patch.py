@@ -36,6 +36,9 @@ def _replace_unique(text: str, old: str, new: str, label: str) -> str:
 
 
 def _patch_apple_sdk(text: str) -> str:
+    if '"27.0.0-21.1.6"' in text and ('"MaxVersion": "27.9.0",' in text or '"MaxVersion": "30.0.0",' in text):
+        # UE 5.8.4+ already ships Xcode 27 support in Apple_SDK.json.
+        return text
     text = _replace_unique(
         text, '"MainVersion": "26.1.1",', '"MainVersion": "27.0.0",', "Apple_SDK MainVersion"
     )
@@ -52,6 +55,9 @@ def _patch_apple_sdk(text: str) -> str:
 
 
 def _unpatch_apple_sdk(text: str) -> str:
+    if '"MainVersion": "26.1.1",' in text and '"MaxVersion": "27.9.0",' in text and '"27.0.0-21.1.6"' in text:
+        # Native UE 5.8.4+ Apple_SDK.json (no patch applied).
+        return text
     text = _replace_unique(
         text, '"MainVersion": "27.0.0",', '"MainVersion": "26.1.1",', "Apple_SDK MainVersion (rev)"
     )
@@ -68,16 +74,24 @@ def _unpatch_apple_sdk(text: str) -> str:
 
 
 def _transform_blend_profile(text: str, *, reverse: bool) -> str:
+    # Support both UE 5.8.0 (Window) and UE 5.8.4+ (PickerWindow.ToSharedRef()).
+    if "EditorAddModalWindow(PickerWindow.ToSharedRef());" in text:
+        var_name = "PickerWindow"
+        modal_call = "\tGEditor->EditorAddModalWindow(PickerWindow.ToSharedRef());"
+    else:
+        var_name = "Window"
+        modal_call = "\tGEditor->EditorAddModalWindow(Window);"
+
     if not reverse:
         open_anchor = "\t\t.SupportsMaximize(false)\n\t\t[\n"
-        close_anchor = "\n\t\t];\n\n\n\tGEditor->EditorAddModalWindow(Window);"
-        new_open = "\t\t.SupportsMaximize(false);\n\n\tWindow->SetContent(\n"
-        new_close = "\n\t);\n\n\n\tGEditor->EditorAddModalWindow(Window);"
+        close_anchor = f"\n\t\t];\n\n\n{modal_call}"
+        new_open = f"\t\t.SupportsMaximize(false);\n\n\t{var_name}->SetContent(\n"
+        new_close = f"\n\t);\n\n\n{modal_call}"
     else:
-        open_anchor = "\t\t.SupportsMaximize(false);\n\n\tWindow->SetContent(\n"
-        close_anchor = "\n\t);\n\n\n\tGEditor->EditorAddModalWindow(Window);"
+        open_anchor = f"\t\t.SupportsMaximize(false);\n\n\t{var_name}->SetContent(\n"
+        close_anchor = f"\n\t);\n\n\n{modal_call}"
         new_open = "\t\t.SupportsMaximize(false)\n\t\t[\n"
-        new_close = "\n\t\t];\n\n\n\tGEditor->EditorAddModalWindow(Window);"
+        new_close = f"\n\t\t];\n\n\n{modal_call}"
 
     if text.count(open_anchor) != 1:
         raise ValueError(
@@ -110,6 +124,9 @@ def _transform_blend_profile(text: str, *, reverse: bool) -> str:
 
 
 def _patch_metal_viewport(text: str) -> str:
+    if "\t\t\t.BackBuffer = {nullptr, nullptr},\n\t\t\t.Drawable = nullptr," in text:
+        # Already fixed upstream in UE 5.8.4+.
+        return text
     return _replace_unique(
         text,
         "\t\t\t.Drawable = nullptr,\n\t\t\t.BackBuffer = {nullptr, nullptr},",

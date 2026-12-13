@@ -82,8 +82,22 @@ namespace carla {
           return static_cast<size_type>(size);
         } ()) {}
 
+    /// @copydoc Buffer(size_type)
+    /// On platforms where uint64_t and size_t are distinct types (e.g. macOS
+    /// arm64: unsigned long long vs unsigned long), provide an explicit
+    /// uint64_t overload so callers passing uint64_t do not fall through to the
+    /// templated copy_from constructor.
+    template <
+        typename U = uint64_t,
+        typename = std::enable_if_t<
+            std::is_same_v<U, uint64_t> &&
+            !std::is_same_v<uint64_t, size_t> &&
+            !std::is_same_v<uint64_t, size_type>>>
+    explicit Buffer(U size)
+      : Buffer(static_cast<size_t>(size)) {}
+
     /// Copy @a source into this buffer. Allocates the necessary memory.
-    template <typename T>
+    template <typename T, typename = std::enable_if_t<!std::is_integral_v<std::decay_t<T>>>>
     explicit Buffer(const T &source) {
       copy_from(source);
     }
