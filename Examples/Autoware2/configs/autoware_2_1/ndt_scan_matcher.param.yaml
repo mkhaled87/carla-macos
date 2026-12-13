@@ -1,4 +1,4 @@
-# Tuned NDT scan matcher parameters for CARLA synthetic LiDAR + Autoware 2.1.0
+# Tuned NDT scan matcher parameters for CARLA synthetic LiDAR + Autoware 2.1.1
 /**:
   ros__parameters:
     frame:

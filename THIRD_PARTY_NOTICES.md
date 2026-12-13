@@ -57,9 +57,9 @@ CARLA's client/server binaries (`libcarla`, Python wheel, `RecastBuilder`) also 
 - **Eigen (`3.4.0`)** — Mozilla Public License 2.0 (**MPL-2.0**; [`LICENSES/MPL-2.0.txt`](LICENSES/MPL-2.0.txt)), source: <https://gitlab.com/libeigen/eigen/-/tree/3.4.0>
 - **Boost (`1.90.0`)** — Boost Software License 1.0 (**BSL-1.0**; [`LICENSES/BSL-1.0.txt`](LICENSES/BSL-1.0.txt)), source: <https://github.com/boostorg/boost/releases/tag/boost-1.90.0>
 - **Recast Navigation (`RecastBuilder`, `carla` fork)** — **zlib License** ([`LICENSES/Zlib-Recast.txt`](LICENSES/Zlib-Recast.txt)), source: <https://github.com/carla-simulator/recastnavigation>
-- **zlib (`1.3.1`)** — **zlib License** ([`LICENSES/Zlib-zlib.txt`](LICENSES/Zlib-zlib.txt)), source: <https://github.com/madler/zlib/releases/tag/v1.3.1>
-- **libpng (`1.6.40`)** — **PNG Reference Library License v2** ([`LICENSES/Libpng-v2.txt`](LICENSES/Libpng-v2.txt)), source: <https://github.com/pnggroup/libpng/releases/tag/v1.6.40>
+- **zlib (`1.3.2`)** — **zlib License** ([`LICENSES/Zlib-zlib.txt`](LICENSES/Zlib-zlib.txt)), source: <https://github.com/madler/zlib/releases/tag/v1.3.2>
+- **libpng (`1.6.58`)** — **PNG Reference Library License v2** ([`LICENSES/Libpng-v2.txt`](LICENSES/Libpng-v2.txt)), source: <https://github.com/pnggroup/libpng/releases/tag/v1.6.58>
 - **rpclib (`carla` fork)** — **MIT License** ([`LICENSES/MIT-rpclib.md`](LICENSES/MIT-rpclib.md)), source: <https://github.com/carla-simulator/rpclib>
-- **SQLite (`3.50.04.00`)** — **Public Domain** (<https://www.sqlite.org/copyright.html>)
+- **SQLite (`3.53.04.00`)** — **Public Domain** (<https://www.sqlite.org/copyright.html>)
 - **FreeType** — Portions of Unreal Engine runtime software are copyright © The FreeType Project (<https://freetype.org/>)
 - **Optional upstream/build components (when enabled):** PROJ (`9.7.0`, X/MIT), Xerces-C (`3.3.0`, Apache-2.0), GoogleTest (`1.14.0`, BSD-3-Clause), LunaSVG (MIT), Autodesk® FBX® SDK (optional map-import path; Copyright 2020 Autodesk, Inc.).

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Classical Autoware 2.1.0 launch wrapper for CARLA 1.0 native C++ ROS 2 simulation.
+  Classical Autoware 2.1.1 launch wrapper for CARLA 1.0 native C++ ROS 2 simulation.
 
-  Composes official Autoware 2.1.0 component launchers with:
+  Composes official Autoware 2.1.1 component launchers with:
     - carla_sensor_kit + sample_vehicle (rear-axle base_link, undistorted CARLA LiDAR)
     - launch_vehicle_interface:=false (CARLA handles /control/command/* natively in C++)
     - rule_based planning + LiDAR clustering perception (CPU arm64 compatible, no GPU/ONNX required)
@@ -151,7 +151,7 @@
       </include>
     </group>
 
-    <!-- Laserscan-based occupancy grid map (the composable node shipped in Autoware 2.1.0) -->
+    <!-- Laserscan-based occupancy grid map (the composable node shipped in Autoware 2.1.1) -->
     <group>
       <push-ros-namespace namespace="occupancy_grid_map"/>
       <include file="$(find-pkg-share autoware_perception_launch)/launch/occupancy_grid_map/probabilistic_occupancy_grid_map.launch.xml">

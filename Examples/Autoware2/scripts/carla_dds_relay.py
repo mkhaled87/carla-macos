@@ -29,8 +29,14 @@ AUTOWARE_TO_CARLA_TOPICS = {
     "/control/command/gear_cmd",
 }
 
-BRIDGE_XML = "/carla_example/configs/cyclonedds/cyclonedds_bridge.xml"
-CONTAINER_XML = "/carla_example/configs/cyclonedds/cyclonedds_container.xml"
+BRIDGE_XML = os.environ.get(
+    "CARLA_DDS_BRIDGE_XML",
+    "/carla_example/configs/cyclonedds/cyclonedds_bridge.xml",
+)
+CONTAINER_XML = os.environ.get(
+    "CARLA_DDS_CONTAINER_XML",
+    "/carla_example/configs/cyclonedds/cyclonedds_container.xml",
+)
 
 
 def _send_frame(sock: socket.socket, send_lock: threading.Lock, op: int, topic_id: int, payload: bytes) -> None:

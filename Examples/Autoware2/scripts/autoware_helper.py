@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Container-side ROS 2 helper for CARLA <-> Autoware 2.1.0 closed-loop workflows.
+"""Container-side ROS 2 helper for CARLA <-> Autoware 2.1.1 closed-loop workflows.
 
 Subcommands:
   check-connection   Verify live native ROS 2 topics streamed from CARLA on macOS host.

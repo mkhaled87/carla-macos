@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 4: Launch the classical Autoware 2.1.0 stack inside the Docker container,
+# Step 4: Launch the classical Autoware 2.1.1 stack inside the Docker container,
 # initialize localization via GNSS + NDT scan matching, and stay running cleanly.
 set -eo pipefail
 
@@ -20,7 +20,7 @@ AUTOWARE_PID=""
 cleanup() {
   if [[ -n "${AUTOWARE_PID}" ]] && kill -0 "${AUTOWARE_PID}" 2>/dev/null; then
     echo ""
-    echo "[stop] Shutting down Autoware 2.1.0 stack (pid=${AUTOWARE_PID})..."
+    echo "[stop] Shutting down Autoware 2.1.1 stack (pid=${AUTOWARE_PID})..."
     kill -INT "${AUTOWARE_PID}" 2>/dev/null || true
     wait "${AUTOWARE_PID}" 2>/dev/null || true
   fi
@@ -28,7 +28,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "======================================================================"
-echo " Starting Classical Autoware 2.1.0 (CARLA 1.0 Native ROS 2)"
+echo " Starting Classical Autoware 2.1.1 (CARLA 1.0 Native ROS 2)"
 echo "   Map path      : ${MAP_PATH}"
 echo "   Launch file   : ${LAUNCH_FILE}"
 echo "   CycloneDDS    : ${CYCLONEDDS_URI}"
@@ -61,7 +61,7 @@ fi
 
 echo ""
 echo "======================================================================"
-echo " [READY] Classical Autoware 2.1.0 is localized and closed-loop ready."
+echo " [READY] Classical Autoware 2.1.1 is localized and closed-loop ready."
 echo " Leave this container process running and execute Step 5 on macOS."
 echo "======================================================================"
 

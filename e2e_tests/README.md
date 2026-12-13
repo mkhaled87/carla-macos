@@ -53,22 +53,39 @@ e2e_tests/
 │   └── test_m12_satellite.py              # Verifies DoD 12.1 through DoD 12.7
 ├── m13_cycleways/                        # Milestone 13: Protected Cycleways, Green Lanes & Bike Infrastructure
 │   └── test_m13_cycleways.py              # Verifies DoD 13.1 through DoD 13.8
-└── m14_barriers/                         # Milestone 14: Continuous Barriers, Perimeter Walls, Fences & Guard Rails
-    ├── fixtures/
-    │   └── sample_barriers.osm            # Test OSM network with connected barriers
-    └── test_m14_barriers.py               # Verifies DoD 14.1 through DoD 14.8
+├── m14_barriers/                         # Milestone 14: Continuous Barriers, Perimeter Walls, Fences & Guard Rails
+│   ├── fixtures/
+│   │   └── sample_barriers.osm            # Test OSM network with connected barriers
+│   └── test_m14_barriers.py               # Verifies DoD 14.1 through DoD 14.8
+├── m15_utilities/                        # Milestone 15: Street Utilities & Furniture
+├── m16_traffic_signs/                    # Milestone 16: Traffic Signs
+├── m17_user_readiness/                   # Milestone 17: User Map Readiness & Autonomous Traffic
+└── autoware2/                            # Closed-Loop CARLA + Classical Autoware 2.1.1 Scenarios
+    └── test_autoware2_e2e.py              # Headless Cut-In & Pedestrian Crossing E2E tests
 ```
 
 ---
 
 ## Running the E2E Tests
 
-### 1. Run All Milestone E2E Tests (Full Regression Suite)
+### 1. Run All Release E2E Tests (Map Maker + Headless Autoware 2.1.1)
 
-If a CARLA server is already listening on `127.0.0.1:2000`, `run_all.py` connects to it. Otherwise, it automatically starts an offscreen CARLA server (`UnrealEditor ... OpenDriveMap -game -RenderOffScreen -notrace -nosound`), runs all milestone test suites, and stops the server cleanly when finished:
+`run_all.py` runs all Map Maker milestone suites (`m1`–`m17`) against a managed offscreen CARLA server, stops it, and then runs the headless **Classical Autoware 2.1.1** closed-loop OpenSCENARIO suite (`autoware2/test_autoware2_e2e.py`) against a dedicated `-ros2 -rmw=cyclonedds -RenderOffScreen` CARLA server + Docker container:
 
 ```bash
 python3.10 e2e_tests/run_all.py
+
+# Test against a packaged release build instead of source UnrealEditor:
+python3.10 e2e_tests/run_all.py --package-dir Build/Package/Carla-1.0-Mac-Shipping
+
+# Run only Map Maker suites (skip Docker / Autoware):
+python3.10 e2e_tests/run_all.py --skip-autoware
+
+# Run only the headless Autoware 2.1.1 closed-loop scenarios (cut-in + pedestrian crossing):
+python3.10 e2e_tests/run_all.py --suite autoware2
+# or directly:
+python3.10 e2e_tests/autoware2/test_autoware2_e2e.py
+python3.10 e2e_tests/autoware2/test_autoware2_e2e.py --package-dir Build/Package/Carla-1.0-Mac-Shipping
 ```
 
 ### 2. Run Offline Tests Only (Fast Build/Linkage/Conversion Check)

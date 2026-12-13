@@ -1,4 +1,4 @@
-# CARLA Simulator Diagnostic Graph for Autoware 2.1.0
+# CARLA Simulator Diagnostic Graph for Autoware 2.1.1
 # Extends autoware-carla.yaml with /autoware/modes/autonomous/available required by
 # autoware_diagnostic_graph_aggregator/config/default.param.yaml.
 

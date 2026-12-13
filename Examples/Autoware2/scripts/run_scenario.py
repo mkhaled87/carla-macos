@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Step 5: Run OpenSCENARIO cut-in co-simulation with Autoware 2.1.0 in closed loop.
+"""Step 5: Run OpenSCENARIO cut-in co-simulation with Autoware 2.1.1 in closed loop.
 
 Connects to the CARLA server, computes a downstream lane goal from Ego's localized
-position, instructs Autoware 2.1.0 inside the Docker container to plan the route and
+position, instructs Autoware 2.1.1 inside the Docker container to plan the route and
 engage Autonomous mode, and steps `CarlaEsminiRunner` + `world.tick()` in 20 Hz lockstep
 while esmini orchestrates NPCs (`lead_npc`, `cut_in_npc`, `sidewalk_walker`).
 """
@@ -10,6 +10,7 @@ while esmini orchestrates NPCs (`lead_npc`, `cut_in_npc`, `sidewalk_walker`).
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import subprocess
 import sys
@@ -94,7 +95,7 @@ def engage_autoware_in_container(
             "source /opt/ros/jazzy/setup.bash && "
             "source /opt/autoware/setup.bash && "
             "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
-            "export CYCLONEDDS_URI=file:///carla_example/configs/cyclonedds/cyclonedds_container.xml && "
+            "export CYCLONEDDS_URI=${CYCLONEDDS_URI:-file:///carla_example/configs/cyclonedds/cyclonedds_container.xml} && "
             "export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET && "
             "export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-1} && "
             f"python3 /carla_example/scripts/autoware_helper.py drive --goal {' '.join(goal_args)}"
@@ -145,6 +146,9 @@ def main() -> int:
     parser.add_argument("--role-name", default="ego", help="CARLA role_name of Ego vehicle")
     parser.add_argument("--goal-distance", type=float, default=90.0, help="Downstream goal distance [m]")
     parser.add_argument("--max-time", type=float, default=45.0, help="Maximum simulation time [s]")
+    parser.add_argument("--headless", action="store_true", help="Skip spectator camera chase updates")
+    parser.add_argument("--no-esmini-log", action="store_true", help="Disable esmini log.txt file output")
+    parser.add_argument("--summary-json", default="", help="Optional path to write JSON metrics summary")
     args = parser.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -183,21 +187,28 @@ def main() -> int:
         autoware_mode=True,
         autoware_sensors=False,
         follow_ego=False,
+        disable_esmini_log=args.no_esmini_log,
     )
 
     start_loc = ego.get_location()
     min_npc_gap: float | None = None
+    closest_npc_name = "-"
     max_speed_mps = 0.0
+    reached_cruise = False
+    min_speed_after_cruise_mps: float | None = None
+    reached_goal = False
+    final_dist_goal = ego.get_location().distance(goal_tf.location)
     sim_t = 0.0
 
-    print("\nStarting OpenSCENARIO + Autoware 2.1.0 closed-loop execution (20 Hz lockstep)...")
+    print("\nStarting OpenSCENARIO + Autoware 2.1.1 closed-loop execution (20 Hz lockstep)...")
     try:
         with CarlaEsminiRunner(cfg) as runner:
             step_idx = 0
             while runner.step():
                 sim_t += 0.05
                 step_idx += 1
-                update_spectator_chase(world, ego)
+                if not args.headless:
+                    update_spectator_chase(world, ego)
 
                 vel = ego.get_velocity()
                 speed = math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
@@ -205,10 +216,21 @@ def main() -> int:
 
                 ego_loc = ego.get_location()
                 dist_goal = ego_loc.distance(goal_tf.location)
+                final_dist_goal = dist_goal
                 dist_driven = ego_loc.distance(start_loc)
+                if speed >= 2.0:
+                    reached_cruise = True
+                if reached_cruise and dist_goal > 10.0:
+                    min_speed_after_cruise_mps = (
+                        speed
+                        if min_speed_after_cruise_mps is None
+                        else min(min_speed_after_cruise_mps, speed)
+                    )
+
                 npc_dist, npc_name = nearest_npc_distance(world, ego)
-                if npc_dist is not None:
-                    min_npc_gap = npc_dist if min_npc_gap is None else min(min_npc_gap, npc_dist)
+                if npc_dist is not None and (min_npc_gap is None or npc_dist < min_npc_gap):
+                    min_npc_gap = npc_dist
+                    closest_npc_name = npc_name
 
                 if step_idx % 20 == 0:
                     gap_str = f"{npc_dist:.1f}m ({npc_name})" if npc_dist is not None else "n/a"
@@ -218,6 +240,7 @@ def main() -> int:
                     )
 
                 if dist_goal < 4.5:
+                    reached_goal = True
                     print(f"\n[OK] Reached goal within {dist_goal:.2f} m at t={sim_t:.1f}s!")
                     break
                 if collisions:
@@ -241,15 +264,42 @@ def main() -> int:
             pass
 
     driven_final = ego.get_location().distance(start_loc)
-    gap_summary = f"{min_npc_gap:.2f} m" if min_npc_gap is not None else "n/a"
+    gap_summary = f"{min_npc_gap:.2f} m ({closest_npc_name})" if min_npc_gap is not None else "n/a"
+    min_cruise_kmh = (
+        round(min_speed_after_cruise_mps * 3.6, 2)
+        if min_speed_after_cruise_mps is not None
+        else None
+    )
+    summary = {
+        "xosc": str(Path(args.xosc).resolve()),
+        "sim_time_s": round(sim_t, 2),
+        "distance_driven_m": round(driven_final, 2),
+        "peak_speed_kmh": round(max_speed_mps * 3.6, 2),
+        "peak_speed_mps": round(max_speed_mps, 3),
+        "min_speed_after_cruise_kmh": min_cruise_kmh,
+        "closest_npc_gap_m": round(min_npc_gap, 2) if min_npc_gap is not None else None,
+        "closest_npc_name": closest_npc_name,
+        "reached_goal": reached_goal,
+        "final_dist_to_goal_m": round(final_dist_goal, 2),
+        "collisions": collisions,
+        "collision_count": len(collisions),
+    }
+    if args.summary_json:
+        summary_path = Path(args.summary_json)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
     print("\n================ Scenario Summary ================")
+    print(f"  Reached goal    : {'YES' if reached_goal else 'NO'} (dist={final_dist_goal:.2f} m)")
     print(f"  Sim time        : {sim_t:.1f} s")
     print(f"  Distance driven : {driven_final:.2f} m")
     print(f"  Peak speed      : {max_speed_mps * 3.6:.1f} km/h ({max_speed_mps:.2f} m/s)")
+    if min_cruise_kmh is not None:
+        print(f"  Min cruise spd  : {min_cruise_kmh:.1f} km/h")
     print(f"  Closest NPC gap : {gap_summary}")
     print(f"  Collisions      : {len(collisions)}")
     print("==================================================")
-    return 1 if collisions else 0
+    return 0 if (reached_goal and not collisions) else 1
 
 
 if __name__ == "__main__":

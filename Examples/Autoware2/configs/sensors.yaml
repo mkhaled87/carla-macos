@@ -1,4 +1,4 @@
-# Runtime-configurable CARLA sensor rig for Autoware 2.1.0 (carla_sensor_kit + sample_vehicle).
+# Runtime-configurable CARLA sensor rig for Autoware 2.1.1 (carla_sensor_kit + sample_vehicle).
 #
 # Edit this file to add, remove, disable, or retune sensors (LiDAR, cameras, IMU, GNSS, radar)
 # without rebuilding CARLA or any Docker image. CARLA's C++ native ROS 2 bridge creates

@@ -1,6 +1,6 @@
-# CARLA 1.0 + Classical Autoware 2.1.0 (macOS Arm64, Native ROS 2, OpenSCENARIO / `esmini`)
+# CARLA 1.0 + Classical Autoware 2.1.1 (macOS Arm64, Native ROS 2, OpenSCENARIO / `esmini`)
 
-This self-contained example demonstrates **CARLA 1.0 on macOS (Apple Silicon `arm64`)** running **closed-loop** against **official Classical Autoware `2.1.0`** (`ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.0`, `linux/arm64`, ROS 2 Jazzy) inside Docker on the **same machine**—using **CARLA's native C++ ROS 2 + CycloneDDS interface** (no external bridge), a **runtime YAML-configurable sensor rig**, and **ASAM OpenSCENARIO 1.x** orchestrated by **`esmini` (`esminiLib`)** on `Town10HD`.
+This self-contained example demonstrates **CARLA 1.0 on macOS (Apple Silicon `arm64`)** running **closed-loop** against **official Classical Autoware `2.1.1`** (`ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.1`, `linux/arm64`, ROS 2 Jazzy) inside Docker on the **same machine**—using **CARLA's native C++ ROS 2 + CycloneDDS interface** (no external bridge), a **runtime YAML-configurable sensor rig**, and **ASAM OpenSCENARIO 1.x** orchestrated by **`esmini` (`esminiLib`)** on `Town10HD`.
 
 ---
 
@@ -8,7 +8,7 @@ This self-contained example demonstrates **CARLA 1.0 on macOS (Apple Silicon `ar
 
 ```plantuml
 @startuml
-title CARLA 1.0 (macOS Arm64) + Classical Autoware 2.1.0 + esmini Closed-Loop Co-Simulation
+title CARLA 1.0 (macOS Arm64) + Classical Autoware 2.1.1 + esmini Closed-Loop Co-Simulation
 
 skinparam BoxPadding 10
 skinparam ParticipantPadding 12
@@ -20,7 +20,7 @@ end box
 
 box "Docker Container: autoware_2_1 (linux/arm64)" #F3FBF2
   participant "carla_dds_relay.py\nDomain 0 (7412-7413/udp)\n<-> Domain 1 (lo)" as Relay
-  participant "Classical Autoware 2.1.0\n(rule_based, ROS_DOMAIN_ID=1)" as Autoware
+  participant "Classical Autoware 2.1.1\n(rule_based, ROS_DOMAIN_ID=1)" as Autoware
 end box
 
 == Setup & Runtime Discovery ==
@@ -53,20 +53,20 @@ end
 1. **OpenSCENARIO (`.xosc`) & OpenDRIVE (`.xodr`)**:
    Yes—`esminiLib` still requires an OpenDRIVE `.xodr` road network referenced by `<RoadNetwork><LogicFile filepath="../maps/Town10HD/Town10HD_Opt.xodr"/></RoadNetwork>` inside [`scenarios/town10hd_autoware_cut_in.xosc`](scenarios/town10hd_autoware_cut_in.xosc) and [`scenarios/town10hd_autoware_pedestrian_crossing.xosc`](scenarios/town10hd_autoware_pedestrian_crossing.xosc). `esmini` uses `.xodr` for road-relative coordinates (`roadId`, `laneId`, `s`), lane changes, trajectories, and distance triggers, while **CARLA 1.0** performs 3D physics, collision checking, rendering, and native C++ ROS 2 sensor simulation.
 2. **Self-Contained `Town10HD` Maps & Scenarios**:
-   Both the OpenDRIVE file for `esmini` and the HD maps required by Autoware 2.1.0 live together under [`maps/Town10HD/`](maps/Town10HD/), alongside both `.xosc` scenario files under [`scenarios/`](scenarios/):
+   Both the OpenDRIVE file for `esmini` and the HD maps required by Autoware 2.1.1 live together under [`maps/Town10HD/`](maps/Town10HD/), alongside both `.xosc` scenario files under [`scenarios/`](scenarios/):
    - `Town10HD_Opt.xodr` — OpenDRIVE road network for `esmini`
    - `lanelet2_map.osm` — Lanelet2 vector map for Autoware routing & planning
    - `pointcloud_map.pcd` — 3D point cloud map for Autoware NDT localization
    - `map_projector_info.yaml` — Local cartesian map projector config for Autoware
 3. **Who Commands Whom? (`CARLA` vs `esmini` vs `Autoware`)**:
-   - **Autoware 2.1.0** drives Ego in closed loop by consuming CARLA's native ROS 2 topics (`/clock`, `/sensing/lidar/top/pointcloud_before_sync`, `/sensing/imu/tamagawa/imu_raw`, `/sensing/gnss/pose_with_covariance`, `/sensing/camera/CAM_FRONT/*`, `/vehicle/status/*`) and sending `/control/command/control_cmd` + `/control/command/gear_cmd` back to CARLA.
+   - **Autoware 2.1.1** drives Ego in closed loop by consuming CARLA's native ROS 2 topics (`/clock`, `/sensing/lidar/top/pointcloud_before_sync`, `/sensing/imu/tamagawa/imu_raw`, `/sensing/gnss/pose_with_covariance`, `/sensing/camera/CAM_FRONT/*`, `/vehicle/status/*`) and sending `/control/command/control_cmd` + `/control/command/gear_cmd` back to CARLA.
    - **`esminiLib` (via [`scripts/run_scenario.py`](scripts/run_scenario.py))** does **not** talk directly to Autoware. Instead, on every 20 Hz `world.tick()`, `run_scenario.py` feeds Ego's live CARLA state into `esminiLib`, evaluates OpenSCENARIO triggers (such as `CutInWhenEgoApproachesEvent` / `LeadAcceleratesWhenEgoClosesGapEvent` or `CrossWhenEgoApproachesEvent` / `StopAfterCrossingEvent`), and updates the scenario NPCs in CARLA. Autoware detects those NPCs purely through CARLA's LiDAR and sensor streams and yields smoothly.
 4. **Why the 2-Port CycloneDDS Relay (`7412-7413/udp`)?**:
    On macOS Docker Desktop, `-p` UDP port mappings are proxied by `com.docker.backend`, which drops dynamic ephemeral UDP listeners when ~70+ Autoware nodes initialize across random ports (`ParticipantIndex=auto`). To make cross-VM DDS completely deterministic with just **2 forwarded UDP ports** (`-p 7412-7413:7412-7413/udp`), [`scripts/carla_dds_relay.py`](scripts/carla_dds_relay.py) runs inside the container on `ROS_DOMAIN_ID=0` (`ParticipantIndex=1`, UDP `7412-7413`) and relays raw CDR payloads onto `ROS_DOMAIN_ID=1` over Linux `lo` (`MaxAutoParticipantIndex=200`) where all Autoware nodes communicate cleanly.
-5. **Autoware 2.1.0 Runtime Overrides ([`configs/autoware_2_1/`](configs/autoware_2_1/))**:
+5. **Autoware 2.1.1 Runtime Overrides ([`configs/autoware_2_1/`](configs/autoware_2_1/))**:
    `/opt/autoware` inside the official Docker image is kept untouched. [`configs/autoware_2_1/carla_autoware_2_1.launch.xml`](configs/autoware_2_1/carla_autoware_2_1.launch.xml) launches Classical Autoware (`planning_setting:=rule_based`, `lidar_detection_model:=clustering`) with local overrides for:
-   - Single-channel LiDAR clustering perception + [`map_based_prediction.param.yaml`](configs/autoware_2_1/map_based_prediction.param.yaml) (`lane_change_path_suppression` parameters required by Autoware 2.1.0)
-   - `laserscan_based_occupancy_grid_map` (matching the component library shipped in the `2.1.0` container)
+   - Single-channel LiDAR clustering perception + [`map_based_prediction.param.yaml`](configs/autoware_2_1/map_based_prediction.param.yaml) (`lane_change_path_suppression` parameters required by Autoware 2.1.1)
+   - `laserscan_based_occupancy_grid_map` (matching the component library shipped in the `2.1.1` container)
    - [`diagnostics_carla.yaml`](configs/autoware_2_1/diagnostics_carla.yaml) (adding `/autoware/modes/autonomous/available` so `ADAPI` autonomous engagement succeeds cleanly)
    - [`ndt_scan_matcher.param.yaml`](configs/autoware_2_1/ndt_scan_matcher.param.yaml), [`pose_initializer.param.yaml`](configs/autoware_2_1/pose_initializer.param.yaml), [`voxel_grid_filter.param.yaml`](configs/autoware_2_1/voxel_grid_filter.param.yaml)
    - [`static_obstacle_avoidance.param.yaml`](configs/autoware_2_1/static_obstacle_avoidance.param.yaml) (`use_lane_type: "current_lane"`, `target_type.unknown: false`, `avoidance_for_adjacent_lane_stop_vehicle.policy: "ignore"` so single-channel LiDAR clustering noise does not trigger spurious swerves out of Ego's lane)
@@ -76,9 +76,9 @@ end
 ## Prerequisites
 
 - **macOS (Apple Silicon `arm64`)** with **Docker Desktop** running (allocate enough memory, e.g. 8 GB+, and `--shm-size=2g`).
-- **Autoware `2.1.0` Arm64 Jazzy image**:
+- **Autoware `2.1.1` Arm64 Jazzy image**:
   ```bash
-  docker pull --platform linux/arm64 ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.0
+  docker pull --platform linux/arm64 ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.1
   ```
 - **CARLA `1.0` Mac Shipping build** at [`../../Build/Package/Carla-1.0-Mac-Shipping/`](../../Build/Package/Carla-1.0-Mac-Shipping/) (or set `CARLA_ROOT` to another CARLA checkout/package containing `PythonAPI/`).
 - **Host Python `3.10`** (the bundled CARLA Mac wheel is `cp310` for `macosx_*_arm64`) with `carla` and `pyyaml` installed (for example with Homebrew Python 3.10 at `/opt/homebrew/opt/python@3.10/bin/python3.10`):
@@ -113,7 +113,7 @@ docker run -d --name autoware_2_1 \
   -e CYCLONEDDS_URI=file:///carla_example/configs/cyclonedds/cyclonedds_container.xml \
   -e ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET \
   -v "$PWD":/carla_example \
-  ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.0 \
+  ghcr.io/autowarefoundation/autoware:universe-jazzy-2.1.1 \
   bash -lc "source /opt/ros/jazzy/setup.bash && source /opt/autoware/setup.bash && exec python3 /carla_example/scripts/carla_dds_relay.py"
 ```
 
@@ -171,9 +171,9 @@ You should see `[OK]` for `/clock`, `/sensing/lidar/top/pointcloud_before_sync`,
 [OK] Bidirectional DDS bridge verified; all required CARLA streams active.
 ```
 
-### Step 4 — Start Classical Autoware 2.1.0 & Confirm Localization
+### Step 4 — Start Classical Autoware 2.1.1 & Confirm Localization
 
-Launch Autoware `2.1.0` inside `autoware_2_1` (leave this terminal running):
+Launch Autoware `2.1.1` inside `autoware_2_1` (leave this terminal running):
 
 ```bash
 docker exec -it autoware_2_1 /carla_example/scripts/start_autoware_stack.sh
@@ -185,7 +185,7 @@ Wait ~30–60 s for the point cloud map, NDT scan matcher, EKF localizer, and pl
 [OK] Localization INITIALIZED at map pose (25.91, -137.49, -0.01)
 
 ======================================================================
- [READY] Classical Autoware 2.1.0 is localized and closed-loop ready.
+ [READY] Classical Autoware 2.1.1 is localized and closed-loop ready.
  Leave this container process running and execute Step 5 on macOS.
 ======================================================================
 ```
@@ -241,6 +241,24 @@ To add cameras, radar, or change LiDAR/camera parameters (`image_size_x`, `chann
 2. Re-run `python3.10 scripts/spawn_sensor_rig.py`.
 
 CARLA creates the new native C++ ROS 2 publisher on `/sensing/...` with zero rebuild, and `carla_dds_relay.py` automatically discovers and forwards the new topics into `ROS_DOMAIN_ID=1` inside `autoware_2_1`.
+
+---
+
+## Automated Headless Release E2E Tests
+
+Both closed-loop scenarios (`town10hd_autoware_cut_in.xosc` and `town10hd_autoware_pedestrian_crossing.xosc`) are also automated as a self-contained headless E2E test suite at [`../../e2e_tests/autoware2/test_autoware2_e2e.py`](../../e2e_tests/autoware2/test_autoware2_e2e.py) (and wired into [`../../e2e_tests/run_all.py`](../../e2e_tests/run_all.py)):
+
+```bash
+# From the repository root (manages headless CARLA + Docker container + cleanup automatically):
+python3.10 e2e_tests/autoware2/test_autoware2_e2e.py
+
+# Or test against a packaged release build:
+python3.10 e2e_tests/autoware2/test_autoware2_e2e.py \
+  --package-dir Build/Package/Carla-1.0-Mac-Shipping
+
+# Or run via the master release E2E runner:
+python3.10 e2e_tests/run_all.py --suite autoware2
+```
 
 ---
 

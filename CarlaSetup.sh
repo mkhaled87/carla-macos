@@ -164,10 +164,11 @@ else
 fi
 
 # -- CLONE CONTENT --
+CARLA_CONTENT_REF="${CARLA_CONTENT_REF:-da08b01d7ffb13042a62536c02c32c07e448fac9}"
 if [ -d $workspace_path/Unreal/CarlaUnreal/Content/Carla ]; then
     echo "Found CARLA content."
 else
-    echo "Could not find CARLA content. Downloading..."
+    echo "Could not find CARLA content. Downloading (ref: $CARLA_CONTENT_REF)..."
     mkdir -p $workspace_path/Unreal/CarlaUnreal/Content
     git \
         -C $workspace_path/Unreal/CarlaUnreal/Content \
@@ -175,6 +176,9 @@ else
         -b ue58-dev-carla \
         https://bitbucket.org/carla-simulator/carla-content.git \
         Carla
+    if [ "$CARLA_CONTENT_REF" != "ue58-dev-carla" ]; then
+        git -C $workspace_path/Unreal/CarlaUnreal/Content/Carla checkout --detach "$CARLA_CONTENT_REF"
+    fi
 fi
 
 # -- DLSS SDK (required, NVIDIA-licensed, never vendored) --
@@ -189,6 +193,7 @@ if [ -z "$DLSS_SDK" ] && [ -f "$HOME/SDKs/DLSS/lib/Linux_x86_64/libnvsdk_ngx.a" 
 fi
 
 # -- DOWNLOAD + BUILD UNREAL ENGINE --
+CARLA_UE5_REF="${CARLA_UE5_REF:-e674858b867908a990a538d33aebb2ed5cbecbc0}"
 if [ -z "$CARLA_UNREAL_ENGINE_PATH" ] && [ -d ../UnrealEngine5_carla ]; then
     export CARLA_UNREAL_ENGINE_PATH="$(cd ../UnrealEngine5_carla && pwd)"
 fi
@@ -196,7 +201,7 @@ fi
 if [ -n "$CARLA_UNREAL_ENGINE_PATH" ] && [ -d "$CARLA_UNREAL_ENGINE_PATH" ]; then
     echo "Found CARLA Unreal Engine at $CARLA_UNREAL_ENGINE_PATH"
 else
-    echo "Could not find CARLA Unreal Engine, downloading..."
+    echo "Could not find CARLA Unreal Engine, downloading (ref: $CARLA_UE5_REF)..."
     pushd ..
     if [ -z "$GIT_LOCAL_CREDENTIALS" ]; then
         UE5_URL=https://github.com/CarlaUnreal/UnrealEngine.git
@@ -206,7 +211,10 @@ else
         GIT_LOCAL_TOKEN=${GIT_CREDENTIALS_INFO[1]}
         UE5_URL=https://$GIT_LOCAL_USER:$GIT_LOCAL_TOKEN@github.com/CarlaUnreal/UnrealEngine.git
     fi
-    git clone --single-branch --depth 1 -b ue58-dev-carla $UE5_URL UnrealEngine5_carla
+    git init UnrealEngine5_carla
+    git -C UnrealEngine5_carla remote add origin "$UE5_URL"
+    git -C UnrealEngine5_carla fetch --depth 1 origin "$CARLA_UE5_REF"
+    git -C UnrealEngine5_carla checkout --detach FETCH_HEAD
     export CARLA_UNREAL_ENGINE_PATH="$(cd UnrealEngine5_carla && pwd)"
     popd
 fi
@@ -241,7 +249,9 @@ if [ -z "$UE_EDITOR_BIN" ]; then
             elif "$PATCH_PYTHON" "$PATCH_SCRIPT" --check-applied "$CARLA_UNREAL_ENGINE_PATH" >/dev/null 2>&1; then
                 echo "Unreal Engine macOS compatibility edits are already applied."
             else
-                echo "Warning: Unreal Engine compatibility edits could not be verified cleanly."
+                echo "Error: Unreal Engine compatibility edits could not be verified cleanly against $CARLA_UNREAL_ENGINE_PATH." >&2
+                echo "Expected CarlaUnreal/UnrealEngine commit $CARLA_UE5_REF (override with CARLA_UE5_REF)." >&2
+                exit 1
             fi
         fi
 

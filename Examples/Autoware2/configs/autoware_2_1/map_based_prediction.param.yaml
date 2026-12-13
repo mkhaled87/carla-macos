@@ -1,6 +1,6 @@
-# Classical rule-based prediction parameters for Autoware 2.1.0 + CARLA 1.0
+# Classical rule-based prediction parameters for Autoware 2.1.1 + CARLA 1.0
 # Based on autoware_perception_config/config/object_recognition/prediction/map_based_prediction.param.yaml
-# with the missing lane_change_path_suppression block required by autoware_map_based_prediction 2.1.0.
+# with the missing lane_change_path_suppression block required by autoware_map_based_prediction 2.1.1.
 
 /**:
   ros__parameters:
