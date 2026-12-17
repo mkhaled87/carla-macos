@@ -7,7 +7,6 @@
 #include "carla/ros2/subscribers/AutowareControlSubscriber.h"
 
 #include "carla/Logging.h"
-#include "carla/ros2/AutowareSteeringCompensation.h"
 #include "carla/ros2/middleware/QosProfile.h"
 #include "carla/ros2/subscribers/SubscriberImpl.h"
 #include "carla/ros2/types/msg/Control.h"
@@ -91,14 +90,11 @@ ROS2CallbackData AutowareControlSubscriber::GetMessage() {
   // ignored to keep pure acceleration control.
   control_out.acceleration = control_in.longitudinal.acceleration;
 
-  // Set lateral negative, because CARLA treats positive as right and Autoware
-  // expects positive to represent left (all when moving forward).
-  const float raw_steering = -control_in.lateral.steering_tire_angle;
-
-  // Apply steering compensation lookup table (measured on Lincoln MKZ). This
-  // reduces understeer / outward drift by mapping Autoware's target tire angle
-  // to a vehicle input that better matches the requested actual tire angle.
-  control_out.steer = autoware_steering_compensation::GetSteeringInput(raw_steering);
+  // Negate the lateral command: CARLA treats positive as right, Autoware as
+  // left (all when moving forward). The angle stays in radians; the vehicle
+  // converts it to its steer input (ACarlaWheeledVehicle::
+  // GetSteerInputForFrontSteerAngle), so every vehicle gets its own geometry.
+  control_out.steering_tire_angle = -control_in.lateral.steering_tire_angle;
   control_out.steer_speed = 0.0f;
   if (control_in.lateral.is_defined_steering_tire_rotation_rate) {
     control_out.steer_speed = -control_in.lateral.steering_tire_rotation_rate;

@@ -480,6 +480,14 @@ Installs the bundle into a target CARLA simulator installation (Linux or macOS p
 carla-map install SunnyTown.carlamap.tar.gz --server /opt/carla-simulator
 ```
 
+Texture files in a bundle are referenced relative to `carla-map.json`, so the
+same bundle works on macOS and Linux and can be moved after installation. If an
+older bundle or install recorded absolute paths to its packaged textures,
+reinstall it with the updated `carla-map` tool. The installer recovers those
+references from the bundle's `Textures/` directory and warns about any texture
+that is not in the bundle (that layer renders untextured). `carla-map build`
+fails instead if a texture it references is not packaged in the bundle.
+
 ---
 
 ### 2. Multi-Format 3D Mesh Import & Z-Fighting Prevention

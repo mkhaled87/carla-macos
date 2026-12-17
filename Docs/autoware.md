@@ -136,7 +136,7 @@ CARLA subscribes to these:
 
 | Topic | Type | Effect |
 |---|---|---|
-| `/control/command/control_cmd` | `autoware_control_msgs/Control` | Drives the vehicle: longitudinal acceleration and steering tire angle. |
+| `/control/command/control_cmd` | `autoware_control_msgs/Control` | Drives the vehicle: longitudinal acceleration and steering tire angle, which each vehicle maps to its own steer input, up to full lock. |
 | `/control/command/gear_cmd` | `autoware_vehicle_msgs/GearCommand` | Received, not applied. |
 | `/control/command/turn_indicators_cmd` | `autoware_vehicle_msgs/TurnIndicatorsCommand` | Received, not applied. |
 | `/control/command/hazard_lights_cmd` | `autoware_vehicle_msgs/HazardLightsCommand` | Received, not applied. |
@@ -181,7 +181,7 @@ python3 -m venv ~/.venvs/carla-map-tools
 
 - **Traffic lights come from the simulator, not from perception.** In `classical` mode the launcher starts two helpers that read CARLA's traffic-light states, match each light to its lanelet2 regulatory element and publish them on Autoware's external input, `/perception/traffic_light_recognition/external/traffic_signals`. The camera classifier is deliberately left unfed, because it reports `UNKNOWN` for CARLA's rendered lights and that would be merged with the authoritative state. `e2e` mode publishes no traffic-light state at all.
 - **Only `control_cmd` moves the vehicle.** Gear, indicator, hazard, emergency and engage commands are received but not applied, and `control_mode` always reports `AUTONOMOUS`.
-- **Steering is tuned for the Lincoln MKZ.** Steering compensation was measured on it and Autoware's `sample_vehicle` gains match it; other vehicles track their path more loosely until re-tuned.
+- **Autoware's controller gains are tuned for the Lincoln MKZ.** CARLA steers every vehicle to the commanded tire angle with its own steering geometry, and `steering_status` reports the simulated wheel angle. Autoware's `sample_vehicle` parameters, such as wheelbase, `max_steer_angle` and the controller gains, match the Lincoln; for another vehicle, give Autoware that vehicle's parameters, or it tracks its path more loosely.
 - **Goals must be on a driving lane.** An off-lane goal is rejected by Autoware's mission planner after startup, and the vehicle never moves.
 - **The simulation step drives sensor rates.** Changing `--hz_rate` changes the effective sensor frequencies Autoware sees. The launcher runs `autoware_demo.py --hz_rate 20 --resync`, which is the validated configuration, rather than the script's own default of 100.
 - **VAD is not validated on Unreal Engine 5.8 visuals.** Its weights were trained on CARLA 0.9.15 imagery; treat `e2e` as a pipeline reference. Its first run builds TensorRT engines, which takes a long time once and is then cached.

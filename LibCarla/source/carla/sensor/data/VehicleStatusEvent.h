@@ -41,6 +41,7 @@ namespace data {
     float GetRotYaw() const { return _parsed.rot_yaw; }      // relative
     float GetRotRoll() const { return _parsed.rot_roll; }    // relative
 
+    /// Bicycle-model front tire angle [rad], positive right.
     float GetSteer() const { return _parsed.steer; }
     int32_t GetGear() const { return _parsed.gear; }
     uint8_t GetTurnMask() const { return _parsed.turn_mask; }

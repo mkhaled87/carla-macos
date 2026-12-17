@@ -34,6 +34,8 @@
 #include "Kismet/KismetSystemLibrary.h"
 #include "PhysicsEngine/PhysicsObjectExternalInterface.h"
 #include "Physics/Experimental/PhysScene_Chaos.h"
+#include "SteeringSystem.h"
+#include "VehicleUtility.h"
 #include <util/ue-header-guard-end.h>
 
 // =============================================================================
@@ -55,6 +57,141 @@ static void MakePoseWorldSpace(USkeletalMeshComponent *Mesh, FPoseSnapshot &Pose
     Pose.LocalTransforms[BoneIndex] = Mesh->GetBoneTransform(BoneIndex, ComponentToWorld);
   }
 }
+
+static bool IsSteeredWheel(const UChaosVehicleWheel *Wheel)
+{
+  return Wheel != nullptr && Wheel->bAffectedBySteering && !FMath::IsNearlyZero(Wheel->MaxSteerAngle);
+}
+
+/// The wheel resting position Chaos uses (GetWheelRestingPosition, which is
+/// protected), relative to the root body.
+static FVector GetWheelRestingPosition(
+    const UChaosWheeledVehicleMovementComponent &Movement,
+    const FChaosWheelSetup &WheelSetup)
+{
+  const UChaosVehicleWheel *Wheel = WheelSetup.WheelClass.GetDefaultObject();
+  const FVector Offset = (Wheel != nullptr ? Wheel->Offset : FVector::ZeroVector) + WheelSetup.AdditionalOffset;
+  return Movement.LocateBoneOffset(WheelSetup.BoneName, Offset);
+}
+
+/// Front steering as UChaosWheeledVehicleSimulation applies it per wheel on
+/// the physics thread, rebuilt from the movement component so the game thread
+/// can evaluate it for any input.
+class FChaosFrontSteering
+{
+public:
+
+  FChaosFrontSteering(const UChaosWheeledVehicleMovementComponent &Movement, float ForwardSpeedCmS)
+    : Config(CopySteeringSetup(Movement)),
+      // Same wheelbase/track as Chaos' CalculateWheelLayoutDimensions, which
+      // the Ackermann geometry depends on.
+      Sim(&Config.GetPhysicsSteeringConfig(GetWheelLayoutDimensions(Movement)))
+  {
+    SpeedScale = Sim.GetSteeringFromVelocity(Chaos::CmSToMPH(ForwardSpeedCmS));
+    for (int32 WheelIndex = 0; WheelIndex < Movement.Wheels.Num(); ++WheelIndex)
+    {
+      const UChaosVehicleWheel *Wheel = Movement.Wheels[WheelIndex];
+      if (IsSteeredWheel(Wheel) && Movement.WheelSetups.IsValidIndex(WheelIndex))
+      {
+        const float Side = GetWheelRestingPosition(Movement, Movement.WheelSetups[WheelIndex]).Y;
+        Wheels.Add({Wheel->MaxSteerAngle, Side});
+      }
+    }
+  }
+
+  /// Bicycle-model front steer angle in radians for a normalized input.
+  float GetAngle(float Steer)
+  {
+    if (Wheels.IsEmpty())
+    {
+      return 0.0f;
+    }
+    float SumDegrees = 0.0f;
+    for (const FSteeredWheel &Wheel : Wheels)
+    {
+      SumDegrees += Sim.GetSteeringAngle(Steer * SpeedScale, Wheel.MaxSteerAngle, Wheel.Side);
+    }
+    return FMath::DegreesToRadians(SumDegrees / Wheels.Num());
+  }
+
+  /// Normalized input in [-1, 1] whose angle is AngleRad, by bisection: the
+  /// angle is monotonic in the input for every Chaos steering type.
+  float GetInput(float AngleRad)
+  {
+    const float AngleAtMin = GetAngle(-1.0f);
+    const float AngleAtMax = GetAngle(1.0f);
+    if (FMath::IsNearlyEqual(AngleAtMin, AngleAtMax))
+    {
+      return 0.0f;
+    }
+    const bool bIncreasing = AngleAtMax > AngleAtMin;
+    const float Target = FMath::Clamp(
+        AngleRad, FMath::Min(AngleAtMin, AngleAtMax), FMath::Max(AngleAtMin, AngleAtMax));
+    float Low = -1.0f;
+    float High = 1.0f;
+    for (int32 Iteration = 0; Iteration < 32; ++Iteration)
+    {
+      const float Mid = 0.5f * (Low + High);
+      if ((GetAngle(Mid) < Target) == bIncreasing)
+      {
+        Low = Mid;
+      }
+      else
+      {
+        High = Mid;
+      }
+    }
+    return 0.5f * (Low + High);
+  }
+
+private:
+
+  struct FSteeredWheel
+  {
+    float MaxSteerAngle;
+    float Side;
+  };
+
+  static FVehicleSteeringConfig CopySteeringSetup(const UChaosWheeledVehicleMovementComponent &Movement)
+  {
+    FVehicleSteeringConfig Copy = Movement.SteeringSetup;
+    // GetPhysicsSteeringConfig samples the curve in steps of its last key time
+    // and never ends on a curve without positive length; read such a curve as
+    // flat instead.
+    const FRichCurve *Curve = Copy.SteeringCurve.GetRichCurveConst();
+    if (Curve == nullptr || Curve->GetNumKeys() == 0 || Curve->GetLastKey().Time <= 0.0f)
+    {
+      // Detach from any shared curve asset before editing the copy.
+      Copy.SteeringCurve.ExternalCurve = nullptr;
+      FRichCurve *Flat = Copy.SteeringCurve.GetRichCurve();
+      Flat->Reset();
+      Flat->AddKey(0.0f, 1.0f);
+      Flat->AddKey(120.0f, 1.0f);
+    }
+    return Copy;
+  }
+
+  static FVector2D GetWheelLayoutDimensions(const UChaosWheeledVehicleMovementComponent &Movement)
+  {
+    FVector2D MaxSize(0.0f, 0.0f);
+    for (const FChaosWheelSetup &WheelSetup : Movement.WheelSetups)
+    {
+      const FVector Position = GetWheelRestingPosition(Movement, WheelSetup);
+      MaxSize.X = FMath::Max(MaxSize.X, FMath::Abs(Position.X));
+      MaxSize.Y = FMath::Max(MaxSize.Y, FMath::Abs(Position.Y));
+    }
+    return MaxSize * 2.0f;
+  }
+
+  // Sim points into Config, so Config is declared, and built, first.
+  FVehicleSteeringConfig Config;
+
+  Chaos::FSimpleSteeringSim Sim;
+
+  float SpeedScale = 1.0f;
+
+  TArray<FSteeredWheel> Wheels;
+};
 
 void ACarlaWheeledVehicle::PrintROS2Message(const char* Message)
 {
@@ -707,6 +844,65 @@ float ACarlaWheeledVehicle::GetMaximumSteerAngle() const
   return 35.0f;
 }
 
+float ACarlaWheeledVehicle::GetFrontSteerAngleForInput(float Steer) const
+{
+  const UChaosWheeledVehicleMovementComponent *Movement = GetChaosWheeledVehicleMovementComponent();
+  if (Movement == nullptr)
+  {
+    return Steer * FMath::DegreesToRadians(GetMaximumSteerAngle());
+  }
+  FChaosFrontSteering Steering(*Movement, GetVehicleForwardSpeed());
+  return Steering.GetAngle(FMath::Clamp(Steer, -1.0f, 1.0f));
+}
+
+float ACarlaWheeledVehicle::GetSteerInputForFrontSteerAngle(float AngleRad) const
+{
+  const UChaosWheeledVehicleMovementComponent *Movement = GetChaosWheeledVehicleMovementComponent();
+  if (Movement != nullptr)
+  {
+    FChaosFrontSteering Steering(*Movement, GetVehicleForwardSpeed());
+    if (!FMath::IsNearlyEqual(Steering.GetAngle(-1.0f), Steering.GetAngle(1.0f)))
+    {
+      return Steering.GetInput(AngleRad);
+    }
+  }
+  const float MaxAngleRad = FMath::DegreesToRadians(GetMaximumSteerAngle());
+  return FMath::IsNearlyZero(MaxAngleRad) ? 0.0f : FMath::Clamp(AngleRad / MaxAngleRad, -1.0f, 1.0f);
+}
+
+float ACarlaWheeledVehicle::GetFrontSteerAngle() const
+{
+  const UChaosWheeledVehicleMovementComponent *Movement = GetChaosWheeledVehicleMovementComponent();
+  if (Movement != nullptr)
+  {
+    float SumDegrees = 0.0f;
+    int32 NumSteered = 0;
+    bool bHasPhysicsOutput = true;
+    for (int32 WheelIndex = 0; WheelIndex < Movement->Wheels.Num(); ++WheelIndex)
+    {
+      if (!IsSteeredWheel(Movement->Wheels[WheelIndex]))
+      {
+        continue;
+      }
+      const UChaosVehicleWheel *Wheel = GetSimulatedWheel(WheelIndex);
+      if (Wheel == nullptr)
+      {
+        bHasPhysicsOutput = false;
+        break;
+      }
+      SumDegrees += Wheel->GetSteerAngle();
+      ++NumSteered;
+    }
+    if (bHasPhysicsOutput && NumSteered > 0)
+    {
+      return FMath::DegreesToRadians(SumDegrees / NumSteered);
+    }
+  }
+  // No simulated wheels to read (physics off or not stepped yet): the angle
+  // the current input asks for.
+  return GetFrontSteerAngleForInput(GetVehicleControl().Steer);
+}
+
 // =============================================================================
 // -- Set functions ------------------------------------------------------------
 // =============================================================================
@@ -1142,7 +1338,7 @@ void ACarlaWheeledVehicle::DeactivateAccelerationControl()
   AccelerationControl->Deactivate();
 }
 
-void ACarlaWheeledVehicle::ApplyVehicleAccelerationControl(float LongitudinalAccelerationMps2, float Steer, float SteerSpeed, EVehicleInputPriority Priority)
+void ACarlaWheeledVehicle::ApplyVehicleAccelerationControl(float LongitudinalAccelerationMps2, float SteerAngleRad, float SteerSpeed, EVehicleInputPriority Priority)
 {
   if (InputControl.Priority > Priority)
   {
@@ -1160,7 +1356,7 @@ void ACarlaWheeledVehicle::ApplyVehicleAccelerationControl(float LongitudinalAcc
   const FVector AccelerationCmps2(LongitudinalAccelerationMps2 * 100.0f, 0.0f, 0.0f);
   AccelerationControl->Activate(AccelerationCmps2);
 
-  InputControl.Control.Steer = Steer;
+  InputControl.Control.Steer = GetSteerInputForFrontSteerAngle(SteerAngleRad);
   InputControl.Priority = Priority;
 }
 

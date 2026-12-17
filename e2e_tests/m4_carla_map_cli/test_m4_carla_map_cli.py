@@ -39,6 +39,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from Util.MapBuilder.cmesh import read_cmesh_file, unpack_cmesh
 from Util.MapBuilder.carla_map import cmd_build, cmd_init, cmd_inspect, cmd_install, cmd_verify
+from Util.MapBuilder.bundle_textures import normalize_bundle_texture_paths
 
 FIXTURES_DIR = E2E_DIR / "fixtures"
 SAMPLE_CITY_OSM = FIXTURES_DIR / "sample_city.osm"
@@ -155,6 +156,48 @@ class Milestone4CarlaMapCliE2ETest(unittest.TestCase):
         self.assertEqual(rc_install, 0, "carla-map install failed")
         installed_manifest = mock_server / "Maps" / "ScaffoldTown" / "carla-map.json"
         self.assertTrue(installed_manifest.is_file(), f"Bundle not installed at: {installed_manifest}")
+
+    def test_build_texture_paths_are_relative(self) -> None:
+        texture = self.temp_dir / "Textures" / "facade.png"
+        texture.parent.mkdir()
+        texture.touch()
+        params = {"albedo_texture_path": str(texture)}
+        manifest = {"layers": [{"name": "Facade", "material_params": params}]}
+
+        self.assertEqual(normalize_bundle_texture_paths(manifest, self.temp_dir), (True, []))
+        self.assertEqual(params["albedo_texture_path"], "Textures/facade.png")
+
+    def test_install_repairs_legacy_texture_paths(self) -> None:
+        bundle = self.temp_dir / "TexturedTown.carlamap"
+        textures = bundle / "Textures" / "facades"
+        textures.mkdir(parents=True)
+        (textures / "albedo.png").touch()
+        (textures / "normal.png").touch()
+        params = {
+            "albedo_texture_path": "/old-build/TexturedTown.carlamap/Textures/facades/albedo.png",
+            "normal_texture_path": "Textures/facades/normal.png",
+        }
+        source = bundle / "carla-map.json"
+        source.write_text(json.dumps({"layers": [{"name": "Facade", "material_params": params}]}))
+        server = self.temp_dir / "Server"
+        args = argparse.Namespace(target=str(bundle), server=str(server))
+
+        self.assertEqual(cmd_install(args), 0)
+        installed = server / "Maps" / "TexturedTown" / "carla-map.json"
+        installed_params = json.loads(installed.read_text())["layers"][0]["material_params"]
+        self.assertEqual(installed_params, {
+            "albedo_texture_path": "Textures/facades/albedo.png",
+            "normal_texture_path": "Textures/facades/normal.png",
+        })
+        self.assertEqual(json.loads(source.read_text())["layers"][0]["material_params"], params)
+
+        # A texture missing from the bundle no longer blocks the install; the
+        # reference is kept as is and the layer renders untextured.
+        (textures / "albedo.png").unlink()
+        self.assertEqual(cmd_install(args), 0)
+        installed_params = json.loads(installed.read_text())["layers"][0]["material_params"]
+        self.assertEqual(installed_params["albedo_texture_path"], params["albedo_texture_path"])
+        self.assertEqual(installed_params["normal_texture_path"], "Textures/facades/normal.png")
 
     # -------------------------------------------------------------------------
     # DoD 4.2: Multi-Format Custom Mesh Import (.obj) & Z-Fighting Prevention

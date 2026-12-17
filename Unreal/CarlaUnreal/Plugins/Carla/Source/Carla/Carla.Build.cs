@@ -132,7 +132,10 @@ public class Carla :
       "PhysicsCore",
       "MeshConversion",
       "Chaos",
-      "ChaosVehicles"
+      "ChaosVehicles",
+      // FChaosFrontSteering (CarlaWheeledVehicle.cpp) replicates Chaos'
+      // steering model with FAckermannSim and FGraph from this module.
+      "ChaosVehiclesCore"
     });
 
     PublicDependencyModuleNames.AddRange(new string[]

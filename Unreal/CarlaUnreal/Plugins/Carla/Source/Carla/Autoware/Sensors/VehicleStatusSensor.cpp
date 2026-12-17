@@ -122,9 +122,9 @@ void AVehicleStatusSensor::CollectAndStream(float /*DeltaSeconds*/)
     static_cast<float>(Vehicle->GetActorRotation().Pitch),
     static_cast<float>(Vehicle->GetActorRotation().Yaw),
     static_cast<float>(Vehicle->GetActorRotation().Roll),
-    // Normalized: the ROS 2 side maps it to a tire angle with the steering
-    // compensation table, which is keyed on the normalized input (#10294).
-    static_cast<float>(Control.Steer),
+    // The simulated front tire angle [rad], not the commanded input, so the
+    // report follows each vehicle's own steering geometry and actuator lag.
+    static_cast<float>(Vehicle->GetFrontSteerAngle()),
     static_cast<int32_t>(Vehicle->GetVehicleCurrentGear()),
     static_cast<uint8_t>(TurnMask),
     static_cast<uint8_t>(Flags),
