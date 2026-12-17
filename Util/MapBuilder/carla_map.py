@@ -53,6 +53,9 @@ elif (_current_dir.parent.parent / "Util" / "MapBuilder" / "cmesh.py").is_file()
         sys.path.insert(0, str(_mb))
 
 
+from bundle_textures import normalize_bundle_texture_paths
+
+
 # =============================================================================
 # Runtime Dependency Validation (Fail-Fast with Install Hints)
 # =============================================================================
@@ -3475,6 +3478,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     if models_3d_file_rel:
         manifest["models_3d_file"] = models_3d_file_rel
 
+    _, missing_textures = normalize_bundle_texture_paths(manifest, bundle_dir)
+    if missing_textures:
+        for entry in missing_textures:
+            print(f"[carla-map] ERROR: texture is not a file in the bundle: {entry}", file=sys.stderr)
+        return 1
     manifest_path = bundle_dir / "carla-map.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -4186,6 +4194,19 @@ def cmd_install(args: argparse.Namespace) -> int:
             print(f"[carla-map] ERROR: Target '{target_path}' is neither a file nor a directory.")
             return 1
 
+        try:
+            manifest = json.loads((src_dir / "carla-map.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[carla-map] ERROR: Cannot install '{map_name}': {exc}", file=sys.stderr)
+            return 1
+        # Bundles built before texture paths were kept relative carry the
+        # builder's absolute paths, which do not exist on other machines.
+        textures_changed, missing_textures = normalize_bundle_texture_paths(
+            manifest, src_dir, relocate=True)
+        for entry in missing_textures:
+            print(f"[carla-map] WARNING: texture not found in bundle, it will render untextured: {entry}",
+                  file=sys.stderr)
+
         for t_dir in target_maps_dirs:
             t_dir.mkdir(parents=True, exist_ok=True)
             dest_bundle_dir = t_dir / map_name
@@ -4193,27 +4214,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 shutil.rmtree(dest_bundle_dir)
             shutil.copytree(src_dir, dest_bundle_dir)
 
-            # Ensure any relative texture paths in carla-map.json are resolved to absolute paths
-            json_file = dest_bundle_dir / "carla-map.json"
-            if json_file.is_file():
-                try:
-                    with open(json_file, "r", encoding="utf-8") as jf:
-                        jdata = json.load(jf)
-                    modified_json = False
-                    for layer in jdata.get("layers", []):
-                        mp = layer.get("material_params", {})
-                        for tex_key in ("albedo_texture_path", "normal_texture_path", "roughness_texture_path"):
-                            tex_val = mp.get(tex_key)
-                            if tex_val:
-                                abs_tex = (dest_bundle_dir / tex_val).resolve() if not Path(tex_val).is_absolute() else Path(tex_val)
-                                if abs_tex.is_file():
-                                    mp[tex_key] = str(abs_tex)
-                                    modified_json = True
-                    if modified_json:
-                        with open(json_file, "w", encoding="utf-8") as jf:
-                            json.dump(jdata, jf, indent=2)
-                except Exception:
-                    pass
+            if textures_changed:
+                (dest_bundle_dir / "carla-map.json").write_text(
+                    json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
             print(f"[carla-map] Installed '{map_name}' bundle to: {dest_bundle_dir}")
 

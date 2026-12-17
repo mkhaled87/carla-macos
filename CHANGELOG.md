@@ -3,6 +3,7 @@
 * Included NVIDIA Vulkan and EGL loader manifests in release Docker images and ensured JSON-referenced bench, planter and trashcan meshes are cooked even when maps are restricted.
 * Run the guarded release material repair before package and content-pack cooks (opt out with `-DCARLA_SKIP_CONTENT_REPAIR=ON` or `--skip-material-repair`).
 * Added optional checkpoint and resume support to the Autoware point-cloud map generator.
+* Fixed map-bundle textures (building façades and roofs, plazas, bridges, viaducts) missing when a bundle built on one machine is installed on another: `carla-map build` now writes texture paths relative to the bundle, and `carla-map install` repairs the absolute paths in existing bundles.
 
 ### New features
 
