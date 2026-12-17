@@ -8,6 +8,7 @@ Linux users can pull an image based on a CARLA release to run in a Docker contai
 
 - [__Before you begin__](#before-you-begin)
 - [__Pull the CARLA Docker image__](#pull-the-carla-docker-image)
+- [__Build a Linux package in Docker__](#build-a-linux-package-in-docker)
 - [__Build the image from a package__](#build-the-image-from-a-package)
 - [__Run the image__](#run-the-image)
 - [__Get the client library__](#get-the-client-library)
@@ -49,6 +50,17 @@ docker pull carlasim/carla:1.0
 ```
 
 Always pull a tagged version. The `latest` tag is an old Unreal Engine 4 image.
+
+---
+## Build a Linux package in Docker
+
+To compile and package a Linux Shipping release (`Carla-<version>-Linux-Shipping.tar.gz`) on a Linux host without installing build prerequisites locally, use `Util/Docker/package-linux.sh`:
+
+```sh
+./Util/Docker/package-linux.sh --engine /absolute/path/to/UnrealEngine5_carla
+```
+
+Pass `--no-dlss` to build without the NVIDIA DLSS SDK, `--jobs N` to adjust parallelism (default `8`), `--maps` to customize the `+`-separated Unreal map list (default: `Town10HD_Opt` and `OpenDriveMap`), or `--ubuntu-distro` (default `22.04`). If the engine or content directories do not exist yet, the script clones the pinned revisions from `CarlaSetup.sh` (overridable via `CARLA_UE5_REF` and `CARLA_CONTENT_REF`). The packaged directory and verified `.tar.gz` archive are written under `Build/Release/Package/`.
 
 ---
 ## Build the image from a package

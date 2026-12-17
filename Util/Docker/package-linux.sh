@@ -15,14 +15,18 @@ Usage: bash Util/Docker/package-linux.sh --engine /absolute/path/to/UnrealEngine
   --ubuntu-distro VER    Development image Ubuntu version (default: 22.04)
   -h, --help             Show this help
 
-Existing engine and content checkouts are never reset or updated. Existing
-Shipping package output must be moved aside before running this script. The
-development launcher uses host networking, the NVIDIA runtime, and the Docker
-socket. Its fixed container name must not already be in use.
+Existing engine and content checkouts are never reset or updated. Fresh clones
+default to the pinned revisions in CarlaSetup.sh (override with CARLA_UE5_REF
+and CARLA_CONTENT_REF). Existing Shipping package output must be moved aside
+before running this script. The development launcher uses host networking, the
+NVIDIA runtime, and the Docker socket. Its fixed container name must not
+already be in use.
 EOF
 }
 
 engine="${CARLA_UNREAL_ENGINE_PATH:-}"
+ue5_ref="${CARLA_UE5_REF:-e674858b867908a990a538d33aebb2ed5cbecbc0}"
+content_ref="${CARLA_CONTENT_REF:-da08b01d7ffb13042a62536c02c32c07e448fac9}"
 jobs=8
 maps='/Game/Carla/Maps/Town10HD_Opt+/Game/Carla/Maps/OpenDriveMap'
 dlss=enabled
@@ -93,9 +97,16 @@ if [[ ! -e "$engine" ]]; then
   [[ -d "$(dirname "$engine")" ]] || { echo "Engine parent directory does not exist." >&2; exit 1; }
   clone_dir="${engine}.clone-$$"
   [[ ! -e "$clone_dir" ]] || { echo "Clone path already exists: $clone_dir" >&2; exit 1; }
-  git clone --branch ue58-dev-carla --single-branch https://github.com/CarlaUnreal/UnrealEngine.git "$clone_dir"
   # Keep new clones aligned with CarlaSetup.sh; never change an existing checkout.
-  git -C "$clone_dir" checkout --detach 0703595a065dee51538720027ce9cc05bd464517
+  if ! (
+    git init "$clone_dir" &&
+    git -C "$clone_dir" remote add origin https://github.com/CarlaUnreal/UnrealEngine.git &&
+    git -C "$clone_dir" fetch --depth 1 origin "$ue5_ref" &&
+    git -C "$clone_dir" checkout --detach FETCH_HEAD
+  ); then
+    rm -rf "$clone_dir"
+    exit 1
+  fi
   mv -T --no-clobber "$clone_dir" "$engine"
   [[ ! -e "$clone_dir" ]] || { echo "Engine path became occupied: $engine" >&2; exit 1; }
 fi
@@ -112,8 +123,12 @@ engine="$(cd "$engine" && pwd)"
 }
 if [[ ! -e "$content" ]]; then
   mkdir -p "$(dirname "$content")"
-  git clone --branch ue58-dev-carla --single-branch --depth 1 \
+  # Keep new clones aligned with CarlaSetup.sh; never change an existing checkout.
+  git clone --branch ue58-dev-carla --single-branch \
     https://bitbucket.org/carla-simulator/carla-content.git "$content"
+  if [[ "$content_ref" != "ue58-dev-carla" ]]; then
+    git -C "$content" checkout --detach "$content_ref"
+  fi
 fi
 [[ -d "$content/Blueprints" && -d "$content/Maps" ]] || {
   echo "CARLA content is incomplete at $content; existing files were not changed." >&2; exit 1;
@@ -203,7 +218,7 @@ done
   exit 1
 }
 echo "Building and packaging; log: $log"
-docker exec -w /workspaces/carla "$container" \
+docker exec -w /workspaces/carla "$container_id" \
   bash /workspaces/carla/Util/Docker/package-linux-container.sh "$jobs" "$maps" "$dlss" \
   2>&1 | tee "$log"
 echo "Finished. Package and archive are under $package_dir."
