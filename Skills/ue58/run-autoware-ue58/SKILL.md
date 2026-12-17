@@ -31,8 +31,8 @@ and the server was started with the **single-dash** `-ros2` flag
 ([[run-carla-ue58-server]]).
 
 The pieces are ue58-only. `AutowareGNSSPublisher`,
-`AutowareVehicleStatusPublisher`, `AutowareControlSubscriber` and
-`AutowareSteeringCompensation.h` do not exist in the UE4 tree, and neither do the
+`AutowareVehicleStatusPublisher` and `AutowareControlSubscriber`
+do not exist in the UE4 tree, and neither do the
 `sensor.other.autoware_gnss` / `sensor.other.vehicle_status` blueprints.
 
 ## Instructions

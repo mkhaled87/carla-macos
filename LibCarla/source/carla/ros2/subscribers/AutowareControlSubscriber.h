@@ -32,9 +32,9 @@ namespace ros2 {
 //
 // Control application (tier4 AutowareController::GetControl): only
 // longitudinal.acceleration drives the vehicle (velocity/jerk intentionally
-// ignored — pure acceleration control); steer =
-// GetSteeringInput(-steering_tire_angle) via the compensation LUT; steer_speed
-// = -steering_tire_rotation_rate when defined, else 0. The remaining commands
+// ignored — pure acceleration control); steering_tire_angle =
+// -steering_tire_angle [rad], which the vehicle maps to its own steer input;
+// steer_speed = -steering_tire_rotation_rate when defined, else 0. The remaining commands
 // are drained each frame but not yet applied (tier4 TODO preserved for the
 // Unreal phase).
 class AutowareControlSubscriber : public BaseSubscriber {

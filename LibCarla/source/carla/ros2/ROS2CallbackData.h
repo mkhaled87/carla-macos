@@ -34,12 +34,13 @@ namespace ros2 {
   };
 
   /// Control decoded from Autoware's /control/command/control_cmd:
-  /// longitudinal acceleration [m/s^2] + steering (CARLA sign convention,
-  /// already passed through the AutowareSteeringCompensation LUT).
+  /// longitudinal acceleration [m/s^2] and the bicycle-model front tire angle
+  /// [rad] in CARLA's sign convention (positive right). The vehicle maps the
+  /// angle to its own steer input from its Chaos steering setup.
   struct VehicleAccelerationControl
   {
     float acceleration;
-    float steer;
+    float steering_tire_angle;
     float steer_speed;
   };
 

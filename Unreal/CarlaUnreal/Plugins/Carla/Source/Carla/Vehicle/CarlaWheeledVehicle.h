@@ -158,6 +158,21 @@ public:
   UFUNCTION(Category = "CARLA Wheeled Vehicle", BlueprintCallable)
   float GetMaximumSteerAngle() const;
 
+  /// Front steer angle of the equivalent bicycle model, in radians and
+  /// positive to the right, that Chaos gives this vehicle for the normalized
+  /// steer input Steer at the current speed: the mean of the steered wheels'
+  /// angles, from the vehicle's own steering setup and wheel limits.
+  float GetFrontSteerAngleForInput(float Steer) const;
+
+  /// Normalized steer input, in [-1, 1], for which Chaos steers this vehicle
+  /// to the bicycle-model front steer angle AngleRad (radians, positive to the
+  /// right). Angles past full lock give full lock.
+  float GetSteerInputForFrontSteerAngle(float AngleRad) const;
+
+  /// Current bicycle-model front steer angle, in radians and positive to the
+  /// right: the mean of the steered wheels' simulated angles.
+  float GetFrontSteerAngle() const;
+
   /// @}
   // ===========================================================================
   /// @name AI debug state
@@ -458,8 +473,10 @@ public:
   UFUNCTION(Category = "CARLA Wheeled Vehicle", BlueprintCallable)
   void DeactivateAccelerationControl();
 
-  /// Apply control from Autoware /control/command/control_cmd (acceleration [m/s^2] + steering)
-  void ApplyVehicleAccelerationControl(float LongitudinalAccelerationMps2, float Steer, float SteerSpeed, EVehicleInputPriority Priority);
+  /// Apply control from Autoware /control/command/control_cmd: acceleration
+  /// [m/s^2] and the bicycle-model front steer angle [rad, positive right],
+  /// which GetSteerInputForFrontSteerAngle maps to this vehicle's steer input.
+  void ApplyVehicleAccelerationControl(float LongitudinalAccelerationMps2, float SteerAngleRad, float SteerSpeed, EVehicleInputPriority Priority);
 
   UFUNCTION(Category = "CARLA Wheeled Vehicle", BlueprintCallable)
   void ShowDebugTelemetry(bool Enabled);

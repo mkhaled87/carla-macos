@@ -972,8 +972,8 @@ void ROS2::ProcessDataFromStatusSensor(
   // Y velocity and Z angular velocity flip sign from CARLA's convention.
   publisher->SetVelocity(data.vel_x_mps, -data.vel_y_mps, -data.angVel_z_mps);
 
-  // Steering is reported negated, matching the negation applied when the
-  // Autoware steering command is translated to CARLA (tier4 parity).
+  // The front tire angle [rad] is reported negated: CARLA's positive is
+  // right, Autoware's left (matching the command-side negation).
   publisher->SetSteering(-data.steer);
 
   // Control mode command is a ROS service in Autoware, so there is no easy
