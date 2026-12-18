@@ -3891,6 +3891,45 @@ def cmd_build(args: argparse.Namespace) -> int:
                 _pt_on_bridge_or_water = _pobw
             except Exception:
                 _pt_on_bridge_or_water = None
+        # Build spatial index of OSM_Junction_Fill asphalt triangles so NO off-sidewalk
+        # prop (street lamp, hydrant, tree, bench, bin, etc.) can ever stand on hollow
+        # interior intersection asphalt between connecting lanes.
+        _jf_tri_grid: dict[tuple[int, int], list[tuple[float, ...]]] = {}
+        _jf_cell = 10.0
+        if "jf_res" in locals() and jf_res and jf_res.get("vertices") and jf_res.get("triangles"):
+            _jfv = jf_res["vertices"]
+            for _i0, _i1, _i2 in jf_res["triangles"]:
+                _v0, _v1, _v2 = _jfv[_i0], _jfv[_i1], _jfv[_i2]
+                _x0 = min(_v0[0], _v1[0], _v2[0])
+                _x1 = max(_v0[0], _v1[0], _v2[0])
+                _y0 = min(_v0[1], _v1[1], _v2[1])
+                _y1 = max(_v0[1], _v1[1], _v2[1])
+                _tri_tup = (_v0[0], _v0[1], _v1[0], _v1[1], _v2[0], _v2[1], _x0, _y0, _x1, _y1)
+                for _gx in range(int(math.floor((_x0 - 1.0) / _jf_cell)), int(math.floor((_x1 + 1.0) / _jf_cell)) + 1):
+                    for _gy in range(int(math.floor((_y0 - 1.0) / _jf_cell)), int(math.floor((_y1 + 1.0) / _jf_cell)) + 1):
+                        _jf_tri_grid.setdefault((_gx, _gy), []).append(_tri_tup)
+
+        def _pt_in_junction_fill(px_q: float, py_q: float, pad_m: float = 0.70) -> bool:
+            if not _jf_tri_grid:
+                return False
+            gx_q, gy_q = int(math.floor(px_q / _jf_cell)), int(math.floor(py_q / _jf_cell))
+            pad2 = pad_m * pad_m
+            for ax, ay, bx, by, cx_t, cy_t, x0, y0, x1, y1 in _jf_tri_grid.get((gx_q, gy_q), ()):
+                if px_q < x0 - pad_m or px_q > x1 + pad_m or py_q < y0 - pad_m or py_q > y1 + pad_m:
+                    continue
+                d1 = (px_q - bx) * (ay - by) - (ax - bx) * (py_q - by)
+                d2 = (px_q - cx_t) * (by - cy_t) - (bx - cx_t) * (py_q - cy_t)
+                d3 = (px_q - ax) * (cy_t - ay) - (cx_t - ax) * (py_q - ay)
+                if not ((d1 < 0.0 or d2 < 0.0 or d3 < 0.0) and (d1 > 0.0 or d2 > 0.0 or d3 > 0.0)):
+                    return True
+                if (
+                    (px_q - ax) ** 2 + (py_q - ay) ** 2 <= pad2
+                    or (px_q - bx) ** 2 + (py_q - by) ** 2 <= pad2
+                    or (px_q - cx_t) ** 2 + (py_q - cy_t) ** 2 <= pad2
+                ):
+                    return True
+            return False
+
         _filtered_props = 0
         for grp in prop_placements:
             ap = grp.get("asset_path", "")
@@ -3924,6 +3963,21 @@ def cmd_build(args: argparse.Namespace) -> int:
                     project_to_road=False,
                     lane_type=carla.LaneType.Sidewalk,
                 )
+                # Global intersection-asphalt guard: never allow any off-sidewalk prop to stand
+                # inside OSM_Junction_Fill or immediately flanking an internal junction turning lane.
+                if wp_sw is None:
+                    if _pt_in_junction_fill(px, py, pad_m=0.70):
+                        _filtered_props += 1
+                        continue
+                    wp_jdrv = carla_map.get_waypoint(
+                        carla.Location(x=px, y=py, z=0.0),
+                        project_to_road=True,
+                        lane_type=carla.LaneType.Driving,
+                    )
+                    if wp_jdrv is not None and wp_jdrv.is_junction:
+                        if math.hypot(px - wp_jdrv.transform.location.x, py - wp_jdrv.transform.location.y) < (wp_jdrv.lane_width * 0.5 + 1.50):
+                            _filtered_props += 1
+                            continue
                 # Exclude vegetation / planters / hydrants / benches / bus stops on bridge decks
                 # or over water, and reject any prop (even street lamps) floating over water off-sidewalk.
                 if _pt_on_bridge_or_water is not None and (_prop_bridge_lines or _prop_water_polys):

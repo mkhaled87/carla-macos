@@ -2352,6 +2352,61 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
                 fz = (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
                 self.assertGreater(fz, 0.0, "Setback grass top triangle is inverted")
 
+    def test_street_lamps_never_extrapolate_into_junctions(self):
+        """Procedural street lamps & hydrants must not extrapolate past a corridor end into a junction."""
+        import carla
+        from Util.MapBuilder import osm_lighting, osm_utilities
+
+        # 40 m corridor road (id=1) connected into a 20 m junction connecting road (id=2, junction=10)
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="lamp_junc_test" version="1.0" north="50" south="-50" east="100" west="-10"/>
+  <road name="corridor" length="40.0" id="1" junction="-1">
+    <link><successor elementType="junction" elementId="10"/></link>
+    <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry></planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <road name="junc_conn" length="20.0" id="2" junction="10">
+    <link><predecessor elementType="road" elementId="1" contactPoint="end"/></link>
+    <planView><geometry s="0.0" x="40.0" y="0.0" hdg="0.0" length="20.0"><line/></geometry></planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none" level="false"/></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+  <junction id="10" name="J10">
+    <connection id="0" incomingRoad="1" connectingRoad="2" contactPoint="start">
+      <laneLink from="-1" to="-1"/>
+    </connection>
+  </junction>
+</OpenDRIVE>"""
+        cmap = carla.Map("lamp_junc_test", xodr)
+        lamps = osm_lighting.synthesize_procedural_street_lamps(cmap, existing_lamps=[], spacing=10.0, min_dist_existing=5.0)
+        self.assertGreater(len(lamps), 0)
+        for l in lamps:
+            self.assertLessEqual(
+                l.location[0], 40.05,
+                f"Street lamp extrapolated past corridor end into junction at x={l.location[0]:.2f}",
+            )
+        hyds = osm_utilities.synthesize_procedural_fire_hydrants(cmap, existing_hydrants=[], spacing=10.0, min_dist_existing=5.0)
+        for h in hyds:
+            self.assertLessEqual(
+                h.location[0], 40.05,
+                f"Fire hydrant extrapolated past corridor end into junction at x={h.location[0]:.2f}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

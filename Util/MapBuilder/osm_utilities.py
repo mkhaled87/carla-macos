@@ -507,7 +507,15 @@ def synthesize_procedural_fire_hydrants(
         half_w = curr_wp.lane_width * 0.5
         setback = half_w + 0.45
         chosen = None
-        for along in (3.5, -3.5, 6.5, 0.0):
+        for along in (0.0, -3.5, 3.5, -6.0):
+            if along > 0.1:
+                nxts = wp.next(along)
+                if not nxts or any(n.is_junction for n in nxts):
+                    continue
+            elif along < -0.1:
+                prevs = wp.previous(-along)
+                if not prevs or any(p.is_junction for p in prevs):
+                    continue
             cand_x = loc.x + setback * nx + along * fv.x
             cand_y = loc.y + setback * ny + along * fv.y
             cand_z = loc.z
@@ -518,11 +526,17 @@ def synthesize_procedural_fire_hydrants(
                 continue
             if is_on_active_driving_lane(cand_x, cand_y, cand_z, carla_map, margin=0.35):
                 continue
+            near_wp = carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if near_wp is None:
+                wp_drv_h = carla_map.get_waypoint(cand_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
+                if wp_drv_h is not None and wp_drv_h.is_junction:
+                    d_h = math.hypot(cand_x - wp_drv_h.transform.location.x, cand_y - wp_drv_h.transform.location.y)
+                    if d_h < (wp_drv_h.lane_width * 0.5 + 3.5):
+                        continue
             if point_near_cycleway(cand_x, cand_y, cycleways, clearance=0.35):
                 continue
             if building_polygons and any(point_in_polygon(cand_x, cand_y, poly) for poly in building_polygons):
                 continue
-            near_wp = carla_map.get_waypoint(cand_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
             if near_wp is not None:
                 cand_z = near_wp.transform.location.z + 0.15
             chosen = (cand_x, cand_y, cand_z)

@@ -355,7 +355,16 @@ def synthesize_procedural_street_lamps(
 
             lat_off = (lane_width / 2.0 + 0.45) * sign
             chosen = None
-            for along in (7.5, 4.0, -4.0, 0.0):
+            for along in (0.0, -3.5, 3.5, -7.0):
+                # Never extrapolate longitudinally past the end of a corridor road into an intersection
+                if along > 0.1:
+                    nxts = wp.next(along)
+                    if not nxts or any(n.is_junction for n in nxts):
+                        continue
+                elif along < -0.1:
+                    prevs = wp.previous(-along)
+                    if not prevs or any(p.is_junction for p in prevs):
+                        continue
                 cx = tf.location.x + right_vec.x * lat_off + fwd_vec.x * along
                 cy = tf.location.y + right_vec.y * lat_off + fwd_vec.y * along
                 cz = tf.location.z
@@ -364,9 +373,14 @@ def synthesize_procedural_street_lamps(
                 lamp_loc = carla.Location(x=cx, y=cy, z=cz)
                 if carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=roadway_mask) is not None:
                     continue
+                sw_wp = carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
                 wp_drv_chk = carla_map.get_waypoint(lamp_loc, project_to_road=True, lane_type=carla.LaneType.Driving)
                 if wp_drv_chk is not None:
-                    if math.hypot(cx - wp_drv_chk.transform.location.x, cy - wp_drv_chk.transform.location.y) < (wp_drv_chk.lane_width * 0.5 + 0.35):
+                    d_drv = math.hypot(cx - wp_drv_chk.transform.location.x, cy - wp_drv_chk.transform.location.y)
+                    if d_drv < (wp_drv_chk.lane_width * 0.5 + 0.35):
+                        continue
+                    # Never drop a street lamp off-sidewalk inside or flanking a junction's connecting lanes
+                    if sw_wp is None and wp_drv_chk.is_junction and d_drv < (wp_drv_chk.lane_width * 0.5 + 3.5):
                         continue
                 if building_polygons and any(point_in_polygon(cx, cy, poly) for poly in building_polygons):
                     continue
@@ -387,7 +401,6 @@ def synthesize_procedural_street_lamps(
                             break
                     if under_rail:
                         continue
-                sw_wp = carla_map.get_waypoint(lamp_loc, project_to_road=False, lane_type=carla.LaneType.Sidewalk)
                 if sw_wp is not None:
                     cz = sw_wp.transform.location.z + 0.15
                 chosen = (cx, cy, cz)
