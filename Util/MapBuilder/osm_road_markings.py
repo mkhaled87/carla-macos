@@ -543,6 +543,87 @@ def extract_turn_arrow_placements(
                 skipped_stats["no_clear_spot"] += 1
         return added
 
+    def _try_place_upstream_from_stub(
+        pts: list[tuple[float, float]],
+        turn_key: str,
+        wid: str,
+        max_walk_m: float = 24.0,
+    ) -> int:
+        """
+        When HERE HDLM splits the final <9 m right at an intersection crosswalk into a
+        short stub lane group carrying `turn:direction`, walks upstream along connected
+        OpenDRIVE predecessor waypoints (`wp.previous(...)`) onto the approach lane
+        directly behind the stop line / crosswalk and places the arrow cleanly there.
+        """
+        if len(pts) < 2:
+            return 0
+        # Start from the upstream start of the stub (closest to the predecessor approach)
+        sx, sy = pts[0]
+        ex, ey = pts[-1]
+        d_se = math.hypot(ex - sx, ey - sy)
+        if d_se < 0.2:
+            return 0
+        tx, ty = (ex - sx) / d_se, (ey - sy) / d_se
+
+        wp0 = carla_map.get_waypoint(
+            carla.Location(x=sx, y=sy, z=0.0),
+            project_to_road=True,
+            lane_type=carla.LaneType.Driving,
+        )
+        if wp0 is None:
+            return 0
+        if math.hypot(wp0.transform.location.x - sx, wp0.transform.location.y - sy) > config.max_lane_snap_dist_m:
+            return 0
+        wrad0 = math.radians(wp0.transform.rotation.yaw)
+        if (tx * math.cos(wrad0) + ty * math.sin(wrad0)) < 0.70:
+            return 0
+
+        cur = wp0
+        walked = 0.0
+        step_m = 2.5
+        while walked <= max_walk_m:
+            if not cur.is_junction:
+                wloc = cur.transform.location
+                nxts = cur.next(2.4)
+                nose_in_junc = bool(nxts and any(n.is_junction for n in nxts))
+                if not nose_in_junc and _is_clear_of_markings(wloc.x, wloc.y) and not _too_close_to_existing(wloc.x, wloc.y):
+                    placements.append(TurnArrowPlacement(
+                        x=wloc.x,
+                        y=wloc.y,
+                        z=wloc.z,
+                        yaw_deg=cur.transform.rotation.yaw,
+                        lane_width=max(2.0, float(cur.lane_width)),
+                        turn_key=turn_key,
+                        road_id=int(cur.road_id),
+                        lane_id=int(cur.lane_id),
+                        source_way_id=wid,
+                        slope_dz_ds=_estimate_lane_slope_dz_ds(cur, step_m=1.8),
+                    ))
+                    placed_grid[(int(math.floor(wloc.x / 8.0)), int(math.floor(wloc.y / 8.0)))].append((wloc.x, wloc.y))
+                    by_type[turn_key] += 1
+                    return 1
+            prevs = cur.previous(step_m)
+            if not prevs:
+                break
+            # Pick the most straight-aligned predecessor (avoid jumping into a side junction road)
+            cur_rad = math.radians(cur.transform.rotation.yaw)
+            cx_f, cy_f = math.cos(cur_rad), math.sin(cur_rad)
+            best_p = None
+            best_dot = 0.82
+            for pw in prevs:
+                if pw.is_junction or pw.lane_type != carla.LaneType.Driving:
+                    continue
+                pr = math.radians(pw.transform.rotation.yaw)
+                dp = cx_f * math.cos(pr) + cy_f * math.sin(pr)
+                if dp > best_dot:
+                    best_dot = dp
+                    best_p = pw
+            if best_p is None:
+                break
+            cur = best_p
+            walked += step_m
+        return 0
+
     # -------------------------------------------------------------------------
     # Path A: HERE HDLM per-lane `turn:direction`
     # -------------------------------------------------------------------------
@@ -577,13 +658,18 @@ def extract_turn_arrow_placements(
             pts = [project_coord_fn(*nodes_latlon[r])[:2] for r in nd_refs]
             lane_len = _polyline_length(pts)
             if lane_len < config.min_lane_length_m:
+                if lane_len >= 2.0:
+                    if _try_place_upstream_from_stub(pts, turn_key, wid) > 0:
+                        continue
                 skipped_stats["too_short"] += 1
                 continue
 
             dists = [config.lead_setback_m]
             if lane_len >= config.second_arrow_min_len_m:
                 dists.append(config.lead_setback_m + config.second_arrow_spacing_m)
-            _try_place_along_lane(pts, lane_len, turn_key, wid, dists)
+            placed_cnt = _try_place_along_lane(pts, lane_len, turn_key, wid, dists)
+            if placed_cnt == 0:
+                _try_place_upstream_from_stub(pts, turn_key, wid)
 
     # -------------------------------------------------------------------------
     # Path B: Standard OSM `turn:lanes*` fallback (for non-HERE OSM maps)
@@ -797,10 +883,14 @@ class BikeLaneConfig:
     stencil_material_preset: str = "marking_white"
 
 
-def generate_bike_lane_asphalt_texture(output_path: Path | str) -> Path:
+def generate_bike_lane_asphalt_texture(
+    output_path: Path | str,
+    color_preset: str = "red",
+) -> Path:
     """
-    Generates a tileable 512x512 weathered oxide-red cycle-lane asphalt PNG
-    (subtle mineral aggregate speckle matching European Radfahrstreifen).
+    Generates a tileable 512x512 weathered cycle-lane asphalt PNG
+    (`color_preset="red"` for European oxide-red Radfahrstreifen or
+    `color_preset="green"` for emerald green bike lanes).
     """
     import random
     from PIL import Image
@@ -808,16 +898,16 @@ def generate_bike_lane_asphalt_texture(output_path: Path | str) -> Path:
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     size = 512
-    rng = random.Random(20260401)
-    # Base German/European weathered oxide-red bike lane asphalt RGB (~132, 54, 48)
+    rng = random.Random(20260401 if color_preset != "green" else 20260402)
+    base_rgb = (44, 128, 72) if color_preset == "green" else (134, 56, 50)
     pixels = bytearray(size * size * 3)
     idx = 0
     for _ in range(size * size):
         n = rng.randint(-14, 14)
         speck = rng.randint(0, 18) if rng.random() < 0.08 else 0
-        r = max(0, min(255, 134 + n + speck))
-        g = max(0, min(255, 56 + (n * 2) // 3 + speck))
-        b = max(0, min(255, 50 + (n * 2) // 3 + speck))
+        r = max(0, min(255, base_rgb[0] + n + speck))
+        g = max(0, min(255, base_rgb[1] + (n * 2) // 3 + speck))
+        b = max(0, min(255, base_rgb[2] + (n * 2) // 3 + speck))
         pixels[idx] = r
         pixels[idx + 1] = g
         pixels[idx + 2] = b
@@ -1173,11 +1263,14 @@ def generate_bike_lanes_meshes(
     output_surface_cmesh_path: Path | str | None = None,
     output_stencils_cmesh_path: Path | str | None = None,
     config: BikeLaneConfig | None = None,
+    corridor_color_classifier: Any | None = None,
+    output_green_surface_cmesh_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """
-    Generates two clean, lightweight layers for all OpenDRIVE `biking` corridor lanes:
+    Generates clean, lightweight layers for all OpenDRIVE `biking` corridor lanes:
       1. `surface`: weathered oxide-red tinted cycle-lane overlay (simplified shared-vertex strips).
-      2. `stencils`: crisp white StVO bicycle pictograms + direction chevrons spaced along lanes.
+      2. `surface_green` (optional when `corridor_color_classifier` detects green lanes): emerald tinted overlay.
+      3. `stencils`: crisp white StVO bicycle pictograms + direction chevrons spaced along lanes.
     """
     if config is None:
         config = BikeLaneConfig()
@@ -1187,6 +1280,13 @@ def generate_bike_lanes_meshes(
     surf_n: list[tuple[float, float, float]] = []
     surf_uv: list[tuple[float, float]] = []
 
+    green_v: list[tuple[float, float, float]] = []
+    green_t: list[tuple[int, int, int]] = []
+    green_n: list[tuple[float, float, float]] = []
+    green_uv: list[tuple[float, float]] = []
+    color_counts: dict[str, int] = {"red": 0, "green": 0, "asphalt": 0}
+    color_records: list[dict[str, Any]] = []
+
     st_v: list[tuple[float, float, float]] = []
     st_t: list[tuple[int, int, int]] = []
     st_n: list[tuple[float, float, float]] = []
@@ -1194,7 +1294,10 @@ def generate_bike_lanes_meshes(
 
     if carla_map is None or not xodr_xml:
         return {"surface": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
+                "surface_green": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
                 "stencils": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
+                "color_counts": color_counts,
+                "color_records": color_records,
                 "metrics": {"corridor_lanes": 0, "total_length_m": 0.0, "stencils_count": 0}}
 
     # Optional crosswalk locations from OSM so bicycle stencils never overlap zebra stripes
@@ -1308,33 +1411,53 @@ def generate_bike_lanes_meshes(
             total_len_m += length
 
             # 1. Shared-vertex tinted surface strip (preserving per-edge Z on sloped junctions)
-            if is_junction:
-                simp_3d = stations_3d
-            else:
-                flat_st = [(lx, ly, rx_p, ry_p, zl, s) for lx, ly, zl, rx_p, ry_p, _zr, s in stations_3d]
-                simp_flat = _simplify_ribbon_stations(flat_st, tol_xy=config.simplify_tol_m)
-                simp_3d = [(lx, ly, z_p, rx_p, ry_p, z_p, s) for lx, ly, rx_p, ry_p, z_p, s in simp_flat]
-            base_idx = len(surf_v)
-            for lx, ly, zl, rx_p, ry_p, zr, _s in simp_3d:
-                surf_v.append((lx, ly, zl))
-                surf_v.append((rx_p, ry_p, zr))
-                surf_n.append((0.0, 0.0, 1.0))
-                surf_n.append((0.0, 0.0, 1.0))
-                surf_uv.append((lx * 0.25, ly * 0.25))
-                surf_uv.append((rx_p * 0.25, ry_p * 0.25))
-            for i in range(len(simp_3d) - 1):
-                i0 = base_idx + 2 * i
-                i1 = base_idx + 2 * i + 1
-                i2 = base_idx + 2 * i + 3
-                i3 = base_idx + 2 * i + 2
-                v0, v1, v2 = surf_v[i0], surf_v[i1], surf_v[i2]
-                fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
-                if fz >= 0.0:
-                    surf_t.append((i0, i1, i2))
-                    surf_t.append((i0, i2, i3))
+            lane_color = "red"
+            if corridor_color_classifier is not None:
+                try:
+                    c_res = corridor_color_classifier(stations_3d)
+                    lane_color = c_res.get("color", "red") if isinstance(c_res, dict) else str(c_res)
+                    color_counts[lane_color] = color_counts.get(lane_color, 0) + 1
+                    mid_st = stations_3d[len(stations_3d) // 2]
+                    rec_c = dict(c_res) if isinstance(c_res, dict) else {"color": lane_color}
+                    rec_c["road_id"] = rid
+                    rec_c["lane_id"] = lid
+                    rec_c["center_xy"] = [round(0.5 * (mid_st[0] + mid_st[3]), 1), round(0.5 * (mid_st[1] + mid_st[4]), 1)]
+                    color_records.append(rec_c)
+                except Exception:
+                    lane_color = "red"
+
+            if lane_color != "asphalt":
+                if is_junction:
+                    simp_3d = stations_3d
                 else:
-                    surf_t.append((i0, i2, i1))
-                    surf_t.append((i0, i3, i2))
+                    flat_st = [(lx, ly, rx_p, ry_p, zl, s) for lx, ly, zl, rx_p, ry_p, _zr, s in stations_3d]
+                    simp_flat = _simplify_ribbon_stations(flat_st, tol_xy=config.simplify_tol_m)
+                    simp_3d = [(lx, ly, z_p, rx_p, ry_p, z_p, s) for lx, ly, rx_p, ry_p, z_p, s in simp_flat]
+                tv = green_v if lane_color == "green" else surf_v
+                tt = green_t if lane_color == "green" else surf_t
+                tn = green_n if lane_color == "green" else surf_n
+                tuv = green_uv if lane_color == "green" else surf_uv
+                base_idx = len(tv)
+                for lx, ly, zl, rx_p, ry_p, zr, _s in simp_3d:
+                    tv.append((lx, ly, zl))
+                    tv.append((rx_p, ry_p, zr))
+                    tn.append((0.0, 0.0, 1.0))
+                    tn.append((0.0, 0.0, 1.0))
+                    tuv.append((lx * 0.25, ly * 0.25))
+                    tuv.append((rx_p * 0.25, ry_p * 0.25))
+                for i in range(len(simp_3d) - 1):
+                    i0 = base_idx + 2 * i
+                    i1 = base_idx + 2 * i + 1
+                    i2 = base_idx + 2 * i + 3
+                    i3 = base_idx + 2 * i + 2
+                    v0, v1, v2 = tv[i0], tv[i1], tv[i2]
+                    fz = (v2[0] - v0[0]) * (v1[1] - v0[1]) - (v2[1] - v0[1]) * (v1[0] - v0[0])
+                    if fz >= 0.0:
+                        tt.append((i0, i1, i2))
+                        tt.append((i0, i2, i3))
+                    else:
+                        tt.append((i0, i2, i1))
+                        tt.append((i0, i3, i2))
 
             # 2. Periodic StVO white bicycle stencils along corridor (skip inside junctions)
             if is_junction or length < config.min_lane_length_m:
@@ -1373,12 +1496,18 @@ def generate_bike_lanes_meshes(
                 stencils_count += 1
 
     surface_geom = {"vertices": surf_v, "triangles": surf_t, "normals": surf_n, "uvs": surf_uv}
+    surface_green_geom = {"vertices": green_v, "triangles": green_t, "normals": green_n, "uvs": green_uv}
     stencils_geom = {"vertices": st_v, "triangles": st_t, "normals": st_n, "uvs": st_uv}
 
     if output_surface_cmesh_path is not None and write_cmesh_file is not None and surf_v:
         p = Path(output_surface_cmesh_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         write_cmesh_file(p, vertices=surf_v, triangles=surf_t, normals=surf_n, uvs=surf_uv)
+
+    if output_green_surface_cmesh_path is not None and write_cmesh_file is not None and green_v:
+        pg = Path(output_green_surface_cmesh_path)
+        pg.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(pg, vertices=green_v, triangles=green_t, normals=green_n, uvs=green_uv)
 
     if output_stencils_cmesh_path is not None and write_cmesh_file is not None and st_v:
         p = Path(output_stencils_cmesh_path)
@@ -1387,7 +1516,10 @@ def generate_bike_lanes_meshes(
 
     return {
         "surface": surface_geom,
+        "surface_green": surface_green_geom,
         "stencils": stencils_geom,
+        "color_counts": color_counts,
+        "color_records": color_records,
         "metrics": {
             "corridor_lanes": corridor_lanes,
             "junction_lanes": junction_lanes,
@@ -1395,6 +1527,7 @@ def generate_bike_lanes_meshes(
             "stencils_count": stencils_count,
             "surface_verts": len(surf_v),
             "surface_tris": len(surf_t),
+            "green_surface_verts": len(green_v),
             "stencils_verts": len(st_v),
             "stencils_tris": len(st_t),
         },
@@ -1786,14 +1919,18 @@ def generate_gore_markings_mesh(
     xodr_xml: str,
     output_cmesh_path: Path | str | None = None,
     config: GoreMarkingConfig | None = None,
+    island_classifier: Any | None = None,
 ) -> dict[str, Any]:
     """
     Generates StVO Zeichen 298 (Sperrfläche) white perimeter frames and 45-deg
     diagonal hatched markings on painted non-driving gore wedges and interior
     median islands (`lane:type=non_driving`).
 
-    Excludes uniform outer curb/parking shoulders and junction interiors so
-    only genuine painted medians and split/merge gore zones are hatched.
+    When `island_classifier` is provided (enabled via `--satellite-islands`),
+    each candidate zone is verified against aerial imagery: zones classified as
+    physical raised curbed islands (`physical_stone` / `physical_planted`) are
+    routed to `result["physical_islands"]` instead of receiving flat painted
+    hatch lines.
     """
     if config is None:
         config = GoreMarkingConfig()
@@ -1806,7 +1943,8 @@ def generate_gore_markings_mesh(
     osm_file = Path(osm_path)
     if carla_map is None or not xodr_xml or not osm_file.is_file() or make_lat_lon_projector is None:
         return {"vertices": [], "triangles": [], "normals": [], "uvs": [],
-                "gore_spots": [], "metrics": {"gore_zones": 0, "hatch_bars": 0}}
+                "gore_spots": [], "physical_islands": [], "classification_records": [],
+                "metrics": {"gore_zones": 0, "hatch_bars": 0, "physical_islands": 0}}
 
     proj = make_lat_lon_projector(carla_map=carla_map, xodr_xml=xodr_xml)
 
@@ -1862,6 +2000,8 @@ def generate_gore_markings_mesh(
     gore_zones = 0
     hatch_bars = 0
     gore_spots: list[tuple[float, float, float, str]] = []
+    physical_islands: list[dict[str, Any]] = []
+    classification_records: list[dict[str, Any]] = []
 
     for lg, items in lg_lanes.items():
         items.sort(key=lambda x: x[0])
@@ -1935,6 +2075,39 @@ def generate_gore_markings_mesh(
 
             z = _gore_z
             kind_label = "interior_island" if is_interior else "taper_gore"
+
+            if island_classifier is not None:
+                cls_info = island_classifier(bl, br, cum_l, cum_r, span, wm)
+                cls_label = str(cls_info.get("classification", "painted_gore"))
+                poly_outline = [[round(p[0], 2), round(p[1], 2)] for p in (list(bl) + list(reversed(br)))]
+                rec_g = {
+                    "index": len(classification_records),
+                    "kind": kind_label,
+                    "center_xy": [round(mx, 2), round(my, 2)],
+                    "yaw": round(float(wp_chk.transform.rotation.yaw), 1),
+                    "span_m": round(span, 1),
+                    "width_m": round(wm, 2),
+                    "polygon": poly_outline,
+                    **cls_info,
+                }
+                classification_records.append(rec_g)
+                if cls_label != "painted_gore":
+                    physical_islands.append({
+                        "bl": list(bl),
+                        "br": list(br),
+                        "cum_l": list(cum_l),
+                        "cum_r": list(cum_r),
+                        "span": float(span),
+                        "width_m": float(wm),
+                        "z_hint": float(z_mid_hint),
+                        "center_xy": (float(mx), float(my)),
+                        "yaw": float(wp_chk.transform.rotation.yaw),
+                        "kind": kind_label,
+                        "surface_class": cls_label,
+                        "metrics": cls_info,
+                    })
+                    continue
+
             gore_zones += 1
             gore_spots.append((mx, my, wp_chk.transform.rotation.yaw, kind_label))
 
@@ -2050,8 +2223,11 @@ def generate_gore_markings_mesh(
         "normals": all_n,
         "uvs": all_uv,
         "gore_spots": gore_spots,
+        "physical_islands": physical_islands,
+        "classification_records": classification_records,
         "metrics": {
             "gore_zones": gore_zones,
+            "physical_islands": len(physical_islands),
             "hatch_bars": hatch_bars,
             "vertices": len(all_v),
             "triangles": len(all_t),
@@ -2120,12 +2296,16 @@ def generate_divided_medians_mesh(
     osm_path: str | Path | None = None,
     output_cmesh_path: Path | str | None = None,
     config: DividedMedianConfig | None = None,
+    median_classifier: Any | None = None,
+    output_planted_cmesh_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """
     Detects parallel opposing one-way carriageways separated by a 0.55-6.50m
     median gap and builds watertight, curbed paved stone central medians
     (`Mittelstreifen`) with barrier-free flush cut-throughs at crosswalks so
     zebra stripes sit over flush stone instead of bare dirt.
+    When `median_classifier` is provided, routes satellite-verified planted
+    medians' top decks to `result["planted"]` (with granite/stone curbs intact).
     """
     if config is None:
         config = DividedMedianConfig()
@@ -2135,9 +2315,18 @@ def generate_divided_medians_mesh(
     all_n: list[tuple[float, float, float]] = []
     all_uv: list[tuple[float, float]] = []
 
+    pl_v: list[tuple[float, float, float]] = []
+    pl_t: list[tuple[int, int, int]] = []
+    pl_n: list[tuple[float, float, float]] = []
+    pl_uv: list[tuple[float, float]] = []
+    median_records: list[dict[str, Any]] = []
+    planted_medians_count = 0
+
     if carla_map is None or not xodr_xml:
         return {"vertices": [], "triangles": [], "normals": [], "uvs": [],
-                "median_spots": [], "metrics": {"medians": 0, "total_length_m": 0.0}}
+                "planted": {"vertices": [], "triangles": [], "normals": [], "uvs": []},
+                "median_spots": [], "median_records": [],
+                "metrics": {"medians": 0, "planted_medians": 0, "total_length_m": 0.0}}
 
     # Collect crosswalk centers for barrier-free flush cut-throughs
     cw_pts: list[tuple[float, float]] = []
@@ -2224,25 +2413,28 @@ def generate_divided_medians_mesh(
         q3: tuple[float, float, float],
         norm: tuple[float, float, float],
         uvs_q: list[tuple[float, float]],
+        target: tuple[list, list, list, list] | None = None,
     ) -> None:
-        b = len(all_v)
-        all_v.extend([q0, q1, q2, q3])
-        all_n.extend([norm] * 4)
-        all_uv.extend(uvs_q)
+        tv, tt, tn, tuv = target if target is not None else (all_v, all_t, all_n, all_uv)
+        b = len(tv)
+        tv.extend([q0, q1, q2, q3])
+        tn.extend([norm] * 4)
+        tuv.extend(uvs_q)
         e1 = (q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2])
         e2 = (q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2])
         fx = e1[1] * e2[2] - e1[2] * e2[1]
         fy = e1[2] * e2[0] - e1[0] * e2[2]
         fz = e1[0] * e2[1] - e1[1] * e2[0]
         if (fx * norm[0] + fy * norm[1] + fz * norm[2]) >= 0.0:
-            all_t.append((b, b + 1, b + 2))
-            all_t.append((b, b + 2, b + 3))
+            tt.append((b, b + 1, b + 2))
+            tt.append((b, b + 2, b + 3))
         else:
-            all_t.append((b, b + 2, b + 1))
-            all_t.append((b, b + 3, b + 2))
+            tt.append((b, b + 2, b + 1))
+            tt.append((b, b + 3, b + 2))
 
     def _emit_median_strip(
         run_pts: list[tuple[float, float, float, float, float, float, bool]],
+        is_planted: bool = False,
     ) -> float:
         """
         Emits a watertight curbed stone median strip from a continuous run of
@@ -2328,12 +2520,36 @@ def generate_divided_medians_mesh(
                     bb_bot0 = (b0x, b0y, zb0)
                     bb_bot1 = (b1x, b1y, zb1)
 
-                    # Top paved deck
-                    _append_oriented_quad_3d(
-                        at0, bt0, bt1, at1,
-                        (0.0, 0.0, 1.0),
-                        [(s0 * 0.5, 0.0), (s0 * 0.5, w0 * 0.5), (s1 * 0.5, w1 * 0.5), (s1 * 0.5, 0.0)],
-                    )
+                    # Top deck (stone or satellite-verified planted grass inset inside 14cm granite borders)
+                    if is_planted and w0 > 0.55 and w1 > 0.55:
+                        rim0 = min(0.14, (w0 - 2.0 * b_eff0) * 0.25)
+                        rim1 = min(0.14, (w1 - 2.0 * b_eff1) * 0.25)
+                        ai0 = (a0x + (b_eff0 + rim0) * u0x, a0y + (b_eff0 + rim0) * u0y, zt0)
+                        ai1 = (a1x + (b_eff1 + rim1) * u1x, a1y + (b_eff1 + rim1) * u1y, zt1)
+                        bi0 = (b0x - (b_eff0 + rim0) * u0x, b0y - (b_eff0 + rim0) * u0y, zt0)
+                        bi1 = (b1x - (b_eff1 + rim1) * u1x, b1y - (b_eff1 + rim1) * u1y, zt1)
+                        # Stone/curb outer rims on both sides
+                        _append_oriented_quad_3d(
+                            at0, ai0, ai1, at1, (0.0, 0.0, 1.0),
+                            [(s0 * 0.5, 0.0), (s0 * 0.5, 0.25), (s1 * 0.5, 0.25), (s1 * 0.5, 0.0)],
+                        )
+                        _append_oriented_quad_3d(
+                            bi0, bt0, bt1, bi1, (0.0, 0.0, 1.0),
+                            [(s0 * 0.5, 0.0), (s0 * 0.5, 0.25), (s1 * 0.5, 0.25), (s1 * 0.5, 0.0)],
+                        )
+                        # Planted grass bed in center
+                        _append_oriented_quad_3d(
+                            ai0, bi0, bi1, ai1, (0.0, 0.0, 1.0),
+                            [(ai0[0] * 0.25, ai0[1] * 0.25), (bi0[0] * 0.25, bi0[1] * 0.25),
+                             (bi1[0] * 0.25, bi1[1] * 0.25), (ai1[0] * 0.25, ai1[1] * 0.25)],
+                            target=(pl_v, pl_t, pl_n, pl_uv),
+                        )
+                    else:
+                        _append_oriented_quad_3d(
+                            at0, bt0, bt1, at1,
+                            (0.0, 0.0, 1.0),
+                            [(s0 * 0.5, 0.0), (s0 * 0.5, w0 * 0.5), (s1 * 0.5, w1 * 0.5), (s1 * 0.5, 0.0)],
+                        )
                     # Side A chamfer & vertical curb face (faces -u toward carriageway A)
                     na = (-0.5 * (u0x + u1x), -0.5 * (u0y + u1y), 0.0)
                     _append_oriented_quad_3d(
@@ -2405,17 +2621,35 @@ def generate_divided_medians_mesh(
         last_partner_rid = -1
 
         def _flush_run() -> None:
-            nonlocal medians_count, total_len_m, current_run
+            nonlocal medians_count, planted_medians_count, total_len_m, current_run
             if len(current_run) >= 2:
-                span = _emit_median_strip(current_run)
+                is_pl = False
+                med_cls_info: dict[str, Any] | None = None
+                if median_classifier is not None:
+                    try:
+                        med_cls_info = median_classifier(current_run)
+                        surf_m = med_cls_info.get("surface", "stone") if isinstance(med_cls_info, dict) else str(med_cls_info)
+                        is_pl = (surf_m == "planted")
+                    except Exception:
+                        is_pl = False
+                span = _emit_median_strip(current_run, is_planted=is_pl)
                 if span >= 0.8:
                     medians_count += 1
+                    if is_pl:
+                        planted_medians_count += 1
                     total_len_m += span
                     mid_st = current_run[len(current_run) // 2]
                     mx_r = 0.5 * (mid_st[0] + mid_st[2])
                     my_r = 0.5 * (mid_st[1] + mid_st[3])
                     w_r = math.hypot(mid_st[2] - mid_st[0], mid_st[3] - mid_st[1])
                     median_spots.append((mx_r, my_r, span, w_r))
+                    if med_cls_info is not None:
+                        median_records.append({
+                            "center_xy": [round(mx_r, 1), round(my_r, 1)],
+                            "span_m": round(span, 1),
+                            "width_m": round(w_r, 2),
+                            **med_cls_info,
+                        })
                     for st in current_run:
                         smx, smy = 0.5 * (st[0] + st[2]), 0.5 * (st[1] + st[3])
                         covered_midpoints[(int(math.floor(smx / 4.0)), int(math.floor(smy / 4.0)))].append((smx, smy))
@@ -2517,17 +2751,31 @@ def generate_divided_medians_mesh(
         p.parent.mkdir(parents=True, exist_ok=True)
         write_cmesh_file(p, vertices=all_v, triangles=all_t, normals=all_n, uvs=all_uv)
 
+    if output_planted_cmesh_path is not None and write_cmesh_file is not None and pl_v:
+        pp = Path(output_planted_cmesh_path)
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(pp, vertices=pl_v, triangles=pl_t, normals=pl_n, uvs=pl_uv)
+
     return {
         "vertices": all_v,
         "triangles": all_t,
         "normals": all_n,
         "uvs": all_uv,
+        "planted": {
+            "vertices": pl_v,
+            "triangles": pl_t,
+            "normals": pl_n,
+            "uvs": pl_uv,
+        },
         "median_spots": median_spots,
+        "median_records": median_records,
         "metrics": {
             "medians": medians_count,
+            "planted_medians": planted_medians_count,
             "total_length_m": round(total_len_m, 1),
             "vertices": len(all_v),
             "triangles": len(all_t),
+            "planted_vertices": len(pl_v),
         },
     }
 

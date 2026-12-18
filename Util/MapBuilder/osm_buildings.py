@@ -2370,6 +2370,7 @@ def build_osm_buildings_multislot_layers(
     center_lat_lon: tuple[float, float] | None = None,
     use_pbr_facades: bool = True,
     elevation_model: Any = None,
+    roof_overrides: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Builds separated, multi-slot architectural layers from OSM building footprints.
@@ -2447,6 +2448,16 @@ def build_osm_buildings_multislot_layers(
                 "normals": [],
                 "uvs": [],
             }
+        layer_defs["roofs_green"] = {
+            "name": "OSM_Buildings_RoofsGreen",
+            "material_preset": "/Game/Carla/Static/GenericMaterials/Ground/MI_Grass_Cutted_Yard.MI_Grass_Cutted_Yard",
+            "semantic_label": "Buildings",
+            "enable_collision": True,
+            "vertices": [],
+            "triangles": [],
+            "normals": [],
+            "uvs": [],
+        }
         layer_defs["soffits"] = {
             "name": "OSM_Buildings_Soffits",
             "material_preset": "wall_concrete",
@@ -2548,6 +2559,43 @@ def build_osm_buildings_multislot_layers(
     has_3d_elev = elevation_model is not None and getattr(elevation_model, "has_elevation", False)
     found_depth = 2.2 if has_3d_elev else 0.0
 
+    # Pre-unify facade material archetype across stacked/sibling `building:part` pieces
+    # sharing the same parent `here:id` prefix (e.g. `here:ec:building:72589602_part_1/2/3`)
+    # so lower floors without a `roof:shape` tag never receive a mismatched facade texture
+    # compared to the upper story carrying `roof:shape=hipped/mansard`.
+    part_groups: dict[str, list[tuple[Any, float]]] = {}
+    for fp in footprints:
+        here_id = fp.tags.get("here:id", "")
+        if "_part_" in here_id:
+            gkey = here_id.split("_part_")[0]
+            h_fp = parse_building_height(fp.tags, default_height, level_height)
+            part_groups.setdefault(gkey, []).append((fp, h_fp))
+
+    group_wall_override: dict[str, str] = {}
+    group_nonpbr_override: dict[str, str] = {}
+    for gkey, members in part_groups.items():
+        if len(members) < 2:
+            continue
+        merged_tags: dict[str, str] = {}
+        max_h_grp = 0.0
+        # Sort lowest-to-highest so top-story roof:shape wins while explicit material/colour persist
+        members_sorted = sorted(members, key=lambda x: x[1])
+        for m_fp, m_h in members_sorted:
+            if m_h > max_h_grp:
+                max_h_grp = m_h
+            for tk in ("building:material", "building:colour", "roof:shape", "here:id"):
+                if m_fp.tags.get(tk):
+                    merged_tags[tk] = m_fp.tags[tk]
+            bt = m_fp.tags.get("building", "").strip().lower()
+            if bt and (bt != "yes" or "building" not in merged_tags):
+                merged_tags["building"] = bt
+        if pbr_mode:
+            w_grp, _ = classify_building_archetype(merged_tags, gkey, max_h_grp, theme=resolved_theme)
+            group_wall_override[gkey] = w_grp
+        else:
+            fp_grp, _ = classify_building_material(merged_tags, gkey)
+            group_nonpbr_override[gkey] = fp_grp
+
     prepared: list[tuple[Any, float, float, list[tuple[float, float]], list[list[tuple[float, float]]], float, dict[str, Any], dict[str, Any]]] = []
     for fp in footprints:
         min_height = parse_building_min_height(fp.tags, level_height)
@@ -2574,12 +2622,23 @@ def build_osm_buildings_multislot_layers(
             cy_b = sum(p[1] for p in local_coords) / len(local_coords)
             base_z = float(elevation_model.sample_building_z(fp.osm_id, cx_b, cy_b))
 
+        here_id_fp = fp.tags.get("here:id", "")
+        gkey_fp = here_id_fp.split("_part_")[0] if "_part_" in here_id_fp else ""
+
         if pbr_mode:
             wall_key, roof_key = classify_building_archetype(fp.tags, fp.osm_id, height, theme=resolved_theme)
+            if gkey_fp and gkey_fp in group_wall_override:
+                wall_key = group_wall_override[gkey_fp]
+            if roof_overrides and str(fp.osm_id) in roof_overrides:
+                ov_rk = roof_overrides[str(fp.osm_id)]
+                if ov_rk in layer_defs:
+                    roof_key = ov_rk
             target_wall = layer_defs.get(wall_key) or next(iter(layer_defs.values()))
             target_roof = layer_defs.get(roof_key) or layer_defs.get("roofs_flat") or target_wall
         else:
             facade_preset, _ = classify_building_material(fp.tags, fp.osm_id)
+            if gkey_fp and gkey_fp in group_nonpbr_override:
+                facade_preset = group_nonpbr_override[gkey_fp]
             if facade_preset in ("building_concrete", "building_modern", "building_glass"):
                 target_wall = layer_defs["modern_walls"]
             elif facade_preset == "building_stone":
@@ -2656,7 +2715,10 @@ def build_osm_buildings_multislot_layers(
         if "roof:height" in fp.tags:
             roof_h_val = _parse_length_meters(fp.tags["roof:height"])
 
-        target_flat_cap = layer_defs.get("roofs_flat", target_roof) if pbr_mode else target_roof
+        if pbr_mode and roof_overrides and roof_overrides.get(str(fp.osm_id)) in ("roofs_green", "roofs_terracotta", "roofs_pitched"):
+            target_flat_cap = target_roof
+        else:
+            target_flat_cap = layer_defs.get("roofs_flat", target_roof) if pbr_mode else target_roof
 
         if carved_piers is not None:
             if height > portal_clearance_m + 0.5:

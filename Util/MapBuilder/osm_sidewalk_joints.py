@@ -2571,6 +2571,8 @@ def generate_setback_grass_mesh(
     water_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
     exclude_polygons: Sequence[Sequence[tuple[float, float]]] | None = None,
     elevation_model: Any | None = None,
+    polygon_classifier: Any | None = None,
+    output_paved_cmesh_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """
     Fills sufficiently wide front-yard setback areas between the outer paved sidewalk/apron
@@ -2592,7 +2594,12 @@ def generate_setback_grass_mesh(
         "normals": [],
         "uvs": [],
         "polygons": [],
-        "metrics": {"tiles": 0, "polygons": 0, "area_m2": 0.0, "vertices": 0, "triangles": 0},
+        "paved": {"vertices": [], "triangles": [], "normals": [], "uvs": [], "polygons": []},
+        "classification_records": [],
+        "metrics": {
+            "tiles": 0, "polygons": 0, "area_m2": 0.0, "vertices": 0, "triangles": 0,
+            "paved_polygons": 0, "paved_area_m2": 0.0,
+        },
     }
     if not cfg.enabled or carla_map is None or cv2 is None or not building_polygons:
         return empty
@@ -2796,8 +2803,16 @@ def generate_setback_grass_mesh(
     all_norms: list[tuple[float, float, float]] = []
     all_uvs: list[tuple[float, float]] = []
     out_polygons: list[list[tuple[float, float]]] = []
+    paved_verts: list[tuple[float, float, float]] = []
+    paved_tris: list[tuple[int, int, int]] = []
+    paved_norms: list[tuple[float, float, float]] = []
+    paved_uvs: list[tuple[float, float]] = []
+    paved_polygons: list[list[tuple[float, float]]] = []
+    classification_records: list[dict[str, Any]] = []
     total_polys = 0
     total_area = 0.0
+    paved_polys_cnt = 0
+    paved_area = 0.0
     tiles_processed = 0
 
     nx_tiles = max(1, int(math.ceil((max_x - min_x) / tile_sz)))
@@ -2855,20 +2870,26 @@ def generate_setback_grass_mesh(
             forbidden = (mask_road | mask_bldg | mask_water | mask_excl).astype(np.uint8)
             paved_core = cv2.erode(mask_paved, k_tuck)
 
-            # 1. Geodesic (obstacle-blocked) reach from paved sidewalks so lawns never
+            # 1. Geodesic (obstacle-blocked) reach & distance from paved sidewalks so lawns never
             #    teleport through buildings, roadways, or water into rear courtyards/backyards.
             free_walk = (1 - (mask_road | mask_bldg | mask_water)).astype(np.uint8)
             sw_geo = mask_paved.copy()
+            geo_dist_sw = np.where(mask_paved > 0, 0.0, 1e6).astype(np.float32)
             k_step = _ellipse_k(1.0)
-            for _ in range(max(1, int(math.ceil(cfg.max_setback_m / 1.0)))):
+            for step_i in range(1, max(1, int(math.ceil(cfg.max_setback_m / 1.0))) + 1):
                 nxt_geo = (cv2.dilate(sw_geo, k_step) & (free_walk | mask_paved)).astype(np.uint8)
-                if np.array_equal(nxt_geo, sw_geo):
+                newly = (nxt_geo > 0) & (sw_geo == 0)
+                if not np.any(newly):
                     break
+                geo_dist_sw[newly] = float(step_i)
                 sw_geo = nxt_geo
 
-            # 2. Opposing distance-gradient test: a pixel lies strictly *between* a sidewalk
-            #    and a neighboring building facade iff the sidewalk and building sit on
-            #    opposite sides (dot(grad(d_sw), grad(d_bldg)) < -0.25) and total gap <= max_setback_m.
+            # 2. Distance-gradient & direct-line-of-sight test:
+            #    - Front yards directly facing a sidewalk have dot(grad(d_sw), grad(d_bldg)) ~ -1.0.
+            #    - 90-degree L-corner yards between a perpendicular side-street sidewalk and a building
+            #      front have dot ~ 0.0 (up to +0.18 near obtuse corners) and direct sidewalk reach
+            #      (geo_dist_sw <= dist_sw + 2.5 m, i.e., no detour wrapping behind a building).
+            #    - Rear backyards behind a building have dot ~ +0.85..+1.0 AND large geodesic detour.
             dist_sw = cv2.distanceTransform((1 - mask_paved).astype(np.uint8), cv2.DIST_L2, 5) * float(res)
             dist_bl = cv2.distanceTransform((1 - mask_bldg).astype(np.uint8), cv2.DIST_L2, 5) * float(res)
             gx_sw = cv2.Sobel(dist_sw, cv2.CV_32F, 1, 0, ksize=3)
@@ -2879,11 +2900,43 @@ def generate_setback_grass_mesh(
             n_bl = np.sqrt(gx_bl * gx_bl + gy_bl * gy_bl) + 1e-6
             dot_opp = (gx_sw * gx_bl + gy_sw * gy_bl) / (n_sw * n_bl)
 
-            between = (
+            direct_reach = (sw_geo > 0) & (geo_dist_sw <= (dist_sw + 2.5))
+            core_between = (
                 (dot_opp < -0.25)
                 & ((dist_sw + dist_bl) <= (cfg.max_setback_m + 0.5))
-                & (sw_geo > 0)
+                & direct_reach
             )
+
+            # 2b. L-corner front-yard completion: at a 90-degree corner where a side-street
+            #     sidewalk meets a building front, dot_opp ~ 0.0 (not < -0.25). Fill ONLY
+            #     corner pockets that are geometrically bracketed on BOTH opposite sides
+            #     (along X or Y) by (sidewalk | building | core_front_yard) within max_setback_m,
+            #     so genuine L-corners fill seamlessly while open exterior building flanks
+            #     and rear backyards stay 100% excluded.
+            encl = (mask_paved | mask_bldg | (core_between & (forbidden == 0))).astype(np.uint8)
+            reach_px = max(2, int(round((cfg.max_setback_m + 1.0) / res)))
+            # Fast vectorized horizontal & vertical distance-to-enclosure in +/- directions
+            # (blocked by forbidden obstacles so rays never pass through roads/water)
+            idx_x = np.arange(W, dtype=np.int32)[None, :]
+            idx_y = np.arange(H, dtype=np.int32)[:, None]
+
+            # Left (-X) & Right (+X) nearest enclosure coordinate along each row
+            left_x = np.maximum.accumulate(np.where(encl > 0, idx_x, -10**6), axis=1)
+            right_x = np.minimum.accumulate(np.where(encl > 0, idx_x, 10**6)[:, ::-1], axis=1)[:, ::-1]
+            brack_x = ((idx_x - left_x) <= reach_px) & ((right_x - idx_x) <= reach_px) & ((right_x - left_x) <= reach_px)
+
+            # Up (-Y) & Down (+Y) nearest enclosure coordinate along each column
+            up_y = np.maximum.accumulate(np.where(encl > 0, idx_y, -10**6), axis=0)
+            down_y = np.minimum.accumulate(np.where(encl > 0, idx_y, 10**6)[::-1, :], axis=0)[::-1, :]
+            brack_y = ((idx_y - up_y) <= reach_px) & ((down_y - idx_y) <= reach_px) & ((down_y - up_y) <= reach_px)
+
+            corner_fill = (
+                (brack_x | brack_y)
+                & (dot_opp < 0.25)
+                & ((dist_sw + dist_bl) <= (cfg.max_setback_m + 0.5))
+                & direct_reach
+            )
+            between = core_between | corner_fill
             raw_setback = (between & (forbidden == 0) & (paved_core == 0)).astype(np.uint8)
             if not np.any(raw_setback):
                 continue
@@ -2911,6 +2964,33 @@ def generate_setback_grass_mesh(
             if not valid_lbls:
                 continue
             valid_mask = np.isin(labels, list(valid_lbls)).astype(np.uint8)
+
+            # Seal any completely enclosed interior bare-dirt pockets (<= 120 m^2, non-forbidden)
+            # trapped inside (valid_mask | mask_paved | mask_bldg) — e.g. irregular sidewalk elbows
+            # where the local distance gradient briefly exceeded the corner cutoff.
+            barrier_enc = (valid_mask | mask_paved | mask_bldg | forbidden).astype(np.uint8)
+            open_enc = (1 - barrier_enc).astype(np.uint8)
+            if np.any(open_enc):
+                ff_enc = open_enc.copy()
+                ff_m = np.zeros((H + 2, W + 2), dtype=np.uint8)
+                for bx in (0, W - 1):
+                    for by in range(H):
+                        if ff_enc[by, bx] == 1:
+                            cv2.floodFill(ff_enc, ff_m, (bx, by), 2)
+                for by in (0, H - 1):
+                    for bx in range(W):
+                        if ff_enc[by, bx] == 1:
+                            cv2.floodFill(ff_enc, ff_m, (bx, by), 2)
+                pockets = (ff_enc == 1).astype(np.uint8)
+                if np.any(pockets):
+                    n_pk, pk_lbls = cv2.connectedComponents(pockets, connectivity=4)
+                    vm_touch = cv2.dilate(valid_mask, k_touch)
+                    max_pk_px = int(round(120.0 / (res * res)))
+                    for pl_i in range(1, n_pk):
+                        pm = (pk_lbls == pl_i)
+                        if int(np.count_nonzero(pm)) <= max_pk_px and np.any(pm & (vm_touch > 0)):
+                            valid_mask[pm] = 1
+
             # Tuck 25 cm neatly underneath the raised sidewalk/apron edge so zero dirt seam appears
             tuck_band = (cv2.dilate(valid_mask, k_tuck) & mask_paved & (1 - paved_core) & (1 - mask_road) & (1 - mask_bldg)).astype(np.uint8)
             valid_mask = (valid_mask | tuck_band).astype(np.uint8)
@@ -3018,12 +3098,30 @@ def generate_setback_grass_mesh(
                 if not pts_2d or not tri_idx:
                     continue
 
-                base_v = len(all_verts)
+                is_paved_zone = False
+                if polygon_classifier is not None:
+                    try:
+                        cls_res = polygon_classifier(outer)
+                        surf_val = cls_res.get("surface", "grass") if isinstance(cls_res, dict) else str(cls_res)
+                        is_paved_zone = (surf_val == "paved")
+                        rec = dict(cls_res) if isinstance(cls_res, dict) else {"surface": surf_val}
+                        rec["area_m2"] = round(net_area, 1)
+                        rec["polygon"] = [[round(p[0], 1), round(p[1], 1)] for p in outer[:32]]
+                        classification_records.append(rec)
+                    except Exception:
+                        is_paved_zone = False
+
+                t_verts = paved_verts if is_paved_zone else all_verts
+                t_tris = paved_tris if is_paved_zone else all_tris
+                t_norms = paved_norms if is_paved_zone else all_norms
+                t_uvs = paved_uvs if is_paved_zone else all_uvs
+
+                base_v = len(t_verts)
                 for px, py in pts_2d:
                     pz = _sample_lawn_z(px, py)
-                    all_verts.append((px, py, pz))
-                    all_norms.append((0.0, 0.0, 1.0))
-                    all_uvs.append((px / cfg.uv_scale_m, py / cfg.uv_scale_m))
+                    t_verts.append((px, py, pz))
+                    t_norms.append((0.0, 0.0, 1.0))
+                    t_uvs.append((px / cfg.uv_scale_m, py / cfg.uv_scale_m))
 
                 tri_added = 0
                 for a_i, b_i, c_i in tri_idx:
@@ -3038,14 +3136,19 @@ def generate_setback_grass_mesh(
                     if 0 <= mgy < H and 0 <= mgx < W and forbidden[mgy, mgx] > 0:
                         continue
                     tri_w = (base_v + a_i, base_v + c_i, base_v + b_i) if cross_z > 0 else (base_v + a_i, base_v + b_i, base_v + c_i)
-                    all_tris.append(tri_w)
+                    t_tris.append(tri_w)
                     tri_added += 1
 
                 if tri_added == 0:
                     continue
-                total_polys += 1
-                total_area += net_area
-                out_polygons.append(outer)
+                if is_paved_zone:
+                    paved_polys_cnt += 1
+                    paved_area += net_area
+                    paved_polygons.append(outer)
+                else:
+                    total_polys += 1
+                    total_area += net_area
+                    out_polygons.append(outer)
 
                 if cfg.skirt_depth_m > 0.01:
                     for ring_s in [outer] + holes_cw:
@@ -3062,22 +3165,22 @@ def generate_setback_grass_mesh(
                             z1 = _sample_lawn_z(p1[0], p1[1])
                             onx = (p1[1] - p0[1]) / seg_l
                             ony = -(p1[0] - p0[0]) / seg_l
-                            sv = len(all_verts)
-                            all_verts.extend([
+                            sv = len(t_verts)
+                            t_verts.extend([
                                 (p0[0], p0[1], z0),
                                 (p1[0], p1[1], z1),
                                 (p1[0], p1[1], z1 - cfg.skirt_depth_m),
                                 (p0[0], p0[1], z0 - cfg.skirt_depth_m),
                             ])
-                            all_norms.extend([(onx, ony, 0.0)] * 4)
-                            all_uvs.extend([
+                            t_norms.extend([(onx, ony, 0.0)] * 4)
+                            t_uvs.extend([
                                 (0.0, 0.0),
                                 (seg_l / cfg.uv_scale_m, 0.0),
                                 (seg_l / cfg.uv_scale_m, cfg.skirt_depth_m / cfg.uv_scale_m),
                                 (0.0, cfg.skirt_depth_m / cfg.uv_scale_m),
                             ])
-                            all_tris.append((sv, sv + 1, sv + 2))
-                            all_tris.append((sv, sv + 2, sv + 3))
+                            t_tris.append((sv, sv + 1, sv + 2))
+                            t_tris.append((sv, sv + 2, sv + 3))
 
     if output_cmesh_path is not None and write_cmesh_file is not None and all_verts:
         out_p = Path(output_cmesh_path)
@@ -3090,17 +3193,38 @@ def generate_setback_grass_mesh(
             uvs=all_uvs,
         )
 
+    if output_paved_cmesh_path is not None and write_cmesh_file is not None and paved_verts:
+        out_pp = Path(output_paved_cmesh_path)
+        out_pp.parent.mkdir(parents=True, exist_ok=True)
+        write_cmesh_file(
+            out_pp,
+            vertices=paved_verts,
+            triangles=paved_tris,
+            normals=paved_norms,
+            uvs=paved_uvs,
+        )
+
     return {
         "vertices": all_verts,
         "triangles": all_tris,
         "normals": all_norms,
         "uvs": all_uvs,
         "polygons": out_polygons,
+        "paved": {
+            "vertices": paved_verts,
+            "triangles": paved_tris,
+            "normals": paved_norms,
+            "uvs": paved_uvs,
+            "polygons": paved_polygons,
+        },
+        "classification_records": classification_records,
         "metrics": {
             "tiles": tiles_processed,
             "polygons": total_polys,
             "area_m2": round(total_area, 1),
             "vertices": len(all_verts),
             "triangles": len(all_tris),
+            "paved_polygons": paved_polys_cnt,
+            "paved_area_m2": round(paved_area, 1),
         },
     }

@@ -337,6 +337,20 @@ try:
         save_satellite_manifest,
         SatelliteProjector,
     )
+    from Util.MapBuilder.osm_satellite_compare import (
+        SatelliteCompareConfig,
+        SatelliteTileSampler,
+        build_physical_traffic_islands_meshes,
+        classify_bike_lane_surface_satellite,
+        classify_buildings_roofs_batch,
+        classify_divided_median_satellite,
+        classify_gore_zone_satellite,
+        classify_road_surfaces_cobblestone,
+        classify_setback_polygon_satellite,
+        render_satellite_comparison_overlay,
+        save_satellite_comparison_manifest,
+        verify_crosswalks_batch,
+    )
     from Util.MapBuilder.osm_cycleways import (
         extract_osm_cycleways,
         generate_cycleway_geometry,
@@ -505,6 +519,20 @@ except ImportError:
         render_satellite_diagnostic_overlay,
         save_satellite_manifest,
         SatelliteProjector,
+    )
+    from osm_satellite_compare import (
+        SatelliteCompareConfig,
+        SatelliteTileSampler,
+        build_physical_traffic_islands_meshes,
+        classify_bike_lane_surface_satellite,
+        classify_buildings_roofs_batch,
+        classify_divided_median_satellite,
+        classify_gore_zone_satellite,
+        classify_road_surfaces_cobblestone,
+        classify_setback_polygon_satellite,
+        render_satellite_comparison_overlay,
+        save_satellite_comparison_manifest,
+        verify_crosswalks_batch,
     )
     from osm_cycleways import (
         extract_osm_cycleways,
@@ -1354,6 +1382,79 @@ def cmd_build(args: argparse.Namespace) -> int:
             elevation_fn=(elevation_model.sample_ground_z if (elevation_model and elevation_model.has_elevation) else None),
         )
 
+        # 3a. Optional Flag-Gated Satellite Image Comparison Context (All 5 features default OFF)
+        sat_cmp_recipe = recipe_dict.get("satellite_imagery", {})
+        sat_cmp_disabled = getattr(args, "no_satellite_imagery", False) or (sat_cmp_recipe.get("enabled") is False)
+        sat_cmp_all = bool(getattr(args, "satellite_all", False))
+        sat_compare_cfg = SatelliteCompareConfig(
+            islands_enabled=(not sat_cmp_disabled) and (sat_cmp_all or bool(getattr(args, "satellite_islands", False)) or bool(sat_cmp_recipe.get("islands_enabled", False))),
+            roofs_enabled=(not sat_cmp_disabled) and (sat_cmp_all or bool(getattr(args, "satellite_roofs", False)) or bool(sat_cmp_recipe.get("roofs_enabled", False))),
+            setbacks_enabled=(not sat_cmp_disabled) and (sat_cmp_all or bool(getattr(args, "satellite_setbacks", False)) or bool(sat_cmp_recipe.get("setbacks_enabled", False))),
+            road_surface_enabled=(not sat_cmp_disabled) and (sat_cmp_all or bool(getattr(args, "satellite_road_surface", False)) or bool(sat_cmp_recipe.get("road_surface_enabled", False))),
+            markings_enabled=(not sat_cmp_disabled) and (sat_cmp_all or bool(getattr(args, "satellite_markings", False)) or bool(sat_cmp_recipe.get("markings_enabled", False))),
+        )
+        sat_tile_sampler: SatelliteTileSampler | None = None
+        sat_compare_report: dict[str, Any] = {
+            "version": "1.0",
+            "flags": sat_compare_cfg.to_dict(),
+        }
+        satellite_comparison_file_rel: str | None = None
+
+        if sat_compare_cfg.any_enabled():
+            try:
+                cmp_bounds_geo = None
+                _t_osm = ET.parse(osm_path)
+                _r_osm = _t_osm.getroot()
+                _b_el = _r_osm.find("bounds")
+                if _b_el is not None:
+                    cmp_bounds_geo = (
+                        float(_b_el.get("minlat")),
+                        float(_b_el.get("minlon")),
+                        float(_b_el.get("maxlat")),
+                        float(_b_el.get("maxlon")),
+                    )
+                else:
+                    _lats = [float(n.get("lat")) for n in _r_osm.findall("node") if n.get("lat")]
+                    _lons = [float(n.get("lon")) for n in _r_osm.findall("node") if n.get("lon")]
+                    if _lats and _lons:
+                        cmp_bounds_geo = (min(_lats), min(_lons), max(_lats), max(_lons))
+
+                cmp_custom_img = getattr(args, "satellite_image", None) or sat_cmp_recipe.get("image_path")
+                cmp_local_path = Path(cmp_custom_img) if cmp_custom_img else find_companion_satellite_image(osm_path)
+                if cmp_local_path is not None and cmp_local_path.is_file() and cmp_bounds_geo is not None:
+                    _loc_im, _loc_meta = fetch_or_load_satellite_imagery(
+                        cmp_bounds_geo[0], cmp_bounds_geo[1], cmp_bounds_geo[2], cmp_bounds_geo[3],
+                        zoom=18,
+                        custom_image_path=cmp_local_path,
+                        osm_path=osm_path,
+                    )
+                    if not getattr(_loc_meta, "is_synthetic", False):
+                        _loc_proj = SatelliteProjector(_loc_meta, project_lat_lon)
+                        sat_tile_sampler = SatelliteTileSampler(
+                            bounds_geo=cmp_bounds_geo,
+                            project_coord_fn=project_lat_lon,
+                            local_image=_loc_im,
+                            local_projector=_loc_proj,
+                            allow_online_fetch=False,
+                        )
+                        sat_compare_report["imagery_source"] = f"local:{cmp_local_path.name}"
+                if sat_tile_sampler is None and cmp_bounds_geo is not None:
+                    sat_tile_sampler = SatelliteTileSampler(
+                        bounds_geo=cmp_bounds_geo,
+                        project_coord_fn=project_lat_lon,
+                        allow_online_fetch=sat_compare_cfg.allow_online_fetch,
+                    )
+                    sat_compare_report["imagery_source"] = "esri_world_imagery_tiles"
+                if sat_tile_sampler is not None:
+                    print(
+                        f"[carla-map] Satellite image comparison active "
+                        f"(flags: {', '.join(sat_compare_cfg.active_flags())}; "
+                        f"source: {sat_compare_report.get('imagery_source', 'auto')})."
+                    )
+            except Exception as exc:
+                print(f"[carla-map] Warning: Satellite comparison initialization notice: {exc}")
+                sat_tile_sampler = None
+
         # 3b. Ingest OSM-referenced 3D landmark models (node/way `3d:model` / `model` tags)
         osm_3d_cfg = recipe_dict.get("osm_3d_models", {"enabled": True})
         no_osm_3d = getattr(args, "no_osm_3d_models", False) or not osm_3d_cfg.get("enabled", True)
@@ -1482,6 +1583,34 @@ def cmd_build(args: argparse.Namespace) -> int:
 
                 extrude_fallback = osm_bldgs_cfg.get("extrude_fallback", True)
                 if not use_3d_models or extrude_fallback:
+                    sat_roof_overrides: dict[str, str] | None = None
+                    if (
+                        "sat_compare_cfg" in locals()
+                        and sat_compare_cfg.roofs_enabled
+                        and sat_tile_sampler is not None
+                        and sat_tile_sampler.is_available
+                    ):
+                        try:
+                            sat_roof_overrides, roof_recs, roof_counts = classify_buildings_roofs_batch(
+                                sat_tile_sampler,
+                                footprints,
+                                project_coord_fn=project_lat_lon,
+                                zoom=sat_compare_cfg.overview_zoom,
+                            )
+                            sat_compare_report["roofs"] = {
+                                "counts": roof_counts,
+                                "records": roof_recs,
+                            }
+                            print(
+                                f"[carla-map] Satellite roof classification ({len(sat_roof_overrides)} buildings): "
+                                f"terracotta={roof_counts.get('roofs_terracotta', 0)}, "
+                                f"slate={roof_counts.get('roofs_pitched', 0)}, "
+                                f"flat={roof_counts.get('roofs_flat', 0)}, "
+                                f"green={roof_counts.get('roofs_green', 0)}."
+                            )
+                        except Exception as exc:
+                            print(f"[carla-map] Warning: Satellite roof classification notice: {exc}")
+
                     multi_slot = osm_bldgs_cfg.get("multi_slot", True)
                     if multi_slot:
                         bldg_layers = build_osm_buildings_multislot_layers(
@@ -1494,6 +1623,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                             region_theme=osm_bldgs_cfg.get("region_theme"),
                             use_pbr_facades=osm_bldgs_cfg.get("use_pbr_facades", True),
                             elevation_model=elevation_model,
+                            roof_overrides=sat_roof_overrides,
                         )
                         total_b_verts = 0
                         total_b_tris = 0
@@ -1738,6 +1868,31 @@ def cmd_build(args: argparse.Namespace) -> int:
             project_coord_fn=project_lat_lon,
             carla_map=carla_map,
         )
+        if (
+            crosswalk_items
+            and "sat_compare_cfg" in locals()
+            and sat_compare_cfg.markings_enabled
+            and sat_tile_sampler is not None
+            and sat_tile_sampler.is_available
+        ):
+            try:
+                cw_sat_recs, cw_sat_cnts = verify_crosswalks_batch(
+                    sat_tile_sampler,
+                    crosswalk_items,
+                    zoom=sat_compare_cfg.high_res_zoom,
+                )
+                sat_compare_report["markings"] = {
+                    "summary": cw_sat_cnts,
+                    "crosswalks": cw_sat_recs,
+                }
+                print(
+                    f"[carla-map] Satellite crosswalk verification ({len(crosswalk_items)} crossings): "
+                    f"{cw_sat_cnts.get('zebra_confirmed', 0)} confirmed zebra, "
+                    f"{cw_sat_cnts.get('signalized_guide', 0)} signalized dashed guides, "
+                    f"{cw_sat_cnts.get('shadow_or_skipped', 0)} shadow fallback."
+                )
+            except Exception as exc:
+                print(f"[carla-map] Warning: Satellite crosswalk verification notice: {exc}")
         if crosswalk_items:
             cw_meshes = generate_crosswalk_meshes(crosswalk_items, z_offset=0.035, carla_map=carla_map)
 
@@ -2543,6 +2698,26 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 ),
                             )
                             sg_path = bundle_dir / "Meshes" / "osm_setback_grass.cmesh"
+                            sg_paved_path = bundle_dir / "Meshes" / "osm_setback_paved.cmesh"
+                            sg_sat_classifier = None
+                            if (
+                                "sat_compare_cfg" in locals()
+                                and sat_compare_cfg.setbacks_enabled
+                                and sat_tile_sampler is not None
+                                and sat_tile_sampler.is_available
+                            ):
+                                _wp_xs = [wp.transform.location.x for wp in waypoints]
+                                _wp_ys = [wp.transform.location.y for wp in waypoints]
+                                if _wp_xs and _wp_ys:
+                                    sat_tile_sampler.prefetch_tiles_for_world_boxes(
+                                        [(min(_wp_xs), min(_wp_ys), max(_wp_xs), max(_wp_ys))],
+                                        zoom=sat_compare_cfg.overview_zoom,
+                                        max_tiles=120,
+                                    )
+                                sg_sat_classifier = lambda poly_xy: classify_setback_polygon_satellite(
+                                    sat_tile_sampler, poly_xy, zoom=sat_compare_cfg.overview_zoom
+                                )
+
                             sg_res = generate_setback_grass_mesh(
                                 carla_map=carla_map,
                                 xodr_xml_content=xodr_xml_content,
@@ -2555,6 +2730,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 water_polygons=water_polys_xy or None,
                                 exclude_polygons=sg_excl_polys or None,
                                 elevation_model=elevation_model if "elevation_model" in locals() else None,
+                                polygon_classifier=sg_sat_classifier,
+                                output_paved_cmesh_path=sg_paved_path if sg_sat_classifier is not None else None,
                             )
                             if sg_res and sg_res["vertices"]:
                                 layers.append({
@@ -2571,6 +2748,33 @@ def cmd_build(args: argparse.Namespace) -> int:
                                     f"{sgm.get('polygons', 0)} zones ({sgm.get('area_m2', 0.0):.0f} m^2, "
                                     f"{sgm.get('vertices', 0)} verts, {sgm.get('triangles', 0)} tris)."
                                 )
+                            sg_paved = sg_res.get("paved") if sg_res else None
+                            if sg_paved and sg_paved.get("vertices"):
+                                layers.append({
+                                    "name": "OSM_Setback_Paved",
+                                    "mesh_file": "Meshes/osm_setback_paved.cmesh",
+                                    "semantic_label": "Sidewalks",
+                                    "material_preset": "/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01",
+                                    "enable_collision": True,
+                                })
+                                walkable_surfaces.append((sg_paved["vertices"], sg_paved["triangles"], "sidewalk"))
+                                sgm = sg_res.get("metrics", {})
+                                print(
+                                    f"[carla-map] Satellite-reclassified paved building forecourts (OSM_Setback_Paved): "
+                                    f"{sgm.get('paved_polygons', 0)} zones ({sgm.get('paved_area_m2', 0.0):.0f} m^2, "
+                                    f"{len(sg_paved['vertices'])} verts)."
+                                )
+                            if sg_sat_classifier is not None and sg_res:
+                                sgm = sg_res.get("metrics", {})
+                                sat_compare_report["setbacks"] = {
+                                    "summary": {
+                                        "grass": sgm.get("polygons", 0),
+                                        "grass_area_m2": sgm.get("area_m2", 0.0),
+                                        "paved": sgm.get("paved_polygons", 0),
+                                        "paved_area_m2": sgm.get("paved_area_m2", 0.0),
+                                    },
+                                    "records": sg_res.get("classification_records", []),
+                                }
                         except Exception as exc:
                             print(f"[carla-map] Warning: Setback grass processing notice: {exc}")
                 except Exception as exc:
@@ -3088,8 +3292,54 @@ def cmd_build(args: argparse.Namespace) -> int:
 
             bl_cfg = BikeLaneConfig()
             bl_tex_path = bundle_dir / "Textures" / "bike_lane_red_asphalt.png"
+            bl_green_tex_path = bundle_dir / "Textures" / "bike_lane_green_asphalt.png"
             bl_surf_path = bundle_dir / "Meshes" / "osm_bike_lanes.cmesh"
+            bl_green_surf_path = bundle_dir / "Meshes" / "osm_bike_lanes_green.cmesh"
             bl_st_path = bundle_dir / "Meshes" / "osm_bike_stencils.cmesh"
+            bl_sat_classifier = None
+            cobble_info: dict[str, Any] | None = None
+            if (
+                "sat_compare_cfg" in locals()
+                and sat_compare_cfg.road_surface_enabled
+                and sat_tile_sampler is not None
+                and sat_tile_sampler.is_available
+            ):
+                # Prefetch biking corridor zoom-19 tiles concurrently before classifying
+                try:
+                    _bl_boxes: list[tuple[float, float, float, float]] = []
+                    _root_bl = ET.fromstring(xodr_xml_content)
+                    for _r_el in _root_bl.findall("road"):
+                        _ls = _r_el.find("./lanes/laneSection[1]")
+                        if _ls is None:
+                            continue
+                        if not any(_l.get("type") == "biking" for _l in _ls.findall(".//lane")):
+                            continue
+                        _rid = int(_r_el.get("id", "0"))
+                        _rlen = float(_r_el.get("length", "0.0"))
+                        for _l in _ls.findall(".//lane"):
+                            if _l.get("type") != "biking":
+                                continue
+                            _lid = int(_l.get("id", "0"))
+                            _w0 = carla_map.get_waypoint_xodr(_rid, _lid, min(0.5, _rlen * 0.5))
+                            _w1 = carla_map.get_waypoint_xodr(_rid, _lid, max(0.5, _rlen - 0.5))
+                            if _w0 is not None and _w1 is not None:
+                                _x0, _y0 = float(_w0.transform.location.x), float(_w0.transform.location.y)
+                                _x1, _y1 = float(_w1.transform.location.x), float(_w1.transform.location.y)
+                                _bl_boxes.append((min(_x0, _x1) - 2.0, min(_y0, _y1) - 2.0, max(_x0, _x1) + 2.0, max(_y0, _y1) + 2.0))
+                    if _bl_boxes:
+                        sat_tile_sampler.prefetch_tiles_for_world_boxes(_bl_boxes, zoom=sat_compare_cfg.high_res_zoom, max_tiles=350)
+                except Exception:
+                    pass
+                cobble_info = classify_road_surfaces_cobblestone(
+                    sat_tile_sampler,
+                    carla_map=carla_map,
+                    xodr_xml=xodr_xml_content,
+                    zoom=sat_compare_cfg.high_res_zoom,
+                )
+                bl_sat_classifier = lambda sts: classify_bike_lane_surface_satellite(
+                    sat_tile_sampler, sts, zoom=sat_compare_cfg.high_res_zoom
+                )
+
             bl_res = generate_bike_lanes_meshes(
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
@@ -3097,9 +3347,11 @@ def cmd_build(args: argparse.Namespace) -> int:
                 output_surface_cmesh_path=bl_surf_path,
                 output_stencils_cmesh_path=bl_st_path,
                 config=bl_cfg,
+                corridor_color_classifier=bl_sat_classifier,
+                output_green_surface_cmesh_path=bl_green_surf_path if bl_sat_classifier is not None else None,
             )
             if bl_res["surface"]["vertices"]:
-                generate_bike_lane_asphalt_texture(bl_tex_path)
+                generate_bike_lane_asphalt_texture(bl_tex_path, color_preset="red")
                 layers.append({
                     "name": "OSM_Bike_Lanes",
                     "mesh_file": "Meshes/osm_bike_lanes.cmesh",
@@ -3107,6 +3359,20 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "material_preset": "custom_pbr",
                     "material_params": {
                         "albedo_texture_path": "Textures/bike_lane_red_asphalt.png",
+                        "roughness": 0.88,
+                        "metallic": 0.0,
+                    },
+                    "enable_collision": False,
+                })
+            if bl_res.get("surface_green", {}).get("vertices"):
+                generate_bike_lane_asphalt_texture(bl_green_tex_path, color_preset="green")
+                layers.append({
+                    "name": "OSM_Bike_Lanes_Green",
+                    "mesh_file": "Meshes/osm_bike_lanes_green.cmesh",
+                    "semantic_label": "Roads",
+                    "material_preset": "custom_pbr",
+                    "material_params": {
+                        "albedo_texture_path": "Textures/bike_lane_green_asphalt.png",
                         "roughness": 0.88,
                         "metallic": 0.0,
                     },
@@ -3125,6 +3391,25 @@ def cmd_build(args: argparse.Namespace) -> int:
                 print(
                     f"[carla-map] Generated {bl_m['corridor_lanes']} bike lane corridors "
                     f"({bl_m['total_length_m']}m, {bl_m['stencils_count']} bicycle stencils)."
+                )
+            if bl_sat_classifier is not None:
+                cc = bl_res.get("color_counts", {})
+                if cobble_info is None:
+                    cobble_info = classify_road_surfaces_cobblestone(
+                        sat_tile_sampler,
+                        carla_map=carla_map,
+                        xodr_xml=xodr_xml_content,
+                        zoom=sat_compare_cfg.high_res_zoom,
+                    )
+                sat_compare_report["road_surface"] = {
+                    "bike_lane_colors": cc,
+                    "bike_lane_records": bl_res.get("color_records", []),
+                    "cobblestone_audit": cobble_info,
+                }
+                print(
+                    f"[carla-map] Satellite road-surface verification: bike lanes "
+                    f"(red={cc.get('red', 0)}, green={cc.get('green', 0)}, asphalt={cc.get('asphalt', 0)}), "
+                    f"cobblestone roads={len(cobble_info.get('cobblestone_roads', []))}/{cobble_info.get('total_audited', 0)}."
                 )
         except Exception as exc:
             print(f"[carla-map] Warning: Bike lane generation notice: {exc}")
@@ -3179,12 +3464,24 @@ def cmd_build(args: argparse.Namespace) -> int:
 
             gore_cfg = GoreMarkingConfig()
             gore_cmesh_path = bundle_dir / "Meshes" / "osm_gore_markings.cmesh"
+            gore_sat_classifier = None
+            if (
+                "sat_compare_cfg" in locals()
+                and sat_compare_cfg.islands_enabled
+                and sat_tile_sampler is not None
+                and sat_tile_sampler.is_available
+            ):
+                gore_sat_classifier = lambda bl, br, cl, cr, sp, wm: classify_gore_zone_satellite(
+                    sat_tile_sampler, bl, br, cl, cr, sp, wm, zoom=sat_compare_cfg.high_res_zoom
+                )
+
             gore_res = generate_gore_markings_mesh(
                 osm_path=osm_path,
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
                 output_cmesh_path=gore_cmesh_path,
                 config=gore_cfg,
+                island_classifier=gore_sat_classifier,
             )
             if gore_res["vertices"]:
                 layers.append({
@@ -3199,6 +3496,84 @@ def cmd_build(args: argparse.Namespace) -> int:
                     f"[carla-map] Generated {gm['gore_zones']} hatched gore/island zones "
                     f"({gm['hatch_bars']} diagonal hatch bars)."
                 )
+
+            phys_islands = gore_res.get("physical_islands", [])
+            if phys_islands:
+                isl_meshes = build_physical_traffic_islands_meshes(phys_islands, carla_map=carla_map)
+                curb_g = isl_meshes["curb"]
+                stone_g = isl_meshes["cap_stone"]
+                plant_g = isl_meshes["cap_planted"]
+                if curb_g["vertices"]:
+                    tex_alb = bundle_dir / "Textures" / "curb_granite.png"
+                    tex_nrm = bundle_dir / "Textures" / "curb_granite_normal.png"
+                    if not (tex_alb.is_file() and tex_nrm.is_file()):
+                        generate_granite_curb_textures(tex_alb, tex_nrm)
+                    ic_path = bundle_dir / "Meshes" / "osm_traffic_islands_curb.cmesh"
+                    write_cmesh_file(
+                        ic_path,
+                        vertices=curb_g["vertices"],
+                        triangles=curb_g["triangles"],
+                        normals=curb_g["normals"],
+                        uvs=curb_g["uvs"],
+                    )
+                    layers.append({
+                        "name": "OSM_Traffic_Islands_Curb",
+                        "mesh_file": "Meshes/osm_traffic_islands_curb.cmesh",
+                        "semantic_label": "Sidewalks",
+                        "material_preset": "custom_pbr",
+                        "material_params": dict(GRANITE_CURB_MATERIAL_PARAMS),
+                        "enable_collision": True,
+                    })
+                if stone_g["vertices"]:
+                    is_path = bundle_dir / "Meshes" / "osm_traffic_islands_stone.cmesh"
+                    write_cmesh_file(
+                        is_path,
+                        vertices=stone_g["vertices"],
+                        triangles=stone_g["triangles"],
+                        normals=stone_g["normals"],
+                        uvs=stone_g["uvs"],
+                    )
+                    layers.append({
+                        "name": "OSM_Traffic_Islands_Stone",
+                        "mesh_file": "Meshes/osm_traffic_islands_stone.cmesh",
+                        "semantic_label": "Sidewalks",
+                        "material_preset": "/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01",
+                        "enable_collision": True,
+                    })
+                    walkable_surfaces.append((stone_g["vertices"], stone_g["triangles"], "sidewalk"))
+                if plant_g["vertices"]:
+                    ip_path = bundle_dir / "Meshes" / "osm_traffic_islands_planted.cmesh"
+                    write_cmesh_file(
+                        ip_path,
+                        vertices=plant_g["vertices"],
+                        triangles=plant_g["triangles"],
+                        normals=plant_g["normals"],
+                        uvs=plant_g["uvs"],
+                    )
+                    layers.append({
+                        "name": "OSM_Traffic_Islands_Planted",
+                        "mesh_file": "Meshes/osm_traffic_islands_planted.cmesh",
+                        "semantic_label": "Terrain",
+                        "material_preset": "/Game/Carla/Static/GenericMaterials/Ground/MI_Grass_Cutted_Yard.MI_Grass_Cutted_Yard",
+                        "enable_collision": True,
+                    })
+                im_m = isl_meshes["metrics"]
+                print(
+                    f"[carla-map] Satellite promoted {im_m['total_islands']} physical raised curbed traffic islands "
+                    f"({im_m['stone_islands']} stone, {im_m['planted_islands']} planted; "
+                    f"{im_m['curb_vertices']} curb verts, {im_m['stone_vertices']} stone verts)."
+                )
+            if gore_sat_classifier is not None:
+                gm = gore_res["metrics"]
+                sat_compare_report["islands"] = {
+                    "summary": {
+                        "painted_gores": gm.get("gore_zones", 0),
+                        "physical_islands": gm.get("physical_islands", 0),
+                        "stone_islands": sum(1 for p in phys_islands if p.get("surface_class") == "physical_stone"),
+                        "planted_islands": sum(1 for p in phys_islands if p.get("surface_class") == "physical_planted"),
+                    },
+                    "gore_records": gore_res.get("classification_records", []),
+                }
         except Exception as exc:
             print(f"[carla-map] Warning: Gore marking generation notice: {exc}")
 
@@ -3221,12 +3596,26 @@ def cmd_build(args: argparse.Namespace) -> int:
 
             med_cfg = DividedMedianConfig()
             med_cmesh_path = bundle_dir / "Meshes" / "osm_divided_medians.cmesh"
+            med_planted_path = bundle_dir / "Meshes" / "osm_divided_medians_planted.cmesh"
+            med_sat_classifier = None
+            if (
+                "sat_compare_cfg" in locals()
+                and sat_compare_cfg.islands_enabled
+                and sat_tile_sampler is not None
+                and sat_tile_sampler.is_available
+            ):
+                med_sat_classifier = lambda run_pts: classify_divided_median_satellite(
+                    sat_tile_sampler, run_pts, zoom=sat_compare_cfg.high_res_zoom
+                )
+
             med_res = generate_divided_medians_mesh(
                 carla_map=carla_map,
                 xodr_xml=xodr_xml_content,
                 osm_path=osm_path,
                 output_cmesh_path=med_cmesh_path,
                 config=med_cfg,
+                median_classifier=med_sat_classifier,
+                output_planted_cmesh_path=med_planted_path if med_sat_classifier is not None else None,
             )
             if med_res["vertices"]:
                 layers.append({
@@ -3242,6 +3631,25 @@ def cmd_build(args: argparse.Namespace) -> int:
                     f"[carla-map] Generated {mm['medians']} curbed dual-carriageway central medians "
                     f"({mm['total_length_m']}m, {mm['vertices']} verts, {mm['triangles']} tris)."
                 )
+            med_pl = med_res.get("planted") if med_res else None
+            if med_pl and med_pl.get("vertices"):
+                layers.append({
+                    "name": "OSM_Divided_Medians_Planted",
+                    "mesh_file": "Meshes/osm_divided_medians_planted.cmesh",
+                    "semantic_label": "Terrain",
+                    "material_preset": "/Game/Carla/Static/GenericMaterials/Ground/MI_Grass_Cutted_Yard.MI_Grass_Cutted_Yard",
+                    "enable_collision": True,
+                })
+                print(
+                    f"[carla-map] Satellite detected {med_res['metrics'].get('planted_medians', 0)} planted green central medians "
+                    f"({len(med_pl['vertices'])} verts)."
+                )
+            if med_sat_classifier is not None:
+                sat_compare_report.setdefault("islands", {})["divided_medians"] = {
+                    "total": med_res["metrics"].get("medians", 0),
+                    "planted": med_res["metrics"].get("planted_medians", 0),
+                    "records": med_res.get("median_records", []),
+                }
         except Exception as exc:
             print(f"[carla-map] Warning: Divided median generation notice: {exc}")
 
@@ -3598,6 +4006,40 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"[carla-map] Warning: Sidewalk tree pits processing notice: {exc}")
 
     # -------------------------------------------------------------------------
+    # 9c. Save Flag-Gated Satellite Image Comparison Manifest & Diagnostic Overlay
+    # -------------------------------------------------------------------------
+    if (
+        "sat_compare_cfg" in locals()
+        and sat_compare_cfg.any_enabled()
+        and "sat_tile_sampler" in locals()
+        and sat_tile_sampler is not None
+    ):
+        try:
+            sat_compare_report["tile_stats"] = {
+                "tiles_loaded_cache": sat_tile_sampler.tiles_loaded_cache,
+                "tiles_downloaded": sat_tile_sampler.tiles_downloaded,
+                "is_local_image": sat_tile_sampler.is_local_image,
+            }
+            cmp_json_path = bundle_dir / "Placements" / "satellite_comparison.json"
+            save_satellite_comparison_manifest(sat_compare_report, cmp_json_path)
+            satellite_comparison_file_rel = "Placements/satellite_comparison.json"
+
+            _cmp_xs = [wp.transform.location.x for wp in waypoints] if waypoints else [-100.0, 100.0]
+            _cmp_ys = [wp.transform.location.y for wp in waypoints] if waypoints else [-100.0, 100.0]
+            _cmp_bounds = (min(_cmp_xs), max(_cmp_xs), min(_cmp_ys), max(_cmp_ys))
+            cmp_overlay_path = bundle_dir / "Images" / "satellite_comparison_overlay.png"
+            ov_res = render_satellite_comparison_overlay(
+                sat_tile_sampler, sat_compare_report, _cmp_bounds, cmp_overlay_path
+            )
+            print(
+                f"[carla-map] Saved satellite comparison manifest -> {satellite_comparison_file_rel}"
+                + (f" & diagnostic overlay -> Images/{cmp_overlay_path.name}" if ov_res else "")
+                + f" (tiles: {sat_tile_sampler.tiles_loaded_cache} cached, {sat_tile_sampler.tiles_downloaded} fetched)."
+            )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Satellite comparison report export notice: {exc}")
+
+    # -------------------------------------------------------------------------
     # 10. Generate carla-map.json Manifest
     # -------------------------------------------------------------------------
     od_params = recipe_dict.get("opendrive_parameters", {})
@@ -3646,6 +4088,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         manifest["vegetation_file"] = vegetation_file_rel
     if satellite_file_rel:
         manifest["satellite_file"] = satellite_file_rel
+    if "satellite_comparison_file_rel" in locals() and satellite_comparison_file_rel:
+        manifest["satellite_comparison_file"] = satellite_comparison_file_rel
     if cycleways_file_rel:
         manifest["cycleways_file"] = cycleways_file_rel
     if barriers_file_rel:
@@ -3853,6 +4297,53 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 print(f"\nSatellite & Aerial Imagery Analysis:")
                 print(f"  Green Parcels    : {g_parcels:,} detected parks & garden canopies")
                 print(f"  Surface Parking  : {p_lots:,} open surface lots ({tot_stalls:,} marked stalls, {tot_parked:,} parked cars)")
+            except Exception:
+                pass
+
+        # Satellite Image Comparison Refinements (Flag-Gated)
+        sat_cmp_rel = manifest.get("satellite_comparison_file")
+        if sat_cmp_rel and (bundle_dir / sat_cmp_rel).is_file():
+            try:
+                sc_data = json.loads((bundle_dir / sat_cmp_rel).read_text(encoding="utf-8"))
+                flags = sc_data.get("flags", {})
+                active = [k.replace("_enabled", "") for k, v in flags.items() if k.endswith("_enabled") and v]
+                print(f"\nSatellite Image Comparison ({', '.join(active) if active else 'none'}):")
+                if "islands" in sc_data:
+                    isum = sc_data["islands"].get("summary", {})
+                    dmed = sc_data["islands"].get("divided_medians", {})
+                    print(
+                        f"  Islands vs Gores : {isum.get('physical_islands', 0)} physical curbed islands "
+                        f"({isum.get('stone_islands', 0)} stone, {isum.get('planted_islands', 0)} planted), "
+                        f"{isum.get('painted_gores', 0)} painted gores"
+                        + (f", {dmed.get('planted', 0)}/{dmed.get('total', 0)} planted medians" if dmed else "")
+                    )
+                if "roofs" in sc_data:
+                    rc = sc_data["roofs"].get("counts", {})
+                    print(
+                        f"  Building Roofs   : terracotta={rc.get('roofs_terracotta', 0)}, "
+                        f"slate={rc.get('roofs_pitched', 0)}, flat={rc.get('roofs_flat', 0)}, "
+                        f"green={rc.get('roofs_green', 0)}"
+                    )
+                if "setbacks" in sc_data:
+                    ss = sc_data["setbacks"].get("summary", {})
+                    print(
+                        f"  Setback Surfaces : {ss.get('grass', 0)} grass lawns ({ss.get('grass_area_m2', 0.0):.0f} m^2), "
+                        f"{ss.get('paved', 0)} paved forecourts ({ss.get('paved_area_m2', 0.0):.0f} m^2)"
+                    )
+                if "road_surface" in sc_data:
+                    blc = sc_data["road_surface"].get("bike_lane_colors", {})
+                    cob = sc_data["road_surface"].get("cobblestone_audit", {})
+                    print(
+                        f"  Road Surfaces    : bike lanes red={blc.get('red', 0)}/green={blc.get('green', 0)}/asphalt={blc.get('asphalt', 0)}, "
+                        f"cobblestone={len(cob.get('cobblestone_roads', []))}/{cob.get('total_audited', 0)}"
+                    )
+                if "markings" in sc_data:
+                    ms = sc_data["markings"].get("summary", {})
+                    print(
+                        f"  Crosswalk Marks  : {ms.get('zebra_confirmed', 0)} zebra, "
+                        f"{ms.get('signalized_guide', 0)} signalized dashed guides, "
+                        f"{ms.get('shadow_or_skipped', 0)} shadow fallback"
+                    )
             except Exception:
                 pass
 
@@ -4511,6 +5002,12 @@ def main() -> int:
     p_build.add_argument("--satellite-image", help="Direct path to custom aerial orthophoto image file (.jpg, .png, .tif)")
     p_build.add_argument("--no-satellite-vegetation", action="store_true", help="Disable satellite-verified green park and vegetation infill")
     p_build.add_argument("--no-satellite-parking", action="store_true", help="Disable automatic open surface parking lot and stall detection")
+    p_build.add_argument("--satellite-islands", action="store_true", help="Opt-in: use high-res satellite comparison to distinguish physical curbed traffic islands from painted hatched gores and planted vs. stone medians (default: off)")
+    p_build.add_argument("--satellite-roofs", action="store_true", help="Opt-in: use satellite comparison to classify building roofs into terracotta, dark slate, light flat, or green roofs (default: off)")
+    p_build.add_argument("--satellite-setbacks", action="store_true", help="Opt-in: use satellite comparison to keep green setback lawns and reclassify paved stone forecourts into OSM_Setback_Paved (default: off)")
+    p_build.add_argument("--satellite-road-surface", action="store_true", help="Opt-in: use high-res satellite comparison to verify red/green/asphalt bike lanes and audit cobblestone roads (default: off)")
+    p_build.add_argument("--satellite-markings", action="store_true", help="Opt-in: use high-res satellite comparison to distinguish zebra crosswalks from signalized dashed-guide crossings (default: off)")
+    p_build.add_argument("--satellite-all", action="store_true", help="Opt-in: enable all 5 satellite comparison features (--satellite-islands, --satellite-roofs, --satellite-setbacks, --satellite-road-surface, --satellite-markings)")
     p_build.add_argument("--no-cycleways", action="store_true", help="Disable dedicated bicycle infrastructure and cycleway networks")
     p_build.add_argument("--cycleway-color", choices=["auto", "green", "red", "asphalt"], default="red", help="Cycleway surface color preset (default: red)")
     p_build.add_argument("--no-bike-boxes", action="store_true", help="Disable advance stop lines (bike boxes) at signalized intersections")

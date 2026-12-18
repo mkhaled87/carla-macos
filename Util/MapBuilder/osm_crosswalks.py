@@ -613,52 +613,98 @@ def generate_crosswalk_meshes(
             return elevated_z + extra_off
 
         # ---------------------------------------------------------------------
-        # A. Zebra Stripes (White Retroreflective Longitudinal Stripes)
+        # A. Zebra Stripes OR Signalized Pedestrian Guide Lines (StVO Furt)
         # ---------------------------------------------------------------------
-        num_stripes = cw.num_stripes
-        # Distribute stripes symmetrically across [-half_W, +half_W]
-        half_sw = stripe_width * 0.5
-        lateral_span = (num_stripes - 1) * period
-        start_t = -lateral_span * 0.5
-
-        for i in range(num_stripes):
-            t_offset = start_t + i * period
-            # If refuge island is present, skip center stripe where island sits
-            if cw.has_island and abs(t_offset) < 1.0:
-                continue
-
-            center_x = cx + t_offset * nx
-            center_y = cy + t_offset * ny
-
-            # Guard against spilling outer stripes onto flared sidewalk corners on junction mouths
-            if carla_map is not None and carla is not None:
-                try:
-                    if carla_map.get_waypoint(
-                        carla.Location(x=center_x, y=center_y, z=cz),
-                        project_to_road=False,
-                        lane_type=carla.LaneType.Sidewalk,
-                    ) is not None:
+        if cw.crossing_type == "signalized_guide":
+            # Authentic European signalized crossing: two parallel dashed white
+            # guide borders across the carriageway (0.25m wide, 0.50m dash / 0.50m gap)
+            dash_len = 0.50
+            dash_period = 1.00
+            line_w = 0.25
+            half_lw = line_w * 0.5
+            usable_span = max(1.6, W - 0.60)
+            n_dashes = max(2, int(math.floor((usable_span + 0.50) / dash_period)))
+            span_tot = (n_dashes - 1) * dash_period
+            t0_dash = -span_tot * 0.5
+            for edge_sign in (-1.0, 1.0):
+                edge_off = edge_sign * max(0.8, half_L - half_lw)
+                for di in range(n_dashes):
+                    t_c = t0_dash + di * dash_period
+                    if cw.has_island and abs(t_c) < 1.0:
                         continue
-                except Exception:
-                    pass
+                    dcx = cx + edge_off * tx + t_c * nx
+                    dcy = cy + edge_off * ty + t_c * ny
+                    if carla_map is not None and carla is not None:
+                        try:
+                            if carla_map.get_waypoint(
+                                carla.Location(x=dcx, y=dcy, z=cz),
+                                project_to_road=False,
+                                lane_type=carla.LaneType.Sidewalk,
+                            ) is not None:
+                                continue
+                        except Exception:
+                            pass
+                    hd = dash_len * 0.5
+                    x0, y0 = dcx - half_lw * tx - hd * nx, dcy - half_lw * ty - hd * ny
+                    x1, y1 = dcx + half_lw * tx - hd * nx, dcy + half_lw * ty - hd * ny
+                    x2, y2 = dcx + half_lw * tx + hd * nx, dcy + half_lw * ty + hd * ny
+                    x3, y3 = dcx - half_lw * tx + hd * nx, dcy - half_lw * ty + hd * ny
+                    idx = len(z_verts)
+                    z_verts.extend([
+                        (x0, y0, _cw_z(x0, y0)),
+                        (x1, y1, _cw_z(x1, y1)),
+                        (x2, y2, _cw_z(x2, y2)),
+                        (x3, y3, _cw_z(x3, y3)),
+                    ])
+                    z_tris.append((idx, idx + 2, idx + 1))
+                    z_tris.append((idx, idx + 3, idx + 2))
+                    z_norms.extend([(0.0, 0.0, 1.0)] * 4)
+                    z_uvs.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+        else:
+            num_stripes = cw.num_stripes
+            # Distribute stripes symmetrically across [-half_W, +half_W]
+            half_sw = stripe_width * 0.5
+            lateral_span = (num_stripes - 1) * period
+            start_t = -lateral_span * 0.5
 
-            # 4 vertices of rectangular stripe draped individually to exact road surface Z
-            x0, y0 = center_x - half_L * tx - half_sw * nx, center_y - half_L * ty - half_sw * ny
-            x1, y1 = center_x + half_L * tx - half_sw * nx, center_y + half_L * ty - half_sw * ny
-            x2, y2 = center_x + half_L * tx + half_sw * nx, center_y + half_L * ty + half_sw * ny
-            x3, y3 = center_x - half_L * tx + half_sw * nx, center_y - half_L * ty + half_sw * ny
-            p0 = (x0, y0, _cw_z(x0, y0))
-            p1 = (x1, y1, _cw_z(x1, y1))
-            p2 = (x2, y2, _cw_z(x2, y2))
-            p3 = (x3, y3, _cw_z(x3, y3))
+            for i in range(num_stripes):
+                t_offset = start_t + i * period
+                # If refuge island is present, skip center stripe where island sits
+                if cw.has_island and abs(t_offset) < 1.0:
+                    continue
 
-            idx = len(z_verts)
-            z_verts.extend([p0, p1, p2, p3])
-            # Clockwise skyward triangles for Unreal Engine left-handed coordinate rasterization
-            z_tris.append((idx, idx + 2, idx + 1))
-            z_tris.append((idx, idx + 3, idx + 2))
-            z_norms.extend([(0.0, 0.0, 1.0)] * 4)
-            z_uvs.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+                center_x = cx + t_offset * nx
+                center_y = cy + t_offset * ny
+
+                # Guard against spilling outer stripes onto flared sidewalk corners on junction mouths
+                if carla_map is not None and carla is not None:
+                    try:
+                        if carla_map.get_waypoint(
+                            carla.Location(x=center_x, y=center_y, z=cz),
+                            project_to_road=False,
+                            lane_type=carla.LaneType.Sidewalk,
+                        ) is not None:
+                            continue
+                    except Exception:
+                        pass
+
+                # 4 vertices of rectangular stripe draped individually to exact road surface Z
+                x0, y0 = center_x - half_L * tx - half_sw * nx, center_y - half_L * ty - half_sw * ny
+                x1, y1 = center_x + half_L * tx - half_sw * nx, center_y + half_L * ty - half_sw * ny
+                x2, y2 = center_x + half_L * tx + half_sw * nx, center_y + half_L * ty + half_sw * ny
+                x3, y3 = center_x - half_L * tx + half_sw * nx, center_y - half_L * ty + half_sw * ny
+                p0 = (x0, y0, _cw_z(x0, y0))
+                p1 = (x1, y1, _cw_z(x1, y1))
+                p2 = (x2, y2, _cw_z(x2, y2))
+                p3 = (x3, y3, _cw_z(x3, y3))
+
+                idx = len(z_verts)
+                z_verts.extend([p0, p1, p2, p3])
+                # Clockwise skyward triangles for Unreal Engine left-handed coordinate rasterization
+                z_tris.append((idx, idx + 2, idx + 1))
+                z_tris.append((idx, idx + 3, idx + 2))
+                z_norms.extend([(0.0, 0.0, 1.0)] * 4)
+                z_uvs.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
 
         # ---------------------------------------------------------------------
         # B. Raised Pedestrian Refuge Island (crossing:island=yes)
