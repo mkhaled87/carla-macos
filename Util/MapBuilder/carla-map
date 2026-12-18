@@ -381,6 +381,13 @@ try:
         TreePitConfig,
         generate_sidewalk_tree_pits,
     )
+    from Util.MapBuilder.osm_dead_ends import (
+        DeadEndBollardsConfig,
+        generate_dead_end_aprons_and_bollards,
+    )
+    from Util.MapBuilder.prop_deconflict import (
+        deconflict_prop_placements,
+    )
     from Util.MapBuilder.osm_utilities import (
         UtilityItem,
         extract_osm_utilities,
@@ -563,6 +570,13 @@ except ImportError:
     from osm_tree_pits import (
         TreePitConfig,
         generate_sidewalk_tree_pits,
+    )
+    from osm_dead_ends import (
+        DeadEndBollardsConfig,
+        generate_dead_end_aprons_and_bollards,
+    )
+    from prop_deconflict import (
+        deconflict_prop_placements,
     )
     from osm_utilities import (
         UtilityItem,
@@ -2610,6 +2624,58 @@ def cmd_build(args: argparse.Namespace) -> int:
                 })
                 walkable_surfaces.append((jf_res["vertices"], jf_res["triangles"], "road"))
 
+            # 5.6a2. Global Dead-End Road-to-Sidewalk Paved Aprons, Granite Curbs & European Bollards
+            dead_end_apron_polys: list[list[tuple[float, float]]] = []
+            dead_end_bollard_positions: list[tuple[float, float, float]] = []
+            dead_end_bollards_file_rel: str | None = None
+            osm_de_cfg = recipe_dict.get("osm_dead_end_bollards", {"enabled": True})
+            cli_de_flag = getattr(args, "dead_end_bollards", None)
+            dead_end_enabled = (
+                bool(cli_de_flag)
+                if cli_de_flag is not None
+                else bool(osm_de_cfg.get("enabled", True))
+            )
+            if dead_end_enabled:
+                try:
+                    de_cfg = DeadEndBollardsConfig(
+                        enabled=True,
+                        pave_apron=bool(osm_de_cfg.get("pave_apron", True)),
+                        place_curb=bool(osm_de_cfg.get("place_curb", True)),
+                        place_bollards=bool(osm_de_cfg.get("place_bollards", True)),
+                        min_gap_m=float(osm_de_cfg.get("min_gap_m", 0.75)),
+                        max_gap_m=float(osm_de_cfg.get("max_gap_m", 14.0)),
+                        bollard_spacing_m=float(osm_de_cfg.get("bollard_spacing_m", 1.40)),
+                        bollard_height_m=float(osm_de_cfg.get("bollard_height_m", 0.90)),
+                        bollard_radius_m=float(osm_de_cfg.get("bollard_radius_m", 0.068)),
+                    )
+                    de_res = generate_dead_end_aprons_and_bollards(
+                        carla_map=carla_map,
+                        xodr_xml_content=xodr_xml_content,
+                        building_polygons=list(ground_building_polys) if "ground_building_polys" in locals() else None,
+                        water_polygons=water_polys_xy or None,
+                        elevation_model=elevation_model if "elevation_model" in locals() else None,
+                        textures_dir=bundle_dir / "Textures",
+                        output_dir=bundle_dir / "Meshes",
+                        placements_dir=placements_dir,
+                        config=de_cfg,
+                    )
+                    if de_res and de_res.get("layers"):
+                        layers.extend(de_res["layers"])
+                        walkable_surfaces.extend(de_res.get("walkable_surfaces", []))
+                        dead_end_apron_polys = de_res.get("apron_polygons", [])
+                        dead_end_bollard_positions = de_res.get("bollard_positions", [])
+                        if (placements_dir / "dead_end_bollards.json").is_file():
+                            dead_end_bollards_file_rel = "Placements/dead_end_bollards.json"
+                        dem = de_res.get("metrics", {})
+                        print(
+                            f"[carla-map] Paved dead-end road-to-sidewalk gaps & bollards: "
+                            f"{dem.get('sites_detected', 0)} sites "
+                            f"({dem.get('aprons_generated', 0)} aprons, {dem.get('curbs_generated', 0)} granite curbs, "
+                            f"{dem.get('bollards_placed', 0)} European bollards)."
+                        )
+                except Exception as exc:
+                    print(f"[carla-map] Warning: Dead-end apron/bollard generation notice: {exc}")
+
             # 5.6b. Paved Building-Clipped Outer Pedestrian Promenade Aprons (A1)
             osm_aprons_cfg = recipe_dict.get("osm_sidewalk_aprons", {"enabled": True})
             if osm_aprons_cfg.get("enabled", True):
@@ -2677,6 +2743,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 )
 
                             sg_excl_polys: list[list[tuple[float, float]]] = []
+                            if "dead_end_apron_polys" in locals() and dead_end_apron_polys:
+                                sg_excl_polys.extend(dead_end_apron_polys)
                             if osm_path:
                                 try:
                                     for tp in extract_osm_terrain_polygons(osm_path):
@@ -2783,6 +2851,21 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"[carla-map] Warning: Sidewalk joints / junction fill notice: {exc}")
 
     # -------------------------------------------------------------------------
+    # Shared sidewalk occupancy tracker so independent procedural generators
+    # (trees, bollards, hydrants, signs, benches, bins, planters, lamps)
+    # automatically avoid placing props on top of each other.
+    # -------------------------------------------------------------------------
+    sidewalk_occupied_xy: list[tuple[float, float]] = []
+    for _vgrp in vegetation_placements:
+        for _vtf in _vgrp.get("transforms", []):
+            _vloc = _vtf.get("location")
+            if _vloc and len(_vloc) >= 2:
+                sidewalk_occupied_xy.append((float(_vloc[0]), float(_vloc[1])))
+    if "dead_end_bollard_positions" in locals() and dead_end_bollard_positions:
+        for _bx, _by, _ in dead_end_bollard_positions:
+            sidewalk_occupied_xy.append((float(_bx), float(_by)))
+
+    # -------------------------------------------------------------------------
     # 5.7 Municipal Utilities, Fire Hydrants & Surface Covers (from OSM)
     # -------------------------------------------------------------------------
     utilities_file_rel = None
@@ -2813,6 +2896,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                     spacing=hydrant_spacing,
                     building_polygons=building_polys_for_util,
                     cycleways=cycleways if "cycleways" in locals() and cycleways else None,
+                    occupied_coords=sidewalk_occupied_xy,
+                    min_prop_clearance=2.2,
                 )
 
             no_storm_drains = getattr(args, "no_storm_drains", False) or not osm_util_cfg.get("procedural_storm_drains", True)
@@ -2827,6 +2912,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                 )
 
             all_utilities = osm_utils + synth_hydrants + synth_road_details
+            for _u in all_utilities:
+                if "hydrant" in str(getattr(_u, "category", "")) or "cabinet" in str(getattr(_u, "category", "")):
+                    if "underground" not in str(getattr(_u, "category", "")):
+                        sidewalk_occupied_xy.append((float(_u.location[0]), float(_u.location[1])))
 
             if all_utilities:
                 detail_textures = generate_road_detail_textures(bundle_dir / "Textures")
@@ -2974,6 +3063,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
             all_traffic_signs = osm_signs + synth_signs
             apply_region_to_signs(all_traffic_signs, sign_region=sign_region_spec.style)
+            for _sgn in all_traffic_signs:
+                sidewalk_occupied_xy.append((float(_sgn.location[0]), float(_sgn.location[1])))
 
             if all_traffic_signs:
                 # 2. 3D Metal Geometry: render ALL regional plates (including Stop, Yield, Speed Limit)
@@ -3070,8 +3161,12 @@ def cmd_build(args: argparse.Namespace) -> int:
             carla_map,
             existing_items=osm_items,
             building_polygons=building_polys_for_clutter,
+            occupied_coords=sidewalk_occupied_xy,
+            min_prop_clearance=2.5,
         )
         clutter_items = osm_items + synth_items
+        for _ci in clutter_items:
+            sidewalk_occupied_xy.append((float(_ci.location[0]), float(_ci.location[1])))
         if parked_bicycles:
             clutter_items.extend(parked_bicycles)
         print(f"[carla-map] Extracted {len(osm_items)} OSM clutter items and synthesized {len(synth_items)} sidewalk items.")
@@ -3123,9 +3218,13 @@ def cmd_build(args: argparse.Namespace) -> int:
             building_polygons=building_polys_for_lighting,
             spacing=20.0,
             min_dist_existing=13.0,
+            occupied_coords=sidewalk_occupied_xy,
+            min_prop_clearance=1.9,
             elevated_railway_corridors=elev_rail_corridors,
         )
         street_lamps = osm_lamps + synth_lamps
+        for _sl in street_lamps:
+            sidewalk_occupied_xy.append((float(_sl.location[0]), float(_sl.location[1])))
         print(f"[carla-map] Extracted {len(osm_lamps)} OSM street lamps and synthesized {len(synth_lamps)} procedural lamps.")
 
     streetlights_file_rel: str | None = None
@@ -3963,6 +4062,11 @@ def cmd_build(args: argparse.Namespace) -> int:
                     project_to_road=False,
                     lane_type=carla.LaneType.Sidewalk,
                 )
+                # Global bollard clearance guard: never spawn street furniture/trees on top of dead-end bollards
+                if "dead_end_bollard_positions" in locals() and dead_end_bollard_positions:
+                    if any(math.hypot(px - bx, py - by) < 0.65 for bx, by, _ in dead_end_bollard_positions):
+                        _filtered_props += 1
+                        continue
                 # Global intersection-asphalt guard: never allow any off-sidewalk prop to stand
                 # inside OSM_Junction_Fill or immediately flanking an internal junction turning lane.
                 if wp_sw is None:
@@ -4008,6 +4112,129 @@ def cmd_build(args: argparse.Namespace) -> int:
             grp["transforms"] = clean_tfs
         if _filtered_props:
             print(f"[carla-map] Filtered {_filtered_props} prop placements encroaching roadways/bridges/water/elevated viaducts.")
+
+        # Universal priority-ordered cross-prop spatial deconfliction (catches raw OSM items,
+        # late-stage traffic lights/signs, bollards, tree pits, benches, bins, hydrants, lamps).
+        _fixed_obs_deconflict: list[tuple[float, float, str]] = []
+        if "traffic_signals" in locals() and traffic_signals:
+            for _tsig in traffic_signals:
+                _fixed_obs_deconflict.append((float(_tsig.location[0]), float(_tsig.location[1]), "traffic_light"))
+        if "all_traffic_signs" in locals() and all_traffic_signs:
+            for _tsgn in all_traffic_signs:
+                _fixed_obs_deconflict.append((float(_tsgn.location[0]), float(_tsgn.location[1]), "traffic_sign"))
+        if "dead_end_bollard_positions" in locals() and dead_end_bollard_positions:
+            for _bx, _by, _ in dead_end_bollard_positions:
+                _fixed_obs_deconflict.append((float(_bx), float(_by), "bollard"))
+
+        _bldg_bboxes_deconflict: list[tuple[float, float, float, float, list[tuple[float, float]]]] = []
+        if "ground_building_polys" in locals() and ground_building_polys:
+            for _bp in ground_building_polys:
+                if len(_bp) >= 3:
+                    _bxs = [p[0] for p in _bp]
+                    _bys = [p[1] for p in _bp]
+                    _bldg_bboxes_deconflict.append((min(_bxs), min(_bys), max(_bxs), max(_bys), list(_bp)))
+
+        def _pt_near_bldg_deconflict(qx: float, qy: float, pad: float = 0.55) -> bool:
+            for x0, y0, x1, y1, poly in _bldg_bboxes_deconflict:
+                if qx < x0 - pad or qx > x1 + pad or qy < y0 - pad or qy > y1 + pad:
+                    continue
+                # Point-in-polygon + edge distance check
+                inside = False
+                n_p = len(poly)
+                p1x, p1y = poly[0]
+                for ii in range(1, n_p + 1):
+                    p2x, p2y = poly[ii % n_p]
+                    if qy > min(p1y, p2y) and qy <= max(p1y, p2y) and qx <= max(p1x, p2x):
+                        if p1y != p2y:
+                            xint = (qy - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
+                            if p1x == p2x or qx <= xint:
+                                inside = not inside
+                    p1x, p1y = p2x, p2y
+                if inside:
+                    return True
+                for ii in range(n_p):
+                    ax, ay = poly[ii]
+                    bx, by = poly[(ii + 1) % n_p]
+                    dx, dy = bx - ax, by - ay
+                    l2 = dx * dx + dy * dy
+                    t = max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / l2)) if l2 > 1e-12 else 0.0
+                    if math.hypot(qx - (ax + t * dx), qy - (ay + t * dy)) < pad:
+                        return True
+            return False
+
+        def _prop_road_tangent(qx: float, qy: float) -> tuple[float, float] | None:
+            wp_d = carla_map.get_waypoint(
+                carla.Location(x=qx, y=qy, z=0.0),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+            if wp_d is None:
+                return None
+            fv = wp_d.transform.get_forward_vector()
+            return (float(fv.x), float(fv.y))
+
+        def _validate_nudged_prop(ox: float, oy: float, nx: float, ny: float, ap_str: str) -> tuple[bool, float | None]:
+            ap_l = ap_str.lower()
+            is_veg_p = ("/vegetation/" in ap_l) or ("plantpot" in ap_l)
+            is_no_br = is_veg_p or ("hydrant" in ap_l) or ("hdrant" in ap_l) or ("busstop" in ap_l) or ("bench" in ap_l)
+            rad_c = 0.35 if is_veg_p else 0.25
+            rail_w = 4.5 if is_veg_p else 3.6
+            if any(
+                carla_map.get_waypoint(
+                    carla.Location(x=nx + ddx, y=ny + ddy, z=0.0),
+                    project_to_road=False,
+                    lane_type=_roadway_mask,
+                ) is not None
+                for ddx, ddy in ((0.0, 0.0), (rad_c, 0.0), (-rad_c, 0.0), (0.0, rad_c), (0.0, -rad_c))
+            ):
+                return False, None
+            if _elev_rail_for_props and point_under_elevated_railway(nx, ny, _elev_rail_for_props, half_width_m=rail_w):
+                return False, None
+            if _bldg_bboxes_deconflict and _pt_near_bldg_deconflict(nx, ny, pad=0.65 if "bench" in ap_l else 0.45):
+                return False, None
+            wp_orig_d = carla_map.get_waypoint(carla.Location(x=ox, y=oy, z=0.0), project_to_road=True, lane_type=carla.LaneType.Driving)
+            wp_new_d = carla_map.get_waypoint(carla.Location(x=nx, y=ny, z=0.0), project_to_road=True, lane_type=carla.LaneType.Driving)
+            if wp_new_d is None or wp_new_d.is_junction:
+                return False, None
+            if wp_orig_d is not None and wp_new_d.road_id != wp_orig_d.road_id:
+                return False, None
+            d_new = math.hypot(nx - wp_new_d.transform.location.x, ny - wp_new_d.transform.location.y)
+            if d_new < (wp_new_d.lane_width * 0.5 + 0.45):
+                return False, None
+            if wp_orig_d is not None:
+                d_orig = math.hypot(ox - wp_orig_d.transform.location.x, oy - wp_orig_d.transform.location.y)
+                if abs(d_new - d_orig) > 0.50:
+                    return False, None
+            wp_sw_orig = carla_map.get_waypoint(carla.Location(x=ox, y=oy, z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            wp_sw_new = carla_map.get_waypoint(carla.Location(x=nx, y=ny, z=0.0), project_to_road=False, lane_type=carla.LaneType.Sidewalk)
+            if wp_sw_orig is not None and wp_sw_new is None:
+                return False, None
+            if wp_sw_new is None and _pt_in_junction_fill(nx, ny, pad_m=0.70):
+                return False, None
+            if _pt_on_bridge_or_water is not None and (_prop_bridge_lines or _prop_water_polys):
+                if is_no_br:
+                    if _pt_on_bridge_or_water(nx, ny, _prop_bridge_lines, _prop_water_polys, bridge_half_width_m=15.0):
+                        return False, None
+                elif wp_sw_new is None:
+                    if _pt_on_bridge_or_water(nx, ny, [], _prop_water_polys, bridge_half_width_m=0.0):
+                        return False, None
+            if wp_sw_new is not None:
+                z_out = float(wp_sw_new.transform.location.z) + 0.152
+            else:
+                z_out = float(wp_new_d.transform.location.z) + 0.15
+            return True, z_out
+
+        deconf_res = deconflict_prop_placements(
+            prop_placements=prop_placements,
+            fixed_obstacles=_fixed_obs_deconflict,
+            tangent_fn=_prop_road_tangent,
+            validate_nudge_fn=_validate_nudged_prop,
+        )
+        if deconf_res["nudged"] or deconf_res["dropped"]:
+            print(
+                f"[carla-map] Global prop deconfliction: kept={deconf_res['kept']}, "
+                f"nudged_along_sidewalk={deconf_res['nudged']}, dropped={deconf_res['dropped']}."
+            )
     placements.extend([g for g in prop_placements if g.get("transforms")])
 
     # -------------------------------------------------------------------------
@@ -4150,6 +4377,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         manifest["barriers_file"] = barriers_file_rel
     if curbs_file_rel:
         manifest["curbs_file"] = curbs_file_rel
+    if "dead_end_bollards_file_rel" in locals() and dead_end_bollards_file_rel:
+        manifest["dead_end_bollards_file"] = dead_end_bollards_file_rel
     if utilities_file_rel:
         manifest["utilities_file"] = utilities_file_rel
     if traffic_signs_file_rel:
@@ -4420,6 +4649,18 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 pass
 
         # Continuous Barriers, Walls, Fences & Guard Rails
+        de_rel = manifest.get("dead_end_bollards_file")
+        if de_rel and (bundle_dir / de_rel).is_file():
+            try:
+                de_data = json.loads((bundle_dir / de_rel).read_text(encoding="utf-8"))
+                print(f"\nDead-End Road-to-Sidewalk Aprons & Bollards:")
+                print(
+                    f"  Dead-End Sites   : {de_data.get('sites_count', 0)} paved gaps, "
+                    f"{de_data.get('bollards_count', 0)} European bollards"
+                )
+            except Exception:
+                pass
+
         barriers_rel = manifest.get("barriers_file")
         if barriers_rel and (bundle_dir / barriers_rel).is_file():
             try:
@@ -5051,6 +5292,8 @@ def main() -> int:
     p_build.add_argument("--no-vegetation", action="store_true", help="Disable procedural 3D urban vegetation, avenue trees, and park foliage")
     p_build.add_argument("--no-tree-pits", action="store_true", help="Disable procedural granite sidewalk tree pits and short 3D grass around street trees")
     p_build.add_argument("--no-setback-grass", action="store_true", help="Disable manicured grass lawn infill in wide sidewalk-to-building setback zones")
+    p_build.add_argument("--dead-end-bollards", dest="dead_end_bollards", action="store_true", default=None, help="Enable paving of dead-end road-to-sidewalk gaps with granite curbs and European bollards (default: enabled)")
+    p_build.add_argument("--no-dead-end-bollards", dest="dead_end_bollards", action="store_false", help="Disable paving of dead-end road-to-sidewalk gaps and bollard placement")
     p_build.add_argument("--satellite-imagery", action="store_true", help="Enable online aerial/satellite imagery fetch even without --satellite-image or a companion *_satellite.{jpg,png}")
     p_build.add_argument("--no-satellite-imagery", action="store_true", help="Disable satellite and aerial orthophoto analysis")
     p_build.add_argument("--satellite-image", help="Direct path to custom aerial orthophoto image file (.jpg, .png, .tif)")
