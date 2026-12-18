@@ -244,6 +244,10 @@ class _HdRoadSpec:
     lane_succ_links: dict[int, int] = field(default_factory=dict)
     add_left_sidewalk: bool = False
     add_right_sidewalk: bool = False
+    left_gutter_start: float | None = None   # Optional tapered outer shoulder width at s=0
+    left_gutter_end: float | None = None     # Optional tapered outer shoulder width at s=L
+    right_gutter_start: float | None = None
+    right_gutter_end: float | None = None
     ref_zs: list[float] = field(default_factory=list)
     elevation_xml: list[str] = field(default_factory=list)
 
@@ -3753,8 +3757,11 @@ def convert_hdlm_osm_to_xodr(
             for ln in rspec.left_lanes + rspec.right_lanes:
                 if ln.odr_type == "sidewalk" or len(ln.pts_enu) < 2:
                     continue
-                hw = 0.25 * (ln.width_start + ln.width_end)
                 pts = ln.pts_enu
+                cum_l = [0.0]
+                for i in range(len(pts) - 1):
+                    cum_l.append(cum_l[-1] + math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]))
+                tot_ln = max(cum_l[-1], 1e-6)
                 for i in range(len(pts) - 1):
                     x0, y0 = pts[i]
                     x1, y1 = pts[i + 1]
@@ -3762,15 +3769,35 @@ def convert_hdlm_osm_to_xodr(
                     l2 = dx * dx + dy * dy
                     if l2 < 1e-6:
                         continue
-                    seg = (x0, y0, dx, dy, l2, hw, rid)
+                    f0 = cum_l[i] / tot_ln
+                    f1 = cum_l[i + 1] / tot_ln
+                    hw0 = 0.5 * (ln.width_start + f0 * (ln.width_end - ln.width_start))
+                    hw1 = 0.5 * (ln.width_start + f1 * (ln.width_end - ln.width_start))
+                    seg = (x0, y0, dx, dy, l2, hw0, hw1, rid)
                     for cx in range(int(math.floor(min(x0, x1) / 20.0)), int(math.floor(max(x0, x1) / 20.0)) + 1):
                         for cy in range(int(math.floor(min(y0, y1) / 20.0)), int(math.floor(max(y0, y1) / 20.0)) + 1):
                             drv_seg_grid[(cx, cy)].append(seg)
 
-        def _sidewalk_hits_other_driving(rid_self: int, sw_center_pts: list[tuple[float, float]]) -> bool:
+        def _direct_corridor_neighbors(rid_self: int) -> set[int]:
+            r_self = roads[rid_self]
+            skip: set[int] = {rid_self}
+            for el in (r_self.pred_element, r_self.succ_element):
+                if el is not None and el[0] == "road":
+                    n_rid = int(el[1])
+                    if n_rid in roads and roads[n_rid].junction_id == -1:
+                        skip.add(n_rid)
+            return skip
+
+        def _sidewalk_hits_other_driving(
+            rid_self: int,
+            sw_center_pts: list[tuple[float, float]],
+            strip_half_w: float | None = None,
+            extra_margin: float = 0.15,
+        ) -> bool:
             if len(sw_center_pts) < 2:
                 return False
-            # Sample 5 evenly spaced interior points along the proposed sidewalk centerline
+            skip_rids = _direct_corridor_neighbors(rid_self)
+            # Sample 5 evenly spaced interior points along the proposed strip centerline
             cum = [0.0]
             for i in range(len(sw_center_pts) - 1):
                 cum.append(cum[-1] + math.hypot(
@@ -3781,7 +3808,7 @@ def convert_hdlm_osm_to_xodr(
             if tot_l < 0.2:
                 return False
             hits = 0
-            sw_half_w = 0.5 * default_sidewalk_width
+            sw_half_w = (0.5 * default_sidewalk_width) if strip_half_w is None else strip_half_w
             for frac in (0.15, 0.30, 0.50, 0.70, 0.85):
                 target_s = tot_l * frac
                 px, py = sw_center_pts[0]
@@ -3796,12 +3823,13 @@ def convert_hdlm_osm_to_xodr(
                 hit = False
                 for gx in (cx - 1, cx, cx + 1):
                     for gy in (cy - 1, cy, cy + 1):
-                        for x0, y0, dx, dy, l2, ohw, orid in drv_seg_grid.get((gx, gy), ()):
-                            if orid == rid_self:
+                        for x0, y0, dx, dy, l2, ohw0, ohw1, orid in drv_seg_grid.get((gx, gy), ()):
+                            if orid in skip_rids:
                                 continue
                             u = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+                            ohw = ohw0 + u * (ohw1 - ohw0)
                             d = math.hypot(px - (x0 + u * dx), py - (y0 + u * dy))
-                            if d < ohw + sw_half_w + 0.15:
+                            if d < ohw + sw_half_w + extra_margin:
                                 hit = True
                                 break
                         if hit:
@@ -3812,19 +3840,132 @@ def convert_hdlm_osm_to_xodr(
                     hits += 1
             return hits >= 2
 
+        # Complementary tapered outer shoulder pass (Bug B):
+        # When a corridor road's outer lane tapers open from a pinch right after a predecessor
+        # carrying a wide curbside parking shoulder (or tapers closed right into a successor's
+        # wide parking shoulder), taper the synthetic outer gutter shoulder smoothly from the
+        # neighbor's curb line to `curb_gutter_buffer_width` so the triangular transition wedge
+        # is paved asphalt and the outer curb/sidewalk stays straight and unbroken.
+        def _neighbor_side_outer_info(
+            link_el: tuple[str, int, str | None] | None,
+            my_side: str,
+            my_end: str,
+        ) -> tuple[float, bool] | None:
+            if link_el is None or link_el[0] != "road":
+                return None
+            n_rid = int(link_el[1])
+            n_cp = link_el[2]
+            if n_rid not in roads or roads[n_rid].junction_id != -1:
+                return None
+            n_r = roads[n_rid]
+            # Same orientation when my start links to neighbor end, or my end links to neighbor start
+            same_dir = (my_end == "start" and n_cp == "end") or (my_end == "end" and n_cp == "start")
+            n_side = my_side if same_dir else ("right" if my_side == "left" else "left")
+            n_at_end = (n_cp == "end")
+            n_lanes = n_r.left_lanes if n_side == "left" else n_r.right_lanes
+            if not n_lanes:
+                return None
+            tot_w = sum((ln.width_end if n_at_end else ln.width_start) for ln in n_lanes)
+            outer_ln = n_lanes[-1]
+            outer_w = outer_ln.width_end if n_at_end else outer_ln.width_start
+            has_wide_sh = (
+                outer_ln.odr_type == "shoulder"
+                and outer_ln.taper_start_len <= 0.0
+                and outer_ln.taper_end_len <= 0.0
+                and outer_w >= 1.50
+            )
+            return tot_w, has_wide_sh
+
+        for rid, rspec in roads.items():
+            if rspec.junction_id != -1 or rspec.length < 1.5 or curb_gutter_buffer_width <= 0.01:
+                continue
+            for side_name, side_lanes, sgn in (
+                ("left", rspec.left_lanes, +1.0),
+                ("right", rspec.right_lanes, -1.0),
+            ):
+                if not side_lanes:
+                    continue
+                outer_ln = side_lanes[-1]
+                if (
+                    outer_ln.odr_type == "shoulder"
+                    and outer_ln.taper_start_len <= 0.0
+                    and outer_ln.taper_end_len <= 0.0
+                ):
+                    continue
+                if outer_ln.taper_start_len > 0.0 or outer_ln.taper_end_len > 0.0:
+                    continue
+                w0 = sum(ln.width_start for ln in side_lanes)
+                w1 = sum(ln.width_end for ln in side_lanes)
+                if abs(w1 - w0) < 0.80:
+                    continue
+                g0 = curb_gutter_buffer_width
+                g1 = curb_gutter_buffer_width
+                changed = False
+                if w0 < w1 - 0.80:
+                    # Opening taper at s=0: match predecessor's wide curbside shoulder
+                    p_info = _neighbor_side_outer_info(rspec.pred_element, side_name, "start")
+                    if p_info is not None and p_info[1] and (p_info[0] - w0) >= 1.0:
+                        g0 = min(5.5, max(curb_gutter_buffer_width, p_info[0] - w0))
+                        changed = True
+                elif w1 < w0 - 0.80:
+                    # Closing taper at s=L: match successor's wide curbside shoulder
+                    s_info = _neighbor_side_outer_info(rspec.succ_element, side_name, "end")
+                    if s_info is not None and s_info[1] and (s_info[0] - w1) >= 1.0:
+                        g1 = min(5.5, max(curb_gutter_buffer_width, s_info[0] - w1))
+                        changed = True
+                if changed:
+                    # Verify the complementary asphalt shoulder strip does not intrude on another road
+                    sh_pts = _offset_polyline_left_varying(
+                        rspec.ref_pts,
+                        sgn * (w0 + 0.5 * g0),
+                        sgn * (w1 + 0.5 * g1),
+                    )
+                    if not _sidewalk_hits_other_driving(rid, sh_pts, strip_half_w=0.25 * (g0 + g1), extra_margin=0.05):
+                        if side_name == "left":
+                            rspec.left_gutter_start = g0
+                            rspec.left_gutter_end = g1
+                        else:
+                            rspec.right_gutter_start = g0
+                            rspec.right_gutter_end = g1
+
+        # Now test corridor sidewalks using the exact linearly tapered outer curb offset
         for rid, rspec in roads.items():
             if rspec.junction_id != -1:
                 continue
             if rspec.add_left_sidewalk:
-                l_w = sum(0.5 * (ln.width_start + ln.width_end) for ln in rspec.left_lanes)
-                buf = 0.0 if (rspec.left_lanes and rspec.left_lanes[-1].odr_type == "shoulder") else curb_gutter_buffer_width
-                sw_pts = _offset_polyline_left(rspec.ref_pts, +(l_w + buf + 0.5 * default_sidewalk_width))
+                l_w0 = sum(ln.width_start for ln in rspec.left_lanes)
+                l_w1 = sum(ln.width_end for ln in rspec.left_lanes)
+                has_sh_l = bool(
+                    rspec.left_lanes
+                    and rspec.left_lanes[-1].odr_type == "shoulder"
+                    and rspec.left_lanes[-1].taper_start_len <= 0.0
+                    and rspec.left_lanes[-1].taper_end_len <= 0.0
+                )
+                buf0 = 0.0 if has_sh_l else (rspec.left_gutter_start if rspec.left_gutter_start is not None else curb_gutter_buffer_width)
+                buf1 = 0.0 if has_sh_l else (rspec.left_gutter_end if rspec.left_gutter_end is not None else curb_gutter_buffer_width)
+                sw_pts = _offset_polyline_left_varying(
+                    rspec.ref_pts,
+                    +(l_w0 + buf0 + 0.5 * default_sidewalk_width),
+                    +(l_w1 + buf1 + 0.5 * default_sidewalk_width),
+                )
                 if _sidewalk_hits_other_driving(rid, sw_pts):
                     rspec.add_left_sidewalk = False
             if rspec.add_right_sidewalk:
-                r_w = sum(0.5 * (ln.width_start + ln.width_end) for ln in rspec.right_lanes)
-                buf = 0.0 if (rspec.right_lanes and rspec.right_lanes[-1].odr_type == "shoulder") else curb_gutter_buffer_width
-                sw_pts = _offset_polyline_left(rspec.ref_pts, -(r_w + buf + 0.5 * default_sidewalk_width))
+                r_w0 = sum(ln.width_start for ln in rspec.right_lanes)
+                r_w1 = sum(ln.width_end for ln in rspec.right_lanes)
+                has_sh_r = bool(
+                    rspec.right_lanes
+                    and rspec.right_lanes[-1].odr_type == "shoulder"
+                    and rspec.right_lanes[-1].taper_start_len <= 0.0
+                    and rspec.right_lanes[-1].taper_end_len <= 0.0
+                )
+                buf0 = 0.0 if has_sh_r else (rspec.right_gutter_start if rspec.right_gutter_start is not None else curb_gutter_buffer_width)
+                buf1 = 0.0 if has_sh_r else (rspec.right_gutter_end if rspec.right_gutter_end is not None else curb_gutter_buffer_width)
+                sw_pts = _offset_polyline_left_varying(
+                    rspec.ref_pts,
+                    -(r_w0 + buf0 + 0.5 * default_sidewalk_width),
+                    -(r_w1 + buf1 + 0.5 * default_sidewalk_width),
+                )
                 if _sidewalk_hits_other_driving(rid, sw_pts):
                     rspec.add_right_sidewalk = False
 
@@ -4269,11 +4410,13 @@ def convert_hdlm_osm_to_xodr(
                 and rspec.left_lanes[-1].taper_end_len <= 0.0
             )
             if curb_gutter_buffer_width > 0.01 and not has_untapered_shoulder:
+                lg0 = rspec.left_gutter_start if rspec.left_gutter_start is not None else curb_gutter_buffer_width
+                lg1 = rspec.left_gutter_end if rspec.left_gutter_end is not None else curb_gutter_buffer_width
                 left_xml_lanes.append((
                     next_l_id,
                     "shoulder",
-                    curb_gutter_buffer_width,
-                    curb_gutter_buffer_width,
+                    lg0,
+                    lg1,
                     "none",
                     "white",
                     None,
@@ -4325,11 +4468,13 @@ def convert_hdlm_osm_to_xodr(
                 and rspec.right_lanes[-1].taper_end_len <= 0.0
             )
             if curb_gutter_buffer_width > 0.01 and not has_untapered_shoulder:
+                rg0 = rspec.right_gutter_start if rspec.right_gutter_start is not None else curb_gutter_buffer_width
+                rg1 = rspec.right_gutter_end if rspec.right_gutter_end is not None else curb_gutter_buffer_width
                 right_xml_lanes.append((
                     next_r_id,
                     "shoulder",
-                    curb_gutter_buffer_width,
-                    curb_gutter_buffer_width,
+                    rg0,
+                    rg1,
                     "none",
                     "white",
                     None,

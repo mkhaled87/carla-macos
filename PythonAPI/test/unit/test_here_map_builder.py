@@ -2407,6 +2407,92 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
                 f"Fire hydrant extrapolated past corridor end into junction at x={h.location[0]:.2f}",
             )
 
+    def test_tapered_turn_lane_preserves_sidewalk_and_complementary_shoulder(self):
+        """Regression for Leipziger Strasse road 398 -> 376 -> 375 (Bugs A & B):
+        When a corridor road's outer lane tapers open from a pinch right after a wide curbside
+        parking shoulder, it must keep its sidewalk and emit a complementary tapering shoulder."""
+        import xml.etree.ElementTree as ET
+        from Util.MapBuilder import osm_hdlm_xodr as hx
+
+        # Build minimal synthetic HERE HDLM OSM XML (3 sequential lane groups heading East):
+        # LG 100 (x=0..40m): lane 1 driving (3.5m) + lane 2 non_driving parking shoulder (4.0m)
+        # LG 200 (x=40..52m): lane 1 driving (3.5m) + lane 2 driving tapering open (0.05m -> 4.0m)
+        # LG 300 (x=52..80m): lane 1 driving (3.5m) + lane 2 driving (4.0m)
+        lat0, lon0 = 52.51, 13.39
+        m_per_lon = 111320.0 * math.cos(math.radians(lat0))
+        m_per_lat = 111280.0
+        nid = [1000]
+        nodes_xml = []
+
+        def _nd(x: float, y: float) -> int:
+            nid[0] += 1
+            la = lat0 + y / m_per_lat
+            lo = lon0 + x / m_per_lon
+            nodes_xml.append(f'  <node id="{nid[0]}" lat="{la:.8f}" lon="{lo:.8f}"/>')
+            return nid[0]
+
+        def _way(wid: int, pts: list[tuple[float, float]], tags: dict[str, str]) -> str:
+            nds = "".join(f'<nd ref="{_nd(x, y)}"/>' for x, y in pts)
+            tgs = "".join(f'<tag k="{k}" v="{v}"/>' for k, v in tags.items())
+            return f'  <way id="{wid}">{nds}{tgs}</way>'
+
+        ways_xml = [
+            # LG 100: x=0..40, ref at y=0, lane 1 at y=-1.75 (drv 3.5m), lane 2 at y=-5.5 (non_driving 4.0m)
+            _way(100, [(0, 0), (40, 0)], {"highway": "lane_group", "lane_group_id": "100"}),
+            _way(101, [(0, -1.75), (40, -1.75)], {"highway": "lane", "lane_group_id": "100", "lane:index": "1", "lane:type": "driving", "here:direction": "forward", "lane:successor": "201;202", "boundary:left": "1", "boundary:right": "2"}),
+            _way(102, [(0, -5.5), (40, -5.5)], {"highway": "lane", "lane_group_id": "100", "lane:index": "2", "lane:type": "non_driving", "boundary:left": "2", "boundary:right": "3"}),
+            _way(103, [(0, 0), (40, 0)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "1"}),
+            _way(104, [(0, -3.5), (40, -3.5)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "2"}),
+            _way(105, [(0, -7.5), (40, -7.5)], {"barrier": "lane_divider", "lane_group_id": "100", "boundary:index": "3"}),
+            # LG 200: x=40..52, lane 1 at y=-1.75 (3.5m), lane 2 tapers from y=-3.5 (w=0) to y=-5.5 (w=4.0m)
+            _way(200, [(40, 0), (52, 0)], {"highway": "lane_group", "lane_group_id": "200"}),
+            _way(201, [(40, -1.75), (52, -1.75)], {"highway": "lane", "lane_group_id": "200", "lane:index": "1", "lane:type": "driving", "here:direction": "forward", "lane:successor": "301", "boundary:left": "1", "boundary:right": "2"}),
+            _way(202, [(40, -3.5), (52, -5.5)], {"highway": "lane", "lane_group_id": "200", "lane:index": "2", "lane:type": "driving", "here:direction": "forward", "lane:successor": "302", "boundary:left": "2", "boundary:right": "3"}),
+            _way(203, [(40, 0), (52, 0)], {"barrier": "lane_divider", "lane_group_id": "200", "boundary:index": "1"}),
+            _way(204, [(40, -3.5), (52, -3.5)], {"barrier": "lane_divider", "lane_group_id": "200", "boundary:index": "2"}),
+            _way(205, [(40, -3.5), (52, -7.5)], {"barrier": "lane_divider", "lane_group_id": "200", "boundary:index": "3"}),
+            # LG 300: x=52..80, lane 1 (3.5m), lane 2 (4.0m)
+            _way(300, [(52, 0), (80, 0)], {"highway": "lane_group", "lane_group_id": "300"}),
+            _way(301, [(52, -1.75), (80, -1.75)], {"highway": "lane", "lane_group_id": "300", "lane:index": "1", "lane:type": "driving", "here:direction": "forward", "boundary:left": "1", "boundary:right": "2"}),
+            _way(302, [(52, -5.5), (80, -5.5)], {"highway": "lane", "lane_group_id": "300", "lane:index": "2", "lane:type": "driving", "here:direction": "forward", "boundary:left": "2", "boundary:right": "3"}),
+            _way(303, [(52, 0), (80, 0)], {"barrier": "lane_divider", "lane_group_id": "300", "boundary:index": "1"}),
+            _way(304, [(52, -3.5), (80, -3.5)], {"barrier": "lane_divider", "lane_group_id": "300", "boundary:index": "2"}),
+            _way(305, [(52, -7.5), (80, -7.5)], {"barrier": "lane_divider", "lane_group_id": "300", "boundary:index": "3"}),
+        ]
+        osm_str = (
+            '<?xml version="1.0" encoding="UTF-8"?><osm version="0.6">\n'
+            + "\n".join(nodes_xml)
+            + "\n"
+            + "\n".join(ways_xml)
+            + "\n</osm>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            osm_p = Path(tmp) / "taper_test.osm"
+            osm_p.write_text(osm_str, encoding="utf-8")
+            xodr_xml, _ = hx.convert_hdlm_osm_to_xodr(osm_p)
+
+        root = ET.fromstring(xodr_xml)
+        taper_roads = []
+        for r in root.findall("road"):
+            rlen = float(r.attrib["length"])
+            if 10.0 <= rlen <= 14.0:
+                taper_roads.append(r)
+        self.assertEqual(len(taper_roads), 1, "Expected exactly 1 tapered middle corridor road")
+        tr = taper_roads[0]
+        rlen = float(tr.attrib["length"])
+        right_lanes = tr.findall("lanes/laneSection/right/lane")
+        types = [ln.attrib["type"] for ln in right_lanes]
+        # Bug A: right sidewalk MUST NOT be suppressed on the tapered road!
+        self.assertIn("sidewalk", types, f"Tapered road lost its right sidewalk! lanes={types}")
+        # Bug B: complementary outer shoulder MUST taper from ~4.0 m down to ~0.38 m!
+        shoulders = [ln for ln in right_lanes if ln.attrib["type"] == "shoulder"]
+        self.assertEqual(len(shoulders), 1)
+        w = shoulders[0].find("width")
+        w_start = float(w.attrib["a"])
+        w_end = w_start + float(w.attrib.get("b", "0")) * rlen
+        self.assertGreater(w_start, 3.0, f"Expected complementary wide shoulder at pinched start, got {w_start:.2f}m")
+        self.assertLess(w_end, 0.8, f"Expected gutter-width shoulder at flared end, got {w_end:.2f}m")
+
 
 if __name__ == "__main__":
     unittest.main()
