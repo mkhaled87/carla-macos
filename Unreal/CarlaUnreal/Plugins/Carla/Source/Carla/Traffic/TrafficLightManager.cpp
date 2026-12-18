@@ -7,6 +7,7 @@
 #include "TrafficLightManager.h"
 #include "GeoTrafficSign.h"
 #include "Game/CarlaStatics.h"
+#include "Game/CarlaGameInstance.h"
 #include "Game/CarlaGameModeBase.h"
 #include "StopSignComponent.h"
 #include "YieldSignComponent.h"
@@ -334,6 +335,19 @@ void ATrafficLightManager::GenerateSignalsAndTrafficLights()
       AdjustSpawnedSignsHeight();
     }
 
+    if (UCarlaGameInstance *GameInstance = UCarlaStatics::GetGameInstance(GetWorld()))
+    {
+      if (GameInstance->HasActiveMapBundle() &&
+          GameInstance->GetActiveMapBundle().ShouldSuppressDefaultSignMeshes())
+      {
+        const FString &Region = GameInstance->GetActiveMapBundle().SignRegion;
+        HideSpawnedTrafficSignMeshes(FString::Printf(
+            TEXT("map bundle '%s' supplies regional traffic sign meshes (region=%s)"),
+            *GameInstance->GetActiveMapBundle().MapName,
+            Region.IsEmpty() ? TEXT("custom") : *Region));
+      }
+    }
+
     TrafficLightsGenerated = true;
   }
 }
@@ -533,6 +547,19 @@ void ATrafficLightManager::InitializeTrafficLights()
     UMapLogicParser::ApplyLaneIdsFromMapLogic(XODRPath, this);
   }
 
+  if (UCarlaGameInstance *GameInstance = UCarlaStatics::GetGameInstance(GetWorld()))
+  {
+    if (GameInstance->HasActiveMapBundle() &&
+        GameInstance->GetActiveMapBundle().ShouldSuppressDefaultSignMeshes())
+    {
+      const FString &Region = GameInstance->GetActiveMapBundle().SignRegion;
+      HideSpawnedTrafficSignMeshes(FString::Printf(
+          TEXT("map bundle '%s' supplies regional traffic sign meshes (region=%s)"),
+          *GameInstance->GetActiveMapBundle().MapName,
+          Region.IsEmpty() ? TEXT("custom") : *Region));
+    }
+  }
+
   if (GetWorld()->GetWorldPartition() != nullptr)
   {
     SetActorTickEnabled(true);
@@ -563,26 +590,9 @@ void ATrafficLightManager::OnLevelAddedToWorld(ULevel *Level, UWorld *World)
   }
 }
 
-void ATrafficLightManager::SuppressSpawnedSignsIfLevelHasPlacedSigns(ULevel *Level)
+void ATrafficLightManager::HideSpawnedTrafficSignMeshes(const FString &Reason)
 {
-  if (bSpawnedSignsSuppressed || Level == nullptr || SpawnedSigns.Num() == 0 ||
-      !CVarCarlaHideSpawnedSignsWhenPlaced.GetValueOnGameThread())
-  {
-    return;
-  }
-  AActor *PlacedSign = nullptr;
-  for (AActor *Actor : Level->Actors)
-  {
-    // Traffic lights are sign actors too, and are left out: this is about
-    // the plates.
-    if (IsValid(Actor) && Actor->IsA<ATrafficSignBase>() && !Actor->IsA<ATrafficLightBase>() &&
-        Actor->GetOwner() != this && !SpawnedSigns.Contains(Cast<ATrafficSignBase>(Actor)))
-    {
-      PlacedSign = Actor;
-      break;
-    }
-  }
-  if (PlacedSign == nullptr)
+  if (bSpawnedSignsSuppressed || SpawnedSigns.Num() == 0)
   {
     return;
   }
@@ -609,8 +619,35 @@ void ATrafficLightManager::SuppressSpawnedSignsIfLevelHasPlacedSigns(ULevel *Lev
     ++Hidden;
   }
   UE_LOG(LogCarla, Log,
-      TEXT("Traffic signs: %s is placed in the level, hiding the %d signs spawned from the OpenDRIVE"),
-      *PlacedSign->GetName(), Hidden);
+      TEXT("Traffic signs: %s, hiding %d default OpenDRIVE sign meshes (trigger logic preserved)"),
+      *Reason, Hidden);
+}
+
+void ATrafficLightManager::SuppressSpawnedSignsIfLevelHasPlacedSigns(ULevel *Level)
+{
+  if (bSpawnedSignsSuppressed || Level == nullptr || SpawnedSigns.Num() == 0 ||
+      !CVarCarlaHideSpawnedSignsWhenPlaced.GetValueOnGameThread())
+  {
+    return;
+  }
+  AActor *PlacedSign = nullptr;
+  for (AActor *Actor : Level->Actors)
+  {
+    // Traffic lights are sign actors too, and are left out: this is about
+    // the plates.
+    if (IsValid(Actor) && Actor->IsA<ATrafficSignBase>() && !Actor->IsA<ATrafficLightBase>() &&
+        Actor->GetOwner() != this && !SpawnedSigns.Contains(Cast<ATrafficSignBase>(Actor)))
+    {
+      PlacedSign = Actor;
+      break;
+    }
+  }
+  if (PlacedSign == nullptr)
+  {
+    return;
+  }
+  HideSpawnedTrafficSignMeshes(FString::Printf(
+      TEXT("%s is placed in the level"), *PlacedSign->GetName()));
 }
 
 void ATrafficLightManager::AdoptModelConfigurationFrom(const ATrafficLightManager& Other)
@@ -1024,7 +1061,7 @@ void ATrafficLightManager::SpawnSignals()
       // plates. Convert and snap to the nearest available plate; fall back to the EU
       // model when no US plate resolves.
       TSubclassOf<AActor> SpeedModel = SpeedLimitModels[Signal->GetSubtype().c_str()];
-      if (Signal->GetCountry() == "US" && SpeedLimitModels_US.Num() > 0)
+      if ((Signal->GetCountry() == "US" || Signal->GetCountry() == "USA") && SpeedLimitModels_US.Num() > 0)
       {
         const float Kmh = FCString::Atof(*FString(Signal->GetSubtype().c_str()));
         const float Mph = Kmh / 1.60934f;
@@ -1072,7 +1109,9 @@ void ATrafficLightManager::SpawnSignals()
           TrafficSign->GetRootComponent(),
           FAttachmentTransformRules::KeepRelativeTransform);
       SignComponent->InitializeSign(GetMap().value());
-      SignComponent->SetSpeedLimit(Signal->GetValue());
+      const auto SpeedLimitKmh = Signal->GetSpeedLimitKmh();
+      SignComponent->SetSpeedLimit(
+          SpeedLimitKmh.has_value() ? static_cast<float>(*SpeedLimitKmh) : Signal->GetValue());
 
       auto ClosestWaypointToSignal =
           GetMap()->GetClosestWaypointOnRoad(CarlaTransform.location);

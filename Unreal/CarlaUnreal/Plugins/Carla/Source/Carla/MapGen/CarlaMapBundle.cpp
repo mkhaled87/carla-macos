@@ -37,10 +37,11 @@ static const TMap<FString, FString> GCarlaBundleMaterialCatalog = {
     {TEXT("road_worn"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B.MI_Road_Asphalt_B")},
     {TEXT("road_wet"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B.MI_Road_Asphalt_B")},
     {TEXT("road_rural"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Rural_A.MI_Road_Rural_A")},
-    {TEXT("sidewalk"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment")},
-    {TEXT("sidewalk_concrete"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment")},
+    {TEXT("sidewalk"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01")},
+    {TEXT("sidewalk_concrete"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01")},
     {TEXT("sidewalk_stone"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_02.MI_sidewalk_02")},
     {TEXT("sidewalk_tiles"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01")},
+    {TEXT("sidewalk_apartment"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment")},
     {TEXT("crosswalk"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B_LaneMarkingWhite.MI_Road_Asphalt_B_LaneMarkingWhite")},
     {TEXT("curb"), TEXT("/Game/Carla/Static/GenericMaterials/Gutters_Curbs/Curb/MI_CurbDirty01.MI_CurbDirty01")},
 
@@ -560,6 +561,17 @@ bool FCarlaMapBundle::LoadBundleFromDir(
     {
       OutBundle.NavFile = FString::Printf(TEXT("Nav/%s.bin"), *OutBundle.MapName);
     }
+  }
+
+  OutBundle.SignRegion.Empty();
+  if (JsonObj->HasTypedField<EJson::String>(TEXT("sign_region")))
+  {
+    OutBundle.SignRegion = JsonObj->GetStringField(TEXT("sign_region"));
+  }
+  OutBundle.bSuppressDefaultSignMeshes = false;
+  if (JsonObj->HasTypedField<EJson::Boolean>(TEXT("suppress_default_sign_meshes")))
+  {
+    OutBundle.bSuppressDefaultSignMeshes = JsonObj->GetBoolField(TEXT("suppress_default_sign_meshes"));
   }
 
   // OpenDrive parameters

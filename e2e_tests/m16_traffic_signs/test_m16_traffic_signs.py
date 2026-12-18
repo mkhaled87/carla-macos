@@ -51,6 +51,7 @@ from Util.MapBuilder.cmesh import read_cmesh_file
 from Util.MapBuilder.inspect_traffic_signs import inspect_traffic_signs
 from Util.MapBuilder.osm_traffic_signs import (
     TrafficSignItem,
+    apply_region_to_signs,
     audit_traffic_sign_metrics,
     extract_osm_traffic_signs,
     generate_traffic_sign_obstacle_geometry,
@@ -59,9 +60,14 @@ from Util.MapBuilder.osm_traffic_signs import (
     inject_traffic_signs_into_opendrive,
     is_colliding_with_cycleways,
     is_point_inside_polygon,
+    kmh_to_mph_plate_value,
     parse_maxspeed_value,
     save_traffic_signs_manifest,
     synthesize_procedural_traffic_signs,
+)
+from Util.MapBuilder.region_resolver import (
+    resolve_region_from_lat_lon,
+    resolve_sign_region,
 )
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -277,15 +283,27 @@ class TestMilestone16TrafficSigns(unittest.TestCase):
         self.assertEqual(sig.get("id"), "7001")
         self.assertEqual(sig.get("s"), "25.00")
         self.assertEqual(sig.get("t"), "-4.15")  # Curb-aligned offset outside driving lane
-        self.assertEqual(sig.get("country"), "Germany")
+        self.assertEqual(sig.get("country"), "DE")
         self.assertEqual(sig.get("type"), "274")
         self.assertEqual(sig.get("subtype"), "50")
         self.assertEqual(sig.get("value"), "50")
+        self.assertEqual(sig.get("unit"), "km/h")
 
         validity = sig.find("validity")
         self.assertIsNotNone(validity)
         self.assertEqual(validity.get("fromLane"), "-1")
         self.assertEqual(validity.get("toLane"), "-1")
+
+        # Also verify US MUTCD mph conversion keeps km/h subtype vocabulary for CARLA matching
+        updated_us = inject_traffic_signs_into_opendrive(
+            sample_xodr, [sign], country="US", speed_unit="mph", sign_region="mutcd"
+        )
+        sig_us = ET.fromstring(updated_us).find(".//signal")
+        self.assertIsNotNone(sig_us)
+        self.assertEqual(sig_us.get("country"), "US")
+        self.assertEqual(sig_us.get("subtype"), "50")
+        self.assertEqual(sig_us.get("value"), "30")
+        self.assertEqual(sig_us.get("unit"), "mph")
 
     def test_06_navmesh_obstacle_geometry(self) -> None:
         """DoD 16.6: Verify NavMesh obstacle cylinders generated for standing signposts."""
@@ -352,12 +370,18 @@ class TestMilestone16TrafficSigns(unittest.TestCase):
             self.assertEqual(ret, 0, "carla-map build failed")
             self.assertTrue(bundle_out.is_file(), "Bundle archive was not created")
 
-            # Verify bundle structure
+            # Verify bundle structure and regional manifest fields
             with tarfile.open(bundle_out, "r:gz") as tar:
                 names = tar.getnames()
                 self.assertTrue(any("osm_traffic_signs.cmesh" in n for n in names), "Missing osm_traffic_signs.cmesh")
                 self.assertTrue(any("traffic_signs_atlas.png" in n for n in names), "Missing traffic_signs_atlas.png")
                 self.assertTrue(any("traffic_signs.json" in n for n in names), "Missing traffic_signs.json")
+                manifest_member = next(n for n in names if n.endswith("carla-map.json"))
+                manifest_data = json.loads(tar.extractfile(manifest_member).read().decode("utf-8"))
+                self.assertEqual(manifest_data.get("sign_region"), "vienna")
+                self.assertEqual(manifest_data.get("sign_country"), "DE")
+                self.assertEqual(manifest_data.get("sign_speed_unit"), "km/h")
+                self.assertTrue(manifest_data.get("suppress_default_sign_meshes"))
 
             # Run inspect
             inspect_args = argparse.Namespace(target=str(bundle_out))
@@ -436,6 +460,84 @@ class TestMilestone16TrafficSigns(unittest.TestCase):
         landmarks = world.get_map().get_all_landmarks()
         self.assertIsNotNone(landmarks)
         print(f"[live-carla] Successfully verified {len(landmarks)} OpenDRIVE landmarks in live CARLA world.")
+
+    def test_11_regional_resolver_atlases_and_shapes(self) -> None:
+        """Verify geographic sign-region resolution, all 5 regional atlases, plate shapes, and full sign meshes."""
+        # 1. Geographic auto-resolution across major regions
+        cases = [
+            ((52.52, 13.40), "vienna", "DE", "km/h"),   # Berlin
+            ((48.14, 11.58), "vienna", "DE", "km/h"),   # Munich
+            ((37.77, -122.42), "mutcd", "US", "mph"),   # San Francisco
+            ((40.71, -74.00), "mutcd", "US", "mph"),    # New York
+            ((43.65, -79.38), "mutcd", "CA", "km/h"),   # Toronto
+            ((-33.87, 151.21), "mutcd", "AU", "km/h"),  # Sydney
+            ((51.51, -0.13), "uk", "GB", "mph"),        # London
+            ((53.35, -6.26), "vienna", "IE", "km/h"),   # Dublin
+            ((39.90, 116.40), "gb", "CN", "km/h"),      # Beijing
+            ((35.68, 139.77), "jp", "JP", "km/h"),      # Tokyo
+        ]
+        for (lat, lon), exp_style, exp_country, exp_unit in cases:
+            spec = resolve_region_from_lat_lon(lat, lon)
+            self.assertEqual(spec.style, exp_style, f"lat/lon=({lat},{lon})")
+            self.assertEqual(spec.country, exp_country, f"lat/lon=({lat},{lon})")
+            self.assertEqual(spec.speed_unit, exp_unit, f"lat/lon=({lat},{lon})")
+
+        # Explicit overrides take priority over coordinates
+        ov = resolve_sign_region(requested="jp", lat=52.52, lon=13.40)
+        self.assertEqual((ov.style, ov.country, ov.speed_unit), ("jp", "JP", "km/h"))
+        self.assertEqual(kmh_to_mph_plate_value(50.0), 30)
+        self.assertEqual(kmh_to_mph_plate_value(100.0), 65)
+
+        # 2. Generate all 5 regional atlases and confirm all are distinct 1280x1280 RGB textures
+        from PIL import Image
+        import numpy as np
+
+        atlas_arrays = {}
+        with tempfile.TemporaryDirectory(prefix="carla_m16_regions_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            for reg in ("vienna", "mutcd", "gb", "uk", "jp"):
+                out_png = tmp_dir / f"atlas_{reg}.png"
+                generate_traffic_signs_texture_atlas(out_png, sign_region=reg)
+                self.assertTrue(out_png.is_file(), f"Missing atlas for {reg}")
+                img = Image.open(out_png)
+                self.assertEqual(img.size, (1280, 1280))
+                atlas_arrays[reg] = np.asarray(img)
+
+        regions = list(atlas_arrays.keys())
+        for i in range(len(regions)):
+            for j in range(i + 1, len(regions)):
+                diff = float(np.mean(np.abs(
+                    atlas_arrays[regions[i]].astype(np.float32)
+                    - atlas_arrays[regions[j]].astype(np.float32)
+                )))
+                self.assertGreater(diff, 1.0, f"Atlases {regions[i]} and {regions[j]} should be visually distinct")
+
+        # 3. Verify region-specific plate shapes & non-skipped Stop/Yield/Speed mesh generation
+        for reg, exp_speed_shape, exp_stop_shape, exp_warn_shape in [
+            ("vienna", "circle", "octagon", "triangle_up"),
+            ("mutcd", "rect_vertical", "octagon", "diamond"),
+            ("jp", "circle", "triangle_down", "diamond"),
+            ("uk", "circle", "octagon", "triangle_up"),
+            ("gb", "circle", "octagon", "triangle_up"),
+        ]:
+            sample = [
+                TrafficSignItem("s1", "speed_limit", "50", "274-50", (0.0, 0.0, 0.0), value=50.0),
+                TrafficSignItem("s2", "stop", "stop", "206", (10.0, 0.0, 0.0)),
+                TrafficSignItem("s3", "yield", "yield", "205", (20.0, 0.0, 0.0)),
+                TrafficSignItem("s4", "warning", "pedestrian", "133", (30.0, 0.0, 0.0)),
+            ]
+            apply_region_to_signs(sample, sign_region=reg)
+            self.assertEqual(sample[0].plate_shape, exp_speed_shape, reg)
+            self.assertEqual(sample[1].plate_shape, exp_stop_shape, reg)
+            self.assertEqual(sample[3].plate_shape, exp_warn_shape, reg)
+
+            mesh = generate_traffic_signs_mesh(sample, skip_native_xodr_signs=False)
+            self.assertGreaterEqual(len(mesh["vertices"]), 280, f"All 4 signs should produce mesh for {reg}")
+            self.assertGreaterEqual(len(mesh["triangles"]), 360, f"All 4 signs should produce triangles for {reg}")
+            # Confirm Stop, Yield, and Speed Limit individually emit geometry when skip_native_xodr_signs=False
+            for s_one in sample:
+                m_one = generate_traffic_signs_mesh([s_one], skip_native_xodr_signs=False)
+                self.assertGreater(len(m_one["vertices"]), 40, f"{reg}:{s_one.sign_type} should emit geometry")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Milestone 16 E2E Test Suite")

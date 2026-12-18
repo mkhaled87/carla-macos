@@ -61,12 +61,15 @@ struct CARLA_API FCarlaMapBundle
   FString BundleDir;
   FString XodrFile;
   FString NavFile;
+  FString SignRegion;
+  bool bSuppressDefaultSignMeshes = false;
   carla::rpc::OpendriveGenerationParameters GenerationParams;
   TArray<FCarlaMapLayer> Layers;
   TArray<FCarlaMapPlacement> Placements;
   TArray<FTransform> CustomSpawnPoints;
 
   bool IsValid() const { return !MapName.IsEmpty() && !BundleDir.IsEmpty(); }
+  bool ShouldSuppressDefaultSignMeshes() const { return bSuppressDefaultSignMeshes; }
 
   /// Discovers all available .carlamap bundles in project Maps/, Saved/Maps/,
   /// -carla-maps= command line and CARLA_MAPS_PATH environment variable.

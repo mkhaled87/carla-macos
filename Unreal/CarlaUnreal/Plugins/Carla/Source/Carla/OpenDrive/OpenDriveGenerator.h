@@ -224,10 +224,10 @@ protected:
   TSoftObjectPtr<UMaterialInterface> RoadMaterial = TSoftObjectPtr<UMaterialInterface>(
       FSoftObjectPath(TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_A.MI_Road_Asphalt_A")));
 
-  /// Material applied to sidewalk mesh sections.
+  /// Material applied to sidewalk mesh sections (Town10HD world-aligned concrete tiles).
   UPROPERTY(Category = "Materials", EditAnywhere)
   TSoftObjectPtr<UMaterialInterface> SidewalkMaterial = TSoftObjectPtr<UMaterialInterface>(
-      FSoftObjectPath(TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment")));
+      FSoftObjectPath(TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01")));
 
   /// Material applied to the ground plane (see GenerateGroundPlane). Picked
   /// from Content/Carla/Static/GenericMaterials/Ground -- a plain

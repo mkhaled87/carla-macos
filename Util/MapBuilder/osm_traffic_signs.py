@@ -194,10 +194,20 @@ ATLAS_CELLS: dict[str, tuple[int, int]] = {
 }
 
 _SUPPORTED_SPEED_PLATES: tuple[int, ...] = (5, 10, 20, 30, 50, 60, 80, 100)
+_KMH_TO_MPH_PLATE: dict[int, int] = {
+    5: 5,
+    10: 10,
+    20: 15,
+    30: 20,
+    50: 30,
+    60: 40,
+    80: 50,
+    100: 65,
+}
 
 
 def nearest_speed_plate_value(speed_kmh: float) -> int:
-    """Snaps a numeric speed limit (km/h) to the closest supported StVO 274 plate."""
+    """Snaps a numeric speed limit (km/h) to the closest supported speed-limit plate slot."""
     if speed_kmh <= 7.5:
         return 5
     if speed_kmh <= 15.0:
@@ -213,6 +223,85 @@ def nearest_speed_plate_value(speed_kmh: float) -> int:
     if speed_kmh <= 90.0:
         return 80
     return 100
+
+
+def kmh_to_mph_plate_value(speed_kmh: float) -> int:
+    """Maps a road speed limit in km/h to the matching imperial mph plate value."""
+    return _KMH_TO_MPH_PLATE.get(nearest_speed_plate_value(speed_kmh), 30)
+
+
+def apply_region_to_signs(
+    traffic_signs: Sequence[TrafficSignItem],
+    sign_region: str = "vienna",
+) -> None:
+    """
+    Adapts each TrafficSignItem's 3D plate shape and physical dimensions in place
+    to match the target regional road-sign convention (`vienna`, `mutcd`, `gb`, `uk`, `jp`).
+    """
+    style = (sign_region or "vienna").strip().lower()
+    for sign in traffic_signs:
+        code = str(sign.stvo_code)
+        if style == "mutcd":
+            if code.startswith("274-") or code in ("278", "zone30", "208"):
+                sign.plate_shape = "rect_vertical"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.75
+            elif code == "206":
+                sign.plate_shape = "octagon"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+            elif code == "205":
+                sign.plate_shape = "triangle_down"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+            elif code in ("306", "350", "101", "133", "136", "138", "120", "151", "103"):
+                sign.plate_shape = "diamond"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+        elif style == "jp":
+            if code.startswith("274-") or code in ("278", "208"):
+                sign.plate_shape = "circle"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.60
+            elif code in ("206", "205"):
+                # Japan's iconic STOP (止まれ) and Yield are inverted triangles
+                sign.plate_shape = "triangle_down"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+            elif code in ("101", "133", "136", "138", "120", "151", "103", "306"):
+                sign.plate_shape = "diamond"
+                sign.plate_width = 0.70
+                sign.plate_height = 0.70
+            elif code in ("350", "zone30"):
+                sign.plate_shape = "square"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.60
+        else:
+            # vienna, gb, uk: standard Vienna-family shapes
+            if code.startswith("274-") or code in ("278", "208"):
+                sign.plate_shape = "circle"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.60
+            elif code == "206":
+                sign.plate_shape = "octagon"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+            elif code == "205":
+                sign.plate_shape = "triangle_down"
+                sign.plate_width = 0.75
+                sign.plate_height = 0.75
+            elif code == "306":
+                sign.plate_shape = "diamond"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.60
+            elif code in ("350", "zone30"):
+                sign.plate_shape = "square"
+                sign.plate_width = 0.60
+                sign.plate_height = 0.60
+            else:
+                sign.plate_shape = "triangle_up"
+                sign.plate_width = 0.70
+                sign.plate_height = 0.70
 
 
 def parse_road_speed_limits_from_xodr(xodr_xml: str | None) -> dict[int, float]:
@@ -267,14 +356,52 @@ def _get_truetype_font(size: int, bold: bool = True) -> Any:
     return ImageFont.load_default()
 
 
-def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
+def _get_cjk_font(size: int) -> Any | None:
+    """Finds a system CJK font for Chinese (GB) and Japanese (JP) sign glyphs, or None."""
+    candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return None
+
+
+def generate_traffic_signs_texture_atlas(
+    output_path: Path,
+    sign_region: str = "vienna",
+    speed_unit: str | None = None,
+) -> Path:
     """
     Renders a crisp 1280x1280 (5x5 grid, 256x256/cell) texture atlas containing
-    authentic German StVO vector graphics with exact 1:1 UV-calibrated geometry
+    authentic regional traffic sign graphics with exact 1:1 UV-calibrated geometry
     and RAL metal backing materials.
+
+    Supported `sign_region` styles:
+      - `"vienna"` : European / German StVO (red-ring circles, red-border white triangles, km/h)
+      - `"mutcd"`  : US / CA / AU MUTCD (white vertical SPEED LIMIT rectangles, yellow warning diamonds)
+      - `"gb"`     : China GB 5768 (red-ring circles, yellow-filled black-border warning triangles, 停/让)
+      - `"uk"`     : UK TSRGD (red-ring mph circles, GIVE WAY triangle, red-border white triangles)
+      - `"jp"`     : Japan (red-ring blue-digit circles, red inverted 止まれ STOP triangle, yellow diamonds)
     """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    style = (sign_region or "vienna").strip().lower()
+    if style not in ("vienna", "mutcd", "gb", "uk", "jp"):
+        style = "vienna"
+    if speed_unit is None:
+        speed_unit = "mph" if style in ("mutcd", "uk") else "km/h"
+    use_mph = speed_unit.strip().lower() == "mph"
 
     cell_size = 256
     atlas_px = cell_size * ATLAS_GRID_SIZE
@@ -285,32 +412,91 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
     WHITE = (248, 248, 248, 255)
     BLACK = (18, 18, 18, 255)
     BLUE = (18, 86, 168, 255)
+    JP_BLUE = (14, 72, 168, 255)
     YELLOW = (245, 205, 25, 255)
+    MUTCD_YELLOW = (246, 196, 14, 255)
 
     font_1digit = _get_truetype_font(124, bold=True)
     font_2digit = _get_truetype_font(104, bold=True)
     font_3digit = _get_truetype_font(76, bold=True)
+    font_mutcd_hdr = _get_truetype_font(34, bold=True)
+    font_mutcd_num2 = _get_truetype_font(94, bold=True)
+    font_mutcd_num3 = _get_truetype_font(72, bold=True)
     font_stop = _get_truetype_font(66, bold=True)
+    font_yield = _get_truetype_font(34, bold=True)
+    font_giveway = _get_truetype_font(26, bold=True)
     font_bang = _get_truetype_font(108, bold=True)
+    font_cjk_big = _get_cjk_font(112)
+    font_cjk_med = _get_cjk_font(64)
+    font_cjk_jp_stop = _get_cjk_font(42)
 
     def _cell_origin(col: int, row: int) -> tuple[int, int]:
         return col * cell_size, row * cell_size
 
-    def _draw_speed_circle(col: int, row: int, number_str: str) -> None:
+    def _draw_speed_plate(col: int, row: int, kmh_val: int) -> None:
+        display_val = _KMH_TO_MPH_PLATE.get(kmh_val, kmh_val) if use_mph else kmh_val
+        number_str = str(display_val)
         x0, y0 = _cell_origin(col, row)
         cx, cy = x0 + 128, y0 + 128
-        # Fill cell background red so mipmap sampling at circle rim never bleeds white
+
+        if style == "mutcd":
+            # MUTCD vertical white rectangular plate calibrated to rect_vertical UVs [32..224, 16..240]
+            draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+            draw.rounded_rectangle(
+                [x0 + 36, y0 + 20, x0 + 220, y0 + 236],
+                radius=14,
+                fill=WHITE,
+                outline=BLACK,
+                width=7,
+            )
+            if use_mph:
+                draw.text((cx, y0 + 52), "SPEED", fill=BLACK, anchor="mm", font=font_mutcd_hdr)
+                draw.text((cx, y0 + 88), "LIMIT", fill=BLACK, anchor="mm", font=font_mutcd_hdr)
+            else:
+                draw.text((cx, y0 + 58), "MAX", fill=BLACK, anchor="mm", font=_get_truetype_font(40, bold=True))
+                draw.text((cx, y0 + 92), "km/h", fill=BLACK, anchor="mm", font=_get_truetype_font(24, bold=True))
+            fnt = font_mutcd_num3 if len(number_str) >= 3 else font_mutcd_num2
+            draw.text((cx, y0 + 168), number_str, fill=BLACK, anchor="mm", font=fnt)
+            return
+
+        # Circular speed plate (Vienna / GB / UK / JP)
         draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
         r_outer = 116
         r_inner = 86
         draw.ellipse([cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer], fill=RED)
         draw.ellipse([cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner], fill=WHITE)
         fnt = font_1digit if len(number_str) == 1 else (font_2digit if len(number_str) == 2 else font_3digit)
-        draw.text((cx, cy), number_str, fill=BLACK, anchor="mm", font=fnt)
+        num_color = JP_BLUE if style == "jp" else BLACK
+        draw.text((cx, cy), number_str, fill=num_color, anchor="mm", font=fnt)
 
-    def _draw_warn_tri_base(col: int, row: int) -> tuple[int, int]:
-        """Draws an upright StVO warning triangle with exact UV corners (128,32)-(236,224)-(20,224)."""
+    def _draw_warn_base(col: int, row: int) -> tuple[int, int]:
+        """Draws the regional warning background (triangle or diamond) and returns pictogram center."""
         x0, y0 = _cell_origin(col, row)
+        cx, cy = x0 + 128, y0 + 128
+        if style in ("mutcd", "jp"):
+            # Yellow diamond calibrated to diamond UVs (128,16)-(240,128)-(128,240)-(16,128)
+            draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=MUTCD_YELLOW)
+            draw.polygon(
+                [(cx, y0 + 16), (x0 + 240, cy), (cx, y0 + 240), (x0 + 16, cy)],
+                fill=MUTCD_YELLOW,
+                outline=BLACK,
+                width=5,
+            )
+            draw.polygon(
+                [(cx, y0 + 28), (x0 + 228, cy), (cx, y0 + 228), (x0 + 28, cy)],
+                outline=BLACK,
+                width=5,
+            )
+            return cx, cy
+        if style == "gb":
+            # China GB 5768: yellow upright triangle with black border
+            draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=BLACK)
+            outer = [(x0 + 128, y0 + 32), (x0 + 236, y0 + 224), (x0 + 20, y0 + 224)]
+            inner = [(x0 + 128, y0 + 62), (x0 + 216, y0 + 210), (x0 + 40, y0 + 210)]
+            draw.polygon(outer, fill=BLACK)
+            draw.polygon(inner, fill=MUTCD_YELLOW)
+            return x0 + 128, y0 + 158
+        # Vienna / UK: upright red-border white triangle (UV corners (128,32)-(236,224)-(20,224))
         draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
         outer = [(x0 + 128, y0 + 32), (x0 + 236, y0 + 224), (x0 + 20, y0 + 224)]
         inner = [(x0 + 128, y0 + 78), (x0 + 204, y0 + 204), (x0 + 52, y0 + 204)]
@@ -318,108 +504,170 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
         draw.polygon(inner, fill=WHITE)
         return x0 + 128, y0 + 158  # Visual centroid of inner white triangle
 
-    # Row 0: Speed limits 5, 10, 20, 30, 50
-    _draw_speed_circle(0, 0, "5")
-    _draw_speed_circle(1, 0, "10")
-    _draw_speed_circle(2, 0, "20")
-    _draw_speed_circle(3, 0, "30")
-    _draw_speed_circle(4, 0, "50")
+    # Row 0: Speed limits 5, 10, 20, 30, 50 km/h (or mph equivalents)
+    _draw_speed_plate(0, 0, 5)
+    _draw_speed_plate(1, 0, 10)
+    _draw_speed_plate(2, 0, 20)
+    _draw_speed_plate(3, 0, 30)
+    _draw_speed_plate(4, 0, 50)
 
-    # Row 1: Speed limits 60, 80, 100
-    _draw_speed_circle(0, 1, "60")
-    _draw_speed_circle(1, 1, "80")
-    _draw_speed_circle(2, 1, "100")
+    # Row 1: Speed limits 60, 80, 100 km/h (or mph equivalents)
+    _draw_speed_plate(0, 1, 60)
+    _draw_speed_plate(1, 1, 80)
+    _draw_speed_plate(2, 1, 100)
 
-    # Cell (3, 1): StVO 206 STOP (octagon)
+    # Cell (3, 1): STOP (octagon for Vienna/MUTCD/GB/UK; inverted red triangle for JP)
     x0, y0 = _cell_origin(3, 1)
     cx, cy = x0 + 128, y0 + 128
     draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
-    r_stop = 118
-    pts_stop = [
-        (cx + r_stop * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
-         cy + r_stop * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
-        for i in range(8)
-    ]
-    pts_stop_in = [
-        (cx + (r_stop - 10) * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
-         cy + (r_stop - 10) * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
-        for i in range(8)
-    ]
-    draw.polygon(pts_stop, fill=RED)
-    draw.polygon(pts_stop_in, outline=WHITE, width=6)
-    draw.text((cx, cy), "STOP", fill=WHITE, anchor="mm", font=font_stop)
+    if style == "jp":
+        pts_tri = [(x0 + 20, y0 + 32), (x0 + 236, y0 + 32), (x0 + 128, y0 + 224)]
+        pts_tri_in = [(x0 + 38, y0 + 44), (x0 + 218, y0 + 44), (x0 + 128, y0 + 204)]
+        draw.polygon(pts_tri, fill=RED)
+        draw.polygon(pts_tri_in, outline=WHITE, width=6)
+        if font_cjk_jp_stop is not None:
+            draw.text((cx, y0 + 82), "止まれ", fill=WHITE, anchor="mm", font=font_cjk_jp_stop)
+            draw.text((cx, y0 + 132), "STOP", fill=WHITE, anchor="mm", font=_get_truetype_font(30, bold=True))
+        else:
+            draw.text((cx, y0 + 96), "STOP", fill=WHITE, anchor="mm", font=_get_truetype_font(44, bold=True))
+    else:
+        r_stop = 118
+        pts_stop = [
+            (cx + r_stop * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
+             cy + r_stop * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
+            for i in range(8)
+        ]
+        pts_stop_in = [
+            (cx + (r_stop - 10) * math.cos(math.pi / 8.0 + i * math.pi / 4.0),
+             cy + (r_stop - 10) * math.sin(math.pi / 8.0 + i * math.pi / 4.0))
+            for i in range(8)
+        ]
+        draw.polygon(pts_stop, fill=RED)
+        draw.polygon(pts_stop_in, outline=WHITE, width=6)
+        if style == "gb" and font_cjk_big is not None:
+            draw.text((cx, cy), "停", fill=WHITE, anchor="mm", font=font_cjk_big)
+        else:
+            draw.text((cx, cy), "STOP", fill=WHITE, anchor="mm", font=font_stop)
 
-    # Cell (4, 1): StVO 205 Yield / Give Way (exact UV corners (20,32)-(236,32)-(128,224))
+    # Cell (4, 1): Yield / Give Way (UV corners (20,32)-(236,32)-(128,224))
     x0, y0 = _cell_origin(4, 1)
+    cx = x0 + 128
     draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
     pts_yield = [(x0 + 20, y0 + 32), (x0 + 236, y0 + 32), (x0 + 128, y0 + 224)]
     pts_yield_in = [(x0 + 56, y0 + 56), (x0 + 200, y0 + 56), (x0 + 128, y0 + 180)]
     draw.polygon(pts_yield, fill=RED)
     draw.polygon(pts_yield_in, fill=WHITE)
+    if style == "mutcd":
+        draw.text((cx, y0 + 92), "YIELD", fill=RED, anchor="mm", font=font_yield)
+    elif style == "uk":
+        draw.text((cx, y0 + 82), "GIVE", fill=BLACK, anchor="mm", font=font_giveway)
+        draw.text((cx, y0 + 114), "WAY", fill=BLACK, anchor="mm", font=font_giveway)
+    elif style == "gb" and font_cjk_med is not None:
+        draw.text((cx, y0 + 102), "让", fill=BLACK, anchor="mm", font=font_cjk_med)
+    elif style == "jp" and font_cjk_jp_stop is not None:
+        draw.text((cx, y0 + 96), "徐行", fill=RED, anchor="mm", font=font_cjk_jp_stop)
 
-    # Cell (0, 2): StVO 306 Priority Road (yellow diamond, corners at 16/240)
+    # Cell (0, 2): Priority Road (Vienna yellow diamond; MUTCD/JP yellow diamond arrow)
     x0, y0 = _cell_origin(0, 2)
     cx, cy = x0 + 128, y0 + 128
-    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
-    draw.polygon([(cx, y0 + 16), (x0 + 240, cy), (cx, y0 + 240), (x0 + 16, cy)], fill=WHITE, outline=BLACK, width=4)
-    draw.polygon([(cx, y0 + 52), (x0 + 204, cy), (cx, y0 + 204), (x0 + 52, cy)], fill=YELLOW, outline=BLACK, width=3)
+    if style in ("mutcd", "jp"):
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=MUTCD_YELLOW)
+        draw.polygon([(cx, y0 + 16), (x0 + 240, cy), (cx, y0 + 240), (x0 + 16, cy)], fill=MUTCD_YELLOW, outline=BLACK, width=5)
+        draw.polygon([(cx, y0 + 28), (x0 + 228, cy), (cx, y0 + 228), (x0 + 28, cy)], outline=BLACK, width=5)
+        # Side-road / priority-through crossroads symbol
+        draw.rectangle([cx - 12, y0 + 64, cx + 12, y0 + 196], fill=BLACK)
+        draw.rectangle([x0 + 74, cy - 8, x0 + 182, cy + 8], fill=BLACK)
+    else:
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.polygon([(cx, y0 + 16), (x0 + 240, cy), (cx, y0 + 240), (x0 + 16, cy)], fill=WHITE, outline=BLACK, width=4)
+        draw.polygon([(cx, y0 + 52), (x0 + 204, cy), (cx, y0 + 204), (x0 + 52, cy)], fill=YELLOW, outline=BLACK, width=3)
 
-    # Cell (1, 2): StVO 350 Pedestrian Crossing (blue square + white triangle + walker & zebra)
+    # Cell (1, 2): Pedestrian Crossing (Vienna/GB/UK/JP blue square; MUTCD yellow diamond W11-2)
     x0, y0 = _cell_origin(1, 2)
-    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=BLUE)
-    draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=BLUE, outline=WHITE, width=6)
-    draw.polygon([(x0 + 128, y0 + 42), (x0 + 216, y0 + 208), (x0 + 40, y0 + 208)], fill=WHITE)
-    # Zebra bars at bottom of white triangle
-    for bx in (x0 + 68, x0 + 96, x0 + 124, x0 + 152, x0 + 180):
-        draw.rectangle([bx - 7, y0 + 182, bx + 7, y0 + 200], fill=BLACK)
-    # Walking pedestrian silhouette
-    px_c, py_c = x0 + 128, y0 + 132
-    draw.ellipse([px_c - 10, py_c - 44, px_c + 10, py_c - 24], fill=BLACK)
-    draw.line([(px_c, py_c - 24), (px_c, py_c + 14)], fill=BLACK, width=10)
-    draw.line([(px_c, py_c - 16), (px_c - 20, py_c + 4)], fill=BLACK, width=7)
-    draw.line([(px_c, py_c - 16), (px_c + 20, py_c - 2)], fill=BLACK, width=7)
-    draw.line([(px_c, py_c + 14), (px_c - 18, py_c + 44)], fill=BLACK, width=9)
-    draw.line([(px_c, py_c + 14), (px_c + 18, py_c + 44)], fill=BLACK, width=9)
+    if style == "mutcd":
+        px_c, py_c = _draw_warn_base(1, 2)
+        draw.ellipse([px_c - 11, py_c - 54, px_c + 11, py_c - 32], fill=BLACK)
+        draw.line([(px_c, py_c - 32), (px_c, py_c + 14)], fill=BLACK, width=12)
+        draw.line([(px_c, py_c - 22), (px_c - 24, py_c + 2)], fill=BLACK, width=9)
+        draw.line([(px_c, py_c - 22), (px_c + 24, py_c - 4)], fill=BLACK, width=9)
+        draw.line([(px_c, py_c + 14), (px_c - 22, py_c + 52)], fill=BLACK, width=11)
+        draw.line([(px_c, py_c + 14), (px_c + 22, py_c + 52)], fill=BLACK, width=11)
+    else:
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=BLUE)
+        draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=BLUE, outline=WHITE, width=6)
+        draw.polygon([(x0 + 128, y0 + 42), (x0 + 216, y0 + 208), (x0 + 40, y0 + 208)], fill=WHITE)
+        for bx in (x0 + 68, x0 + 96, x0 + 124, x0 + 152, x0 + 180):
+            draw.rectangle([bx - 7, y0 + 182, bx + 7, y0 + 200], fill=BLACK)
+        px_c, py_c = x0 + 128, y0 + 132
+        draw.ellipse([px_c - 10, py_c - 44, px_c + 10, py_c - 24], fill=BLACK)
+        draw.line([(px_c, py_c - 24), (px_c, py_c + 14)], fill=BLACK, width=10)
+        draw.line([(px_c, py_c - 16), (px_c - 20, py_c + 4)], fill=BLACK, width=7)
+        draw.line([(px_c, py_c - 16), (px_c + 20, py_c - 2)], fill=BLACK, width=7)
+        draw.line([(px_c, py_c + 14), (px_c - 18, py_c + 44)], fill=BLACK, width=9)
+        draw.line([(px_c, py_c + 14), (px_c + 18, py_c + 44)], fill=BLACK, width=9)
 
-    # Cell (2, 2): StVO 208 Yield to Oncoming Traffic (red circle, black up arrow on right, red down arrow on left)
+    # Cell (2, 2): Yield to Oncoming Traffic
     x0, y0 = _cell_origin(2, 2)
     cx, cy = x0 + 128, y0 + 128
-    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
-    draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=RED)
-    draw.ellipse([cx - 86, cy - 86, cx + 86, cy + 86], fill=WHITE)
-    # Left arrow (red, pointing up = our direction must yield)
-    draw.rectangle([cx - 38, cy - 18, cx - 22, cy + 48], fill=RED)
-    draw.polygon([(cx - 30, cy - 52), (cx - 52, cy - 16), (cx - 8, cy - 16)], fill=RED)
-    # Right arrow (black, pointing down = oncoming has priority)
-    draw.rectangle([cx + 22, cy - 48, cx + 38, cy + 18], fill=BLACK)
-    draw.polygon([(cx + 30, cy + 52), (cx + 8, cy + 16), (cx + 52, cy + 16)], fill=BLACK)
+    if style == "mutcd":
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.rounded_rectangle([x0 + 36, y0 + 20, x0 + 220, y0 + 236], radius=14, fill=WHITE, outline=BLACK, width=7)
+        draw.text((cx, y0 + 66), "YIELD", fill=BLACK, anchor="mm", font=_get_truetype_font(34, bold=True))
+        draw.text((cx, y0 + 108), "TO", fill=BLACK, anchor="mm", font=_get_truetype_font(28, bold=True))
+        draw.text((cx, y0 + 150), "ONCOMING", fill=BLACK, anchor="mm", font=_get_truetype_font(24, bold=True))
+        draw.text((cx, y0 + 188), "TRAFFIC", fill=BLACK, anchor="mm", font=_get_truetype_font(26, bold=True))
+    else:
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=RED)
+        draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=RED)
+        draw.ellipse([cx - 86, cy - 86, cx + 86, cy + 86], fill=WHITE)
+        draw.rectangle([cx - 38, cy - 18, cx - 22, cy + 48], fill=RED)
+        draw.polygon([(cx - 30, cy - 52), (cx - 52, cy - 16), (cx - 8, cy - 16)], fill=RED)
+        draw.rectangle([cx + 22, cy - 48, cx + 38, cy + 18], fill=BLACK)
+        draw.polygon([(cx + 30, cy + 52), (cx + 8, cy + 16), (cx + 52, cy + 16)], fill=BLACK)
 
-    # Cell (3, 2): StVO 278 End of speed limit (cleanly clipped inside circle)
+    # Cell (3, 2): End of speed limit
     x0, y0 = _cell_origin(3, 2)
     cx, cy = x0 + 128, y0 + 128
-    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
-    draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=(165, 165, 165, 255))
-    draw.ellipse([cx - 104, cy - 104, cx + 104, cy + 104], fill=WHITE)
-    for off in (-22, -11, 0, 11, 22):
-        draw.line([(cx - 64 + off, cy + 64 + off), (cx + 64 + off, cy - 64 + off)], fill=BLACK, width=5)
+    if style == "mutcd":
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.rounded_rectangle([x0 + 36, y0 + 20, x0 + 220, y0 + 236], radius=14, fill=WHITE, outline=BLACK, width=7)
+        draw.text((cx, y0 + 74), "END", fill=BLACK, anchor="mm", font=_get_truetype_font(44, bold=True))
+        draw.text((cx, y0 + 132), "SPEED", fill=BLACK, anchor="mm", font=_get_truetype_font(34, bold=True))
+        draw.text((cx, y0 + 176), "ZONE", fill=BLACK, anchor="mm", font=_get_truetype_font(34, bold=True))
+    else:
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.ellipse([cx - 116, cy - 116, cx + 116, cy + 116], fill=(165, 165, 165, 255))
+        draw.ellipse([cx - 104, cy - 104, cx + 104, cy + 104], fill=WHITE)
+        for off in (-22, -11, 0, 11, 22):
+            draw.line([(cx - 64 + off, cy + 64 + off), (cx + 64 + off, cy - 64 + off)], fill=BLACK, width=5)
 
-    # Cell (4, 2): StVO 274.1 Zone 30 (square, cleanly contained)
+    # Cell (4, 2): Zone 30 (or Zone 20 mph)
     x0, y0 = _cell_origin(4, 2)
     cx = x0 + 128
-    draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
-    draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=WHITE, outline=BLACK, width=5)
-    draw.text((cx, y0 + 52), "ZONE", fill=BLACK, anchor="mm", font=_get_truetype_font(40, bold=True))
-    draw.ellipse([cx - 62, y0 + 86, cx + 62, y0 + 210], fill=RED)
-    draw.ellipse([cx - 46, y0 + 102, cx + 46, y0 + 194], fill=WHITE)
-    draw.text((cx, y0 + 148), "30", fill=BLACK, anchor="mm", font=_get_truetype_font(56, bold=True))
+    zone_val = "20" if use_mph else "30"
+    if style == "mutcd":
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.rounded_rectangle([x0 + 36, y0 + 20, x0 + 220, y0 + 236], radius=14, fill=WHITE, outline=BLACK, width=7)
+        draw.rectangle([x0 + 40, y0 + 24, x0 + 216, y0 + 76], fill=MUTCD_YELLOW)
+        draw.text((cx, y0 + 50), "ZONE", fill=BLACK, anchor="mm", font=_get_truetype_font(34, bold=True))
+        draw.text((cx, y0 + 104), "SPEED LIMIT", fill=BLACK, anchor="mm", font=_get_truetype_font(22, bold=True))
+        draw.text((cx, y0 + 174), zone_val, fill=BLACK, anchor="mm", font=font_mutcd_num2)
+    else:
+        draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=WHITE)
+        draw.rectangle([x0 + 18, y0 + 18, x0 + 238, y0 + 238], fill=WHITE, outline=BLACK, width=5)
+        draw.text((cx, y0 + 52), "ZONE", fill=BLACK, anchor="mm", font=_get_truetype_font(40, bold=True))
+        draw.ellipse([cx - 62, y0 + 86, cx + 62, y0 + 210], fill=RED)
+        draw.ellipse([cx - 46, y0 + 102, cx + 46, y0 + 194], fill=WHITE)
+        num_color = JP_BLUE if style == "jp" else BLACK
+        draw.text((cx, y0 + 148), zone_val, fill=num_color, anchor="mm", font=_get_truetype_font(56, bold=True))
 
-    # Row 3: Warning Triangles
-    # Cell (0, 3): StVO 101 Danger ('!')
-    cx, cy = _draw_warn_tri_base(0, 3)
+    # Row 3: Warning Signs (Triangles for Vienna/GB/UK, Yellow Diamonds for MUTCD/JP)
+    # Cell (0, 3): General Danger ('!')
+    cx, cy = _draw_warn_base(0, 3)
     draw.text((cx, cy - 2), "!", fill=BLACK, anchor="mm", font=font_bang)
 
-    # Cell (1, 3): StVO 133 Pedestrian Warning
-    cx, cy = _draw_warn_tri_base(1, 3)
+    # Cell (1, 3): Pedestrian Warning
+    cx, cy = _draw_warn_base(1, 3)
     draw.ellipse([cx - 9, cy - 42, cx + 9, cy - 24], fill=BLACK)
     draw.line([(cx, cy - 24), (cx, cy + 12)], fill=BLACK, width=9)
     draw.line([(cx, cy - 16), (cx - 18, cy + 2)], fill=BLACK, width=6)
@@ -427,16 +675,14 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
     draw.line([(cx, cy + 12), (cx - 16, cy + 40)], fill=BLACK, width=8)
     draw.line([(cx, cy + 12), (cx + 16, cy + 38)], fill=BLACK, width=8)
 
-    # Cell (2, 3): StVO 136 Children / School Zone (two running kids)
-    cx, cy = _draw_warn_tri_base(2, 3)
-    # Taller child (left)
+    # Cell (2, 3): Children / School Zone (two running kids)
+    cx, cy = _draw_warn_base(2, 3)
     draw.ellipse([cx - 26, cy - 36, cx - 10, cy - 20], fill=BLACK)
     draw.line([(cx - 18, cy - 20), (cx - 18, cy + 12)], fill=BLACK, width=8)
     draw.line([(cx - 18, cy - 12), (cx - 32, cy + 2)], fill=BLACK, width=5)
     draw.line([(cx - 18, cy - 12), (cx - 2, cy - 2)], fill=BLACK, width=5)
     draw.line([(cx - 18, cy + 12), (cx - 30, cy + 38)], fill=BLACK, width=7)
     draw.line([(cx - 18, cy + 12), (cx - 6, cy + 36)], fill=BLACK, width=7)
-    # Smaller child (right)
     draw.ellipse([cx + 10, cy - 24, cx + 24, cy - 10], fill=BLACK)
     draw.line([(cx + 17, cy - 10), (cx + 17, cy + 16)], fill=BLACK, width=7)
     draw.line([(cx + 17, cy - 4), (cx + 2, cy + 2)], fill=BLACK, width=5)
@@ -444,8 +690,8 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
     draw.line([(cx + 17, cy + 16), (cx + 7, cy + 38)], fill=BLACK, width=6)
     draw.line([(cx + 17, cy + 16), (cx + 27, cy + 36)], fill=BLACK, width=6)
 
-    # Cell (3, 3): StVO 138 Cyclist Warning
-    cx, cy = _draw_warn_tri_base(3, 3)
+    # Cell (3, 3): Cyclist Warning
+    cx, cy = _draw_warn_base(3, 3)
     draw.ellipse([cx - 42, cy + 10, cx - 14, cy + 38], outline=BLACK, width=5)
     draw.ellipse([cx + 14, cy + 10, cx + 42, cy + 38], outline=BLACK, width=5)
     draw.line([(cx - 28, cy + 24), (cx - 4, cy + 24)], fill=BLACK, width=5)
@@ -455,27 +701,25 @@ def generate_traffic_signs_texture_atlas(output_path: Path) -> Path:
     draw.line([(cx + 28, cy + 24), (cx + 18, cy - 8)], fill=BLACK, width=5)
     draw.ellipse([cx - 4, cy - 24, cx + 10, cy - 10], fill=BLACK)
 
-    # Cell (4, 3): StVO 120 Road Narrows (both sides converging)
-    cx, cy = _draw_warn_tri_base(4, 3)
+    # Cell (4, 3): Road Narrows
+    cx, cy = _draw_warn_base(4, 3)
     draw.line([(cx - 24, cy + 36), (cx - 24, cy + 6), (cx - 12, cy - 10), (cx - 12, cy - 36)], fill=BLACK, width=9)
     draw.line([(cx + 24, cy + 36), (cx + 24, cy + 6), (cx + 12, cy - 10), (cx + 12, cy - 36)], fill=BLACK, width=9)
 
     # Row 4: Railway Crossing, Curve Right, + Metal Materials
-    # Cell (0, 4): StVO 151 Unprotected Railway Crossing (locomotive / rail silhouette)
-    cx, cy = _draw_warn_tri_base(0, 4)
-    # Train body + cabin + smokestack + wheels
+    # Cell (0, 4): Unprotected Railway Crossing
+    cx, cy = _draw_warn_base(0, 4)
     draw.rectangle([cx - 34, cy - 4, cx + 26, cy + 22], fill=BLACK)
     draw.rectangle([cx + 4, cy - 24, cx + 26, cy - 4], fill=BLACK)
     draw.rectangle([cx - 28, cy - 22, cx - 16, cy - 4], fill=BLACK)
     draw.ellipse([cx - 28, cy + 20, cx - 12, cy + 36], fill=BLACK)
     draw.ellipse([cx - 6, cy + 20, cx + 10, cy + 36], fill=BLACK)
     draw.ellipse([cx + 12, cy + 20, cx + 28, cy + 36], fill=BLACK)
-    # Smoke puffs
     draw.ellipse([cx - 24, cy - 36, cx - 10, cy - 24], fill=BLACK)
     draw.ellipse([cx - 10, cy - 40, cx + 2, cy - 30], fill=BLACK)
 
-    # Cell (1, 4): StVO 103 Curve / Winding Road Right
-    cx, cy = _draw_warn_tri_base(1, 4)
+    # Cell (1, 4): Sharp Curve / Winding Road Right
+    cx, cy = _draw_warn_base(1, 4)
     draw.line([(cx - 12, cy + 38), (cx - 12, cy + 4), (cx + 14, cy - 14), (cx + 14, cy - 34)], fill=BLACK, width=11)
     draw.polygon([(cx + 14, cy - 46), (cx - 2, cy - 24), (cx + 30, cy - 24)], fill=BLACK)
 
@@ -1665,14 +1909,15 @@ def generate_traffic_signs_mesh(
                 triangles.append((f0, b0, f1))
                 triangles.append((f1, b0, b1))
 
-        elif sign.plate_shape == "square":
-            # Square plate (StVO 350 Pedestrian Crossing, StVO 274.1 Zone 30)
+        elif sign.plate_shape in ("square", "rect_vertical"):
+            # Square plate (StVO 350, Zone 30) or vertical rectangle (MUTCD Speed Limit)
             hw = sign.plate_width * 0.5
             hh = sign.plate_height * 0.5
             du = u_max - u_min
             dv = v_max - v_min
-            u_lo = u_min + (16.0 / 256.0) * du
-            u_hi = u_min + (240.0 / 256.0) * du
+            u_pad = 32.0 if sign.plate_shape == "rect_vertical" else 16.0
+            u_lo = u_min + (u_pad / 256.0) * du
+            u_hi = u_min + ((256.0 - u_pad) / 256.0) * du
             v_lo = v_min + (16.0 / 256.0) * dv
             v_hi = v_min + (240.0 / 256.0) * dv
             # CCW in (Y, Z) from +X viewer -> UE CW front face points along +X (oncoming driver)
@@ -1787,6 +2032,9 @@ def generate_traffic_signs_mesh(
 def inject_traffic_signs_into_opendrive(
     xodr_xml: str,
     traffic_signs: Sequence[TrafficSignItem],
+    country: str = "DE",
+    speed_unit: str = "km/h",
+    sign_region: str = "vienna",
 ) -> str:
     """
     Injects compliant OpenDRIVE <signal> elements with exact curb offsets t,
@@ -1896,6 +2144,19 @@ def inject_traffic_signs_into_opendrive(
             next_num_id += 1
         used_ids.add(raw_id)
 
+        use_mph_unit = (speed_unit or "km/h").strip().lower() == "mph"
+        sig_unit = "mph" if (xodr_type == "274" and use_mph_unit) else "km/h"
+        if xodr_type == "274" and use_mph_unit:
+            val_str = str(kmh_to_mph_plate_value(sign.value))
+
+        region_label = {
+            "vienna": "Vienna",
+            "mutcd": "MUTCD",
+            "gb": "GB",
+            "uk": "UK",
+            "jp": "JP",
+        }.get((sign_region or "vienna").strip().lower(), "Vienna")
+
         signal_elem = ET.SubElement(
             sigs_elem,
             "signal",
@@ -1907,14 +2168,14 @@ def inject_traffic_signs_into_opendrive(
                 "dynamic": "no",
                 "orientation": orient_str,
                 "zOffset": f"{sign.post_height:.2f}",
-                "country": "Germany",
+                "country": country or "DE",
                 "type": xodr_type,
                 "subtype": xodr_subtype,
                 "value": val_str,
-                "unit": "km/h",
+                "unit": sig_unit,
                 "height": f"{sign.plate_height:.2f}",
                 "width": f"{sign.plate_width:.2f}",
-                "text": f"StVO {sign.stvo_code}",
+                "text": f"{region_label} {sign.stvo_code}",
                 "hOffset": h_offset_str,
                 "pitch": "0.0",
                 "roll": "0.0",

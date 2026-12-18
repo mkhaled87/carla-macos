@@ -2248,6 +2248,110 @@ class TestHdlmJunctionContinuityAndAntiFold(unittest.TestCase):
         # For -Y sidewalk (y=-5.5), road is in +Y (90 deg), so open front (-X = yaw+180) must be 90 -> yaw = 270 deg
         self.assertAlmostEqual(by_id["2"].rotation[1], 270.0, delta=1.0)
 
+    def test_granite_curb_textures_and_procedural_sidewalk_tree_pits(self) -> None:
+        """Procedural cut-granite curbstone PBR and sidewalk tree pits emit valid 3D meshes and skip parks."""
+        from PIL import Image
+        from Util.MapBuilder import osm_curbs, osm_tree_pits
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            tex_dir = tmp / "Textures"
+            mesh_dir = tmp / "Meshes"
+
+            alb, nrm = osm_curbs.generate_granite_curb_textures(
+                tex_dir / "curb_granite.png",
+                tex_dir / "curb_granite_normal.png",
+            )
+            self.assertTrue(alb.is_file() and nrm.is_file())
+            self.assertEqual(Image.open(alb).size, (512, 512))
+            self.assertEqual(Image.open(nrm).size, (512, 512))
+
+            # One tree on a paved sidewalk and one tree inside an OSM park grass polygon
+            trees = [(10.0, 5.0, 0.15), (50.0, 50.0, 0.0)]
+            park_poly = [(40.0, 40.0), (60.0, 40.0), (60.0, 60.0), (40.0, 60.0)]
+            res = osm_tree_pits.generate_sidewalk_tree_pits(
+                tree_locations=trees,
+                carla_map=None,
+                grass_polygons=[park_poly],
+                textures_dir=tex_dir,
+                output_dir=mesh_dir,
+            )
+            m = res["metrics"]
+            self.assertEqual(m["pits_generated"], 1)
+            self.assertEqual(m["skipped_park"], 1)
+            self.assertEqual(len(res["layers"]), 3)
+            layer_names = [lyr["name"] for lyr in res["layers"]]
+            self.assertEqual(
+                layer_names,
+                ["OSM_Tree_Pits_Border", "OSM_Tree_Pits_Soil", "OSM_Tree_Pits_Grass"],
+            )
+            self.assertGreater(len(res["border"]["vertices"]), 40)
+            self.assertGreater(len(res["soil"]["vertices"]), 8)
+            self.assertGreater(len(res["grass"]["vertices"]), 200)
+            for fname in ("osm_tree_pits_border.cmesh", "osm_tree_pits_soil.cmesh", "osm_tree_pits_grass.cmesh"):
+                self.assertTrue((mesh_dir / fname).is_file(), f"Missing {fname}")
+            # Soil top triangles must face skyward (+Z) under UE CW winding: Cross(v2-v0, v1-v0).z > 0
+            sv, st = res["soil"]["vertices"], res["soil"]["triangles"]
+            for i0, i1, i2 in st:
+                a, b, c = sv[i0], sv[i1], sv[i2]
+                fz = (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+                self.assertGreater(fz, 0.0, "Soil bed triangle is inverted (must face +Z)")
+
+    def test_setback_grass_width_gating_and_skyward_winding(self) -> None:
+        """OSM_Setback_Grass fills wide sidewalk-to-building setbacks (>=2m) and skips narrow gaps (<2m)."""
+        try:
+            import carla
+        except ImportError:
+            self.skipTest("carla package not installed")
+        from Util.MapBuilder import osm_sidewalk_joints
+
+        xodr = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4" name="SetbackGrassTest" version="1.0" />
+  <road name="MainSt" length="80.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="80.0"><line /></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false"><width sOffset="0" a="2.0" b="0" c="0" d="0" /></lane>
+          <lane id="1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0" /></lane>
+        </left>
+        <center><lane id="0" type="none" level="false" /></center>
+        <right>
+          <lane id="-1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0" /></lane>
+          <lane id="-2" type="sidewalk" level="false"><width sOffset="0" a="2.0" b="0" c="0" d="0" /></lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+        cmap = carla.Map("setback_grass_test", xodr)
+        # Sidewalk outer edges sit at y = +/- 5.5 m.
+        # Building A on +Y at y in [11.5, 22.0] -> 6.0 m wide setback (MUST get grass)
+        # Building B on -Y at y in [-16.0, -6.5] -> 1.0 m narrow gap (MUST NOT get grass)
+        bldg_wide = [(10.0, 11.5), (70.0, 11.5), (70.0, 22.0), (10.0, 22.0)]
+        bldg_narrow = [(10.0, -16.0), (70.0, -16.0), (70.0, -6.5), (10.0, -6.5)]
+        res = osm_sidewalk_joints.generate_setback_grass_mesh(
+            carla_map=cmap,
+            xodr_xml_content=xodr,
+            building_polygons=[bldg_wide, bldg_narrow],
+            config=osm_sidewalk_joints.SetbackGrassConfig(min_width_m=2.0, min_area_m2=6.0),
+        )
+        self.assertGreater(res["metrics"]["polygons"], 0)
+        self.assertGreater(res["metrics"]["area_m2"], 100.0)
+        # Every top lawn vertex must lie on the +Y wide setback side (y > 4.5), NOT on the -Y narrow side
+        top_ys = [v[1] for v, n in zip(res["vertices"], res["normals"]) if n[2] > 0.5]
+        self.assertTrue(top_ys and all(y > 4.5 for y in top_ys), f"Unexpected grass on narrow side: min_y={min(top_ys):.2f}")
+        # Verify skyward winding on top triangles
+        verts, norms = res["vertices"], res["normals"]
+        for i0, i1, i2 in res["triangles"]:
+            if norms[i0][2] > 0.5 and norms[i1][2] > 0.5 and norms[i2][2] > 0.5:
+                a, b, c = verts[i0], verts[i1], verts[i2]
+                fz = (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+                self.assertGreater(fz, 0.0, "Setback grass top triangle is inverted")
+
 
 if __name__ == "__main__":
     unittest.main()

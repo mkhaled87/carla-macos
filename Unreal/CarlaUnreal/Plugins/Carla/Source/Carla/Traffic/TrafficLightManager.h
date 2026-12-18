@@ -83,6 +83,12 @@ public:
   // after more ground streams in.
   void SnapSignsToGround();
 
+  // Hides the static meshes and mesh collision of OpenDRIVE-spawned traffic
+  // signs (stop, yield, speed limit) while preserving their trigger boxes and
+  // USignComponent / USpeedLimitComponent logic (e.g. when a .carlamap bundle
+  // renders its own regional signs). Traffic light actors are left untouched.
+  void HideSpawnedTrafficSignMeshes(const FString &Reason);
+
 private:
 
   // Snap every generated sign to the ground, ignoring the generated set during

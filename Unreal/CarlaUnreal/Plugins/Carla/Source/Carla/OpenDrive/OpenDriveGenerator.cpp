@@ -628,6 +628,11 @@ void AOpenDriveGenerator::GenerateRoadMesh()
   if (!ResolvedSidewalkMaterial)
   {
     ResolvedSidewalkMaterial = LoadObject<UMaterialInterface>(
+        nullptr, TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_sidewalk_01.MI_sidewalk_01"));
+  }
+  if (!ResolvedSidewalkMaterial)
+  {
+    ResolvedSidewalkMaterial = LoadObject<UMaterialInterface>(
         nullptr, TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment"));
   }
 

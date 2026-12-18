@@ -356,10 +356,16 @@ try:
     )
     from Util.MapBuilder.osm_curbs import (
         CurbConfig,
+        GRANITE_CURB_MATERIAL_PARAMS,
         extract_sidewalk_curb_runs,
         build_sidewalk_curbs_geometry,
+        generate_granite_curb_textures,
         generate_sidewalk_curbs_mesh,
         audit_curb_metrics,
+    )
+    from Util.MapBuilder.osm_tree_pits import (
+        TreePitConfig,
+        generate_sidewalk_tree_pits,
     )
     from Util.MapBuilder.osm_utilities import (
         UtilityItem,
@@ -376,6 +382,7 @@ try:
     )
     from Util.MapBuilder.osm_traffic_signs import (
         TrafficSignItem,
+        apply_region_to_signs,
         extract_osm_traffic_signs,
         synthesize_procedural_traffic_signs,
         generate_traffic_signs_texture_atlas,
@@ -385,6 +392,10 @@ try:
         generate_traffic_sign_obstacle_geometry,
         audit_traffic_sign_metrics,
         save_traffic_signs_manifest,
+    )
+    from Util.MapBuilder.region_resolver import (
+        SUPPORTED_SIGN_REGIONS,
+        resolve_sign_region,
     )
 except ImportError:
     from cmesh import (
@@ -514,10 +525,16 @@ except ImportError:
     )
     from osm_curbs import (
         CurbConfig,
+        GRANITE_CURB_MATERIAL_PARAMS,
         extract_sidewalk_curb_runs,
         build_sidewalk_curbs_geometry,
+        generate_granite_curb_textures,
         generate_sidewalk_curbs_mesh,
         audit_curb_metrics,
+    )
+    from osm_tree_pits import (
+        TreePitConfig,
+        generate_sidewalk_tree_pits,
     )
     from osm_utilities import (
         UtilityItem,
@@ -534,6 +551,7 @@ except ImportError:
     )
     from osm_traffic_signs import (
         TrafficSignItem,
+        apply_region_to_signs,
         extract_osm_traffic_signs,
         synthesize_procedural_traffic_signs,
         generate_traffic_signs_texture_atlas,
@@ -543,6 +561,10 @@ except ImportError:
         generate_traffic_sign_obstacle_geometry,
         audit_traffic_sign_metrics,
         save_traffic_signs_manifest,
+    )
+    from region_resolver import (
+        SUPPORTED_SIGN_REGIONS,
+        resolve_sign_region,
     )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -2282,13 +2304,26 @@ def cmd_build(args: argparse.Namespace) -> int:
     curbs_file_rel = None
     osm_curbs_cfg = recipe_dict.get("osm_curbs", {"enabled": True})
     no_curbs = getattr(args, "no_curbs", False) or not osm_curbs_cfg.get("enabled", True)
+    curb_mat_override = getattr(args, "curb_material", None) or osm_curbs_cfg.get("material_preset")
+    use_granite_curb_pbr = not curb_mat_override or curb_mat_override in ("custom_pbr", "granite", "curb_granite")
+    curb_mat = "custom_pbr" if use_granite_curb_pbr else str(curb_mat_override)
+    curb_mat_params: dict[str, Any] | None = None
+    if use_granite_curb_pbr and carla_map and not no_curbs:
+        try:
+            tex_dir = bundle_dir / "Textures"
+            generate_granite_curb_textures(
+                tex_dir / "curb_granite.png",
+                tex_dir / "curb_granite_normal.png",
+            )
+            curb_mat_params = dict(GRANITE_CURB_MATERIAL_PARAMS)
+        except Exception as exc:
+            print(f"[carla-map] Warning: Failed to generate granite curb textures, falling back to 'curb': {exc}")
+            curb_mat = "curb"
+            curb_mat_params = None
 
     if carla_map and not no_curbs:
         try:
-            print(f"[carla-map] Synthesizing continuous 3D concrete curbs along sidewalk boundaries...")
-            curb_mat = getattr(args, "curb_material", None) or osm_curbs_cfg.get(
-                "material_preset", "/Game/Carla/Static/SideWalk/Curbs/MI_Curb_01.MI_Curb_01"
-            )
+            print(f"[carla-map] Synthesizing continuous 3D cut-granite curbs along sidewalk boundaries...")
             curb_cfg = CurbConfig(
                 enabled=True,
                 inner_curbs=osm_curbs_cfg.get("inner_curbs", True),
@@ -2311,13 +2346,16 @@ def cmd_build(args: argparse.Namespace) -> int:
                 cycleways=cycleways if "cycleways" in locals() and cycleways else None,
             )
             if curb_geom and curb_geom["vertices"]:
-                layers.append({
+                curb_layer: dict[str, Any] = {
                     "name": "OSM_Sidewalk_Curbs",
                     "mesh_file": "Meshes/osm_sidewalk_curbs.cmesh",
                     "semantic_label": "Sidewalks",
                     "material_preset": curb_mat,
                     "enable_collision": False,
-                })
+                }
+                if curb_mat_params is not None:
+                    curb_layer["material_params"] = dict(curb_mat_params)
+                layers.append(curb_layer)
 
                 placements_dir = bundle_dir / "Placements"
                 placements_dir.mkdir(parents=True, exist_ok=True)
@@ -2364,9 +2402,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             sj_cfg = SidewalkJointConfig()
             sj_deck_path = bundle_dir / "Meshes" / "osm_sidewalk_joints.cmesh"
             sj_curb_path = bundle_dir / "Meshes" / "osm_sidewalk_joint_curbs.cmesh"
-            sj_curb_mat = osm_curbs_cfg.get(
-                "material_preset", "/Game/Carla/Static/SideWalk/Curbs/MI_Curb_01.MI_Curb_01"
-            )
+            sj_curb_mat = curb_mat
             sj_res = generate_sidewalk_joints_mesh(
                 carla_map=carla_map,
                 xodr_xml_content=xodr_xml_content,
@@ -2387,13 +2423,16 @@ def cmd_build(args: argparse.Namespace) -> int:
                 walkable_surfaces.append((sj_res["vertices"], sj_res["triangles"], "sidewalk"))
                 sj_curbs = sj_res.get("curbs")
                 if sj_curbs and sj_curbs["vertices"]:
-                    layers.append({
+                    sj_curb_layer: dict[str, Any] = {
                         "name": "OSM_Sidewalk_Joint_Curbs",
                         "mesh_file": "Meshes/osm_sidewalk_joint_curbs.cmesh",
                         "semantic_label": "Sidewalks",
                         "material_preset": sj_curb_mat,
                         "enable_collision": False,
-                    })
+                    }
+                    if curb_mat_params is not None:
+                        sj_curb_layer["material_params"] = dict(curb_mat_params)
+                    layers.append(sj_curb_layer)
                 sjm = sj_res.get("metrics", {})
                 print(
                     f"[carla-map] Generated {sjm.get('joints', 0)} sidewalk joints "
@@ -2464,6 +2503,76 @@ def cmd_build(args: argparse.Namespace) -> int:
                             f"{apm.get('polygons', 0)} zones ({apm.get('area_m2', 0.0):.0f} m^2, "
                             f"{apm.get('vertices', 0)} verts, {apm.get('triangles', 0)} tris)."
                         )
+
+                    # 5.6c. Width-Gated Building-Setback Manicured Lawns (OSM_Setback_Grass)
+                    setback_grass_polys: list[list[tuple[float, float]]] = []
+                    osm_sg_cfg = recipe_dict.get("osm_setback_grass", {"enabled": True})
+                    no_setback_grass = getattr(args, "no_setback_grass", False) or not osm_sg_cfg.get("enabled", True)
+                    if not no_setback_grass and "ground_building_polys" in locals() and ground_building_polys:
+                        try:
+                            try:
+                                from Util.MapBuilder.osm_sidewalk_joints import (
+                                    SetbackGrassConfig,
+                                    generate_setback_grass_mesh,
+                                )
+                            except ImportError:
+                                from osm_sidewalk_joints import (  # type: ignore
+                                    SetbackGrassConfig,
+                                    generate_setback_grass_mesh,
+                                )
+
+                            sg_excl_polys: list[list[tuple[float, float]]] = []
+                            if osm_path:
+                                try:
+                                    for tp in extract_osm_terrain_polygons(osm_path):
+                                        if getattr(tp, "category", "") in ("grass", "plaza", "sand", "gravel") and len(tp.outer_nodes) >= 3:
+                                            sg_excl_polys.append([project_lat_lon(la, lo)[:2] for la, lo in tp.outer_nodes])
+                                except Exception:
+                                    pass
+
+                            sg_cfg = SetbackGrassConfig(
+                                enabled=True,
+                                min_width_m=float(osm_sg_cfg.get("min_width_m", 2.0)),
+                                max_setback_m=float(osm_sg_cfg.get("max_setback_m", 18.0)),
+                                min_area_m2=float(osm_sg_cfg.get("min_area_m2", 6.0)),
+                                material_preset=str(
+                                    osm_sg_cfg.get(
+                                        "material_preset",
+                                        "/Game/Carla/Static/GenericMaterials/Ground/MI_Grass_Cutted_Yard.MI_Grass_Cutted_Yard",
+                                    )
+                                ),
+                            )
+                            sg_path = bundle_dir / "Meshes" / "osm_setback_grass.cmesh"
+                            sg_res = generate_setback_grass_mesh(
+                                carla_map=carla_map,
+                                xodr_xml_content=xodr_xml_content,
+                                output_cmesh_path=sg_path,
+                                config=sg_cfg,
+                                sidewalk_joints_res=sj_res,
+                                sidewalk_aprons_res=ap_res,
+                                junction_fill_res=jf_res,
+                                building_polygons=list(ground_building_polys),
+                                water_polygons=water_polys_xy or None,
+                                exclude_polygons=sg_excl_polys or None,
+                                elevation_model=elevation_model if "elevation_model" in locals() else None,
+                            )
+                            if sg_res and sg_res["vertices"]:
+                                layers.append({
+                                    "name": "OSM_Setback_Grass",
+                                    "mesh_file": "Meshes/osm_setback_grass.cmesh",
+                                    "semantic_label": "Terrain",
+                                    "material_preset": sg_cfg.material_preset,
+                                    "enable_collision": True,
+                                })
+                                setback_grass_polys = sg_res.get("polygons", [])
+                                sgm = sg_res.get("metrics", {})
+                                print(
+                                    f"[carla-map] Generated building-setback lawns (OSM_Setback_Grass): "
+                                    f"{sgm.get('polygons', 0)} zones ({sgm.get('area_m2', 0.0):.0f} m^2, "
+                                    f"{sgm.get('vertices', 0)} verts, {sgm.get('triangles', 0)} tris)."
+                                )
+                        except Exception as exc:
+                            print(f"[carla-map] Warning: Setback grass processing notice: {exc}")
                 except Exception as exc:
                     print(f"[carla-map] Warning: Sidewalk apron generation notice: {exc}")
         except Exception as exc:
@@ -2607,21 +2716,36 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"[carla-map] Warning: Utilities processing notice: {exc}")
 
     # -------------------------------------------------------------------------
-    # 5.8 Physical Speed Limit & Warning Signs (StVO metal signboards)
+    # 5.8 Physical Regional Traffic Signs (Vienna / MUTCD / GB / UK / JP)
     # -------------------------------------------------------------------------
     traffic_signs_file_rel = None
+    sign_region_spec = None
+    suppress_default_sign_meshes = False
     osm_signs_cfg = recipe_dict.get("osm_traffic_signs", {"enabled": True})
     no_traffic_signs = getattr(args, "no_traffic_signs", False) or not osm_signs_cfg.get("enabled", True)
     sign_spacing = float(getattr(args, "sign_spacing", 160.0) or osm_signs_cfg.get("sign_spacing_m", 160.0))
+    sign_region_req = getattr(args, "sign_region", None) or osm_signs_cfg.get("sign_region", "auto")
 
     if osm_path and not no_traffic_signs:
         try:
-            print(f"[carla-map] Ingesting & synthesizing physical StVO traffic signs from {osm_path.name}...")
-            # 1. Generate crisp retroreflective texture atlas in Textures/
+            sign_region_spec = resolve_sign_region(
+                requested=sign_region_req,
+                xodr_xml=xodr_xml_content,
+                osm_path=osm_path,
+            )
+            print(
+                f"[carla-map] Ingesting & synthesizing regional traffic signs "
+                f"[{sign_region_spec.display_name}] from {osm_path.name}..."
+            )
+            # 1. Generate crisp retroreflective regional texture atlas in Textures/
             tex_dir = bundle_dir / "Textures"
             tex_dir.mkdir(parents=True, exist_ok=True)
             atlas_path = tex_dir / "traffic_signs_atlas.png"
-            generate_traffic_signs_texture_atlas(atlas_path)
+            generate_traffic_signs_texture_atlas(
+                atlas_path,
+                sign_region=sign_region_spec.style,
+                speed_unit=sign_region_spec.speed_unit,
+            )
 
             building_polys_for_signs = list(ground_building_polys)
 
@@ -2645,13 +2769,15 @@ def cmd_build(args: argparse.Namespace) -> int:
                 )
 
             all_traffic_signs = osm_signs + synth_signs
+            apply_region_to_signs(all_traffic_signs, sign_region=sign_region_spec.style)
 
             if all_traffic_signs:
-                # 2. 3D Metal Geometry (skip signs CARLA spawns natively via OpenDRIVE <signal>)
+                # 2. 3D Metal Geometry: render ALL regional plates (including Stop, Yield, Speed Limit)
+                #    so the bundle supplies authentic regional visuals while C++ hides its legacy US meshes.
                 sign_mesh = generate_traffic_signs_mesh(
                     all_traffic_signs,
                     atlas_relative_path="Textures/traffic_signs_atlas.png",
-                    skip_native_xodr_signs=True,
+                    skip_native_xodr_signs=False,
                 )
                 if sign_mesh["vertices"]:
                     cmesh_filename = "Meshes/osm_traffic_signs.cmesh"
@@ -2671,15 +2797,20 @@ def cmd_build(args: argparse.Namespace) -> int:
                         "material_params": sign_mesh["material_params"],
                         "enable_collision": True,
                     })
+                    suppress_default_sign_meshes = True
 
                 # 3. Obstacle geometry for Recast NavMesh
                 sign_obs = generate_traffic_sign_obstacle_geometry(all_traffic_signs)
                 for obs_v, obs_t in sign_obs:
                     obstacle_surfaces.append((obs_v, obs_t))
 
-                # 4. Synchronize OpenDRIVE <signals> with curb-aligned t offset
+                # 4. Synchronize OpenDRIVE <signals> with curb-aligned t offset and regional metadata
                 xodr_xml_content = inject_traffic_signs_into_opendrive(
-                    xodr_xml_content, all_traffic_signs
+                    xodr_xml_content,
+                    all_traffic_signs,
+                    country=sign_region_spec.country,
+                    speed_unit=sign_region_spec.speed_unit,
+                    sign_region=sign_region_spec.style,
                 )
                 final_xodr_path.write_text(xodr_xml_content, encoding="utf-8")
                 try:
@@ -2696,7 +2827,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
                 s_metrics = audit_traffic_sign_metrics(all_traffic_signs, sign_mesh)
                 print(
-                    f"[carla-map] Generated {s_metrics['total_signs']} StVO traffic signs: "
+                    f"[carla-map] Generated {s_metrics['total_signs']} regional traffic signs "
+                    f"({sign_region_spec.display_name}): "
                     f"{s_metrics['counts_by_type'].get('speed_limit', 0)} speed limits, "
                     f"{s_metrics['counts_by_type'].get('stop', 0)} stop signs, "
                     f"{s_metrics['counts_by_type'].get('yield', 0)} yield signs, "
@@ -3417,6 +3549,55 @@ def cmd_build(args: argparse.Namespace) -> int:
     placements.extend([g for g in prop_placements if g.get("transforms")])
 
     # -------------------------------------------------------------------------
+    # 9b. Procedural Granite Sidewalk Tree Pits (Baumscheiben) & Short 3D Grass
+    # -------------------------------------------------------------------------
+    osm_tree_pits_cfg = recipe_dict.get("osm_tree_pits", {"enabled": True})
+    no_tree_pits = getattr(args, "no_tree_pits", False) or not osm_tree_pits_cfg.get("enabled", True)
+    if not no_tree_pits and not no_vegetation and prop_placements:
+        try:
+            final_tree_locs: list[tuple[float, float, float]] = []
+            for grp in prop_placements:
+                ap_low = str(grp.get("asset_path", "")).lower()
+                if "/trees/" in ap_low:
+                    for tf in grp.get("transforms", []):
+                        loc = tf.get("location")
+                        if loc and len(loc) >= 3:
+                            final_tree_locs.append((float(loc[0]), float(loc[1]), float(loc[2])))
+
+            if final_tree_locs:
+                grass_polys_for_pits: list[list[tuple[float, float]]] = []
+                if osm_path:
+                    try:
+                        for tp in extract_osm_terrain_polygons(osm_path):
+                            if getattr(tp, "category", "") == "grass" and len(tp.outer_nodes) >= 3:
+                                grass_polys_for_pits.append([project_lat_lon(la, lo)[:2] for la, lo in tp.outer_nodes])
+                    except Exception:
+                        pass
+                if "setback_grass_polys" in locals() and setback_grass_polys:
+                    grass_polys_for_pits.extend(setback_grass_polys)
+
+                pit_cfg = TreePitConfig(enabled=True)
+                pit_res = generate_sidewalk_tree_pits(
+                    tree_locations=final_tree_locs,
+                    carla_map=carla_map,
+                    grass_polygons=grass_polys_for_pits or None,
+                    building_polygons=list(ground_building_polys) if "ground_building_polys" in locals() else None,
+                    textures_dir=bundle_dir / "Textures",
+                    output_dir=bundle_dir / "Meshes",
+                    config=pit_cfg,
+                )
+                if pit_res["layers"]:
+                    layers.extend(pit_res["layers"])
+                    pm = pit_res["metrics"]
+                    print(
+                        f"[carla-map] Generated {pm['pits_generated']} procedural granite sidewalk tree pits "
+                        f"with soil & short 3D grass (skipped: {pm['skipped_park']} park, "
+                        f"{pm['skipped_unpaved']} off-sidewalk, {pm['skipped_narrow']} tight)."
+                    )
+        except Exception as exc:
+            print(f"[carla-map] Warning: Sidewalk tree pits processing notice: {exc}")
+
+    # -------------------------------------------------------------------------
     # 10. Generate carla-map.json Manifest
     # -------------------------------------------------------------------------
     od_params = recipe_dict.get("opendrive_parameters", {})
@@ -3475,6 +3656,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         manifest["utilities_file"] = utilities_file_rel
     if traffic_signs_file_rel:
         manifest["traffic_signs_file"] = traffic_signs_file_rel
+    if sign_region_spec is not None:
+        manifest["sign_region"] = sign_region_spec.style
+        manifest["sign_country"] = sign_region_spec.country
+        manifest["sign_speed_unit"] = sign_region_spec.speed_unit
+    if suppress_default_sign_meshes:
+        manifest["suppress_default_sign_meshes"] = True
     if models_3d_file_rel:
         manifest["models_3d_file"] = models_3d_file_rel
 
@@ -3749,7 +3936,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
-        # Physical Speed Limit & Warning Signs (StVO metal signboards)
+        # Physical Regional Traffic Signs
         signs_rel = manifest.get("traffic_signs_file")
         if signs_rel and (bundle_dir / signs_rel).is_file():
             try:
@@ -3759,9 +3946,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 by_type = metrics.get("counts_by_type", {})
                 by_subtype = metrics.get("counts_by_subtype", {})
                 sp_clear = metrics.get("spatial_clearance", {})
-                print(f"\nPhysical Speed Limit & Warning Signs (StVO):")
+                s_reg = manifest.get("sign_region", "vienna")
+                s_ctry = manifest.get("sign_country", "DE")
+                s_unit = manifest.get("sign_speed_unit", "km/h")
+                s_supp = manifest.get("suppress_default_sign_meshes", False)
+                print(f"\nPhysical Traffic Signs ({s_reg.upper()} / {s_ctry} / {s_unit}):")
                 print(f"  Total Signs      : {tot_s:,} metal signboards ({by_type.get('speed_limit', 0)} speed limit, {by_type.get('stop', 0)} stop, {by_type.get('yield', 0)} yield, {by_type.get('priority_road', 0)} priority)")
-                print(f"  Speed Breakdown  : 30 km/h: {by_subtype.get('30', 0)}, 50 km/h: {by_subtype.get('50', 0)}, 60 km/h: {by_subtype.get('60', 0)}")
+                print(f"  Speed Breakdown  : 30: {by_subtype.get('30', 0)}, 50: {by_subtype.get('50', 0)}, 60: {by_subtype.get('60', 0)} (suppress default US meshes: {s_supp})")
                 print(f"  Spatial Clearance: Min curb setback {sp_clear.get('min_curb_setback_m', 0.60):.2f}m, zero driving-lane encroachment: {sp_clear.get('zero_driving_lane_encroachment', True)}")
             except Exception:
                 pass
@@ -4313,6 +4504,8 @@ def main() -> int:
     p_build.add_argument("--no-all-junctions-tl", action="store_true", help="Disable automatic traffic light generation on all junctions during Osm2Odr conversion")
     p_build.add_argument("--no-crosswalks", action="store_true", help="Disable extraction and generation of pedestrian crosswalks and zebra markings")
     p_build.add_argument("--no-vegetation", action="store_true", help="Disable procedural 3D urban vegetation, avenue trees, and park foliage")
+    p_build.add_argument("--no-tree-pits", action="store_true", help="Disable procedural granite sidewalk tree pits and short 3D grass around street trees")
+    p_build.add_argument("--no-setback-grass", action="store_true", help="Disable manicured grass lawn infill in wide sidewalk-to-building setback zones")
     p_build.add_argument("--satellite-imagery", action="store_true", help="Enable online aerial/satellite imagery fetch even without --satellite-image or a companion *_satellite.{jpg,png}")
     p_build.add_argument("--no-satellite-imagery", action="store_true", help="Disable satellite and aerial orthophoto analysis")
     p_build.add_argument("--satellite-image", help="Direct path to custom aerial orthophoto image file (.jpg, .png, .tif)")
@@ -4330,7 +4523,8 @@ def main() -> int:
     p_build.add_argument("--no-storm-drains", action="store_true", help="Disable procedural curb-side rain/storm drain grates")
     p_build.add_argument("--no-manholes", action="store_true", help="Disable procedural cast-iron road manhole covers")
     p_build.add_argument("--hydrant-spacing", type=float, default=120.0, help="Spacing for procedural fire hydrants in meters (default: 120.0)")
-    p_build.add_argument("--no-traffic-signs", action="store_true", help="Disable physical StVO speed limit and warning signs")
+    p_build.add_argument("--no-traffic-signs", action="store_true", help="Disable physical regional traffic signs")
+    p_build.add_argument("--sign-region", choices=list(SUPPORTED_SIGN_REGIONS), default=None, help="Regional traffic sign style: auto (detect from map coordinates), vienna (Europe), mutcd (US/CA/AU), gb (China), uk (United Kingdom), or jp (Japan)")
     p_build.add_argument("--sign-spacing", type=float, default=160.0, help="Spacing for procedural speed limit signs in meters (default: 160.0)")
 
     # inspect

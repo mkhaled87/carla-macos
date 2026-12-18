@@ -82,7 +82,88 @@ class CurbConfig:
     gutter_elevation: float = 0.012    # Gutter channel offset (+1.2cm above road)
     submerge_depth: float = 0.08       # Foundation drop depth (-8cm below road)
     step: float = 0.5                  # Longitudinal sampling interval (meters)
-    material_preset: str = "/Game/Carla/Static/SideWalk/Curbs/MI_Curb_01.MI_Curb_01"
+    material_preset: str = "custom_pbr"
+
+
+GRANITE_CURB_MATERIAL_PARAMS: dict[str, Any] = {
+    "albedo_texture_path": "Textures/curb_granite.png",
+    "normal_texture_path": "Textures/curb_granite_normal.png",
+    "base_color": [210, 208, 204],
+    "roughness": 0.90,
+    "metallic": 0.0,
+    "specular": 0.35,
+}
+
+
+def generate_granite_curb_textures(
+    albedo_path: Path | str,
+    normal_path: Path | str,
+    size: int = 512,
+) -> tuple[Path, Path]:
+    """
+    Generates seamless 512x512 cut-granite curbstone PBR textures (albedo + normal):
+      - U axis runs along the curb length (0..1 = 2.0 m -> two 1.0 m granite blocks
+        separated by recessed dark mortar joints).
+      - V axis runs across the curb profile faces.
+      - Multi-octave mineral grain, weathering mottling, and subtle normal relief.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    albedo_out = Path(albedo_path)
+    normal_out = Path(normal_path)
+    albedo_out.parent.mkdir(parents=True, exist_ok=True)
+    normal_out.parent.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(42)
+    W = H = int(size)
+
+    def _tile_noise(scale_x: int, scale_y: int, amp: float) -> np.ndarray:
+        g = rng.normal(0.0, amp, (scale_y, scale_x)).astype(np.float32)
+        img = Image.fromarray(np.clip(g * 0.5 + 128.0, 0, 255).astype(np.uint8))
+        img = img.resize((W, H), Image.Resampling.BICUBIC)
+        return (np.asarray(img, dtype=np.float32) - 128.0) * 2.0
+
+    base = np.full((H, W), 148.0, dtype=np.float32)
+    base += _tile_noise(8, 8, 12.0)       # broad weathering mottling
+    base += _tile_noise(32, 32, 9.0)      # medium concrete/granite variation
+    base += _tile_noise(128, 128, 7.5)    # coarse granite grain
+    base += rng.normal(0.0, 11.0, (H, W)).astype(np.float32)  # quartz/biotite flecks
+
+    # Two 1.0 m cut-granite blocks per U=1.0 tile -> mortar seams at x=0 and x=W//2
+    joint_scale = max(1, W // 512)
+    for jx in (0, W // 2):
+        for dx in range(-4 * joint_scale, 5 * joint_scale):
+            col = (jx + dx) % W
+            adx = abs(dx) / float(joint_scale)
+            if adx <= 1.2:
+                base[:, col] -= 52.0
+            elif adx <= 2.2:
+                base[:, col] -= 22.0
+            elif adx <= 3.2:
+                base[:, col] += 6.0
+
+    r = np.clip(base * 1.01 + rng.normal(0.0, 2.5, (H, W)), 45, 225)
+    g = np.clip(base * 1.00 + rng.normal(0.0, 2.5, (H, W)), 45, 225)
+    b = np.clip(base * 0.97 + rng.normal(0.0, 2.5, (H, W)), 45, 225)
+    rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    Image.fromarray(rgb).save(albedo_out)
+
+    h_img = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8)).filter(
+        ImageFilter.GaussianBlur(radius=0.8)
+    )
+    hf = np.asarray(h_img, dtype=np.float32)
+    gx = (np.roll(hf, -1, axis=1) - np.roll(hf, 1, axis=1)) * 0.65
+    gy = (np.roll(hf, -1, axis=0) - np.roll(hf, 1, axis=0)) * 0.65
+    gz = np.full_like(hf, 28.0)
+    nlen = np.sqrt(gx * gx + gy * gy + gz * gz)
+    nx = (-gx / nlen * 0.5 + 0.5) * 255.0
+    ny = (-gy / nlen * 0.5 + 0.5) * 255.0
+    nz = (gz / nlen * 0.5 + 0.5) * 255.0
+    norm_rgb = np.stack([nx, ny, nz], axis=-1).clip(0, 255).astype(np.uint8)
+    Image.fromarray(norm_rgb).save(normal_out)
+
+    return albedo_out, normal_out
 
 
 def _dist_pt_seg(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
@@ -446,6 +527,10 @@ def build_sidewalk_curbs_geometry(
             cham_norms: list[tuple[float, float, float]] = []
             u_vals: list[float] = []
 
+            curb_overhang = 0.015  # 1.5cm outward overhang wraps OpenDRIVE sidewalk edge cleanly
+            back_in = max(0.02, W_curb_top - curb_overhang)
+            face_out = curb_overhang + B  # 4.5cm outward vertical face below 45-deg chamfer
+
             for p in run:
                 in_x = p.x + 0.5 * p.lane_width * p.inner_ux
                 in_y = p.y + 0.5 * p.lane_width * p.inner_uy
@@ -455,13 +540,13 @@ def build_sidewalk_curbs_geometry(
 
                 p_gut_out.append((in_x + W_gutter * p.inner_ux, in_y + W_gutter * p.inner_uy, zg))
                 p_gut_drop.append((in_x + W_gutter * p.inner_ux, in_y + W_gutter * p.inner_uy, zb))
-                p_gut_in.append((in_x + 0.01 * p.inner_ux, in_y + 0.01 * p.inner_uy, zg))
-                p_cham_bot.append((in_x + 0.01 * p.inner_ux, in_y + 0.01 * p.inner_uy, zt - B))
-                p_cham_top.append((in_x - B * p.inner_ux, in_y - B * p.inner_uy, zt))
-                p_back_top.append((in_x - W_curb_top * p.inner_ux, in_y - W_curb_top * p.inner_uy, zt))
+                p_gut_in.append((in_x + face_out * p.inner_ux, in_y + face_out * p.inner_uy, zg))
+                p_cham_bot.append((in_x + face_out * p.inner_ux, in_y + face_out * p.inner_uy, zt - B))
+                p_cham_top.append((in_x + curb_overhang * p.inner_ux, in_y + curb_overhang * p.inner_uy, zt))
+                p_back_top.append((in_x - back_in * p.inner_ux, in_y - back_in * p.inner_uy, zt))
                 in_norms.append((p.inner_ux, p.inner_uy, 0.0))
                 cham_norms.append((p.inner_ux * 0.7071, p.inner_uy * 0.7071, 0.7071))
-                u_vals.append(p.s * 2.0)
+                u_vals.append(p.s * 0.5)
 
             uv0 = [(u, 0.0) for u in u_vals]
             # Face 1: Gutter Channel
@@ -476,13 +561,12 @@ def build_sidewalk_curbs_geometry(
             _append_oriented_strip(p_cham_top, p_back_top, up_norms, uv0, [(u, 0.5) for u in u_vals])
 
         # ---------------------------------------------------------------------
-        # 2. Outer Curb (Terrain / Lawn / Plaza facing) — 2 shared-vertex strips
+        # 2. Outer Sidewalk Foundation Skirt (building/apron side — NO top curb strip)
         # ---------------------------------------------------------------------
         if config.outer_curbs:
             outer_curbs_count += 1
             p_out_bot: list[tuple[float, float, float]] = []
             p_out_top: list[tuple[float, float, float]] = []
-            p_out_back: list[tuple[float, float, float]] = []
             out_norms: list[tuple[float, float, float]] = []
             u_vals_o: list[float] = []
 
@@ -490,24 +574,23 @@ def build_sidewalk_curbs_geometry(
                 vx, vy = -p.inner_ux, -p.inner_uy
                 out_x = p.x + 0.5 * p.lane_width * vx
                 out_y = p.y + 0.5 * p.lane_width * vy
-                zt = p.z + z_top_off
+                # Tuck top of vertical skirt 4mm below sidewalk/apron top so no dark line shows on pavement
+                zt_skirt = p.z + z_top_off - 0.004
                 zb = p.z + z_bot_off
 
-                p_out_bot.append((out_x + 0.02 * vx, out_y + 0.02 * vy, zb))
-                p_out_top.append((out_x + 0.02 * vx, out_y + 0.02 * vy, zt))
-                p_out_back.append((out_x - W_outer * vx, out_y - W_outer * vy, zt))
+                p_out_bot.append((out_x, out_y, zb))
+                p_out_top.append((out_x, out_y, zt_skirt))
                 out_norms.append((vx, vy, 0.0))
-                u_vals_o.append(p.s * 2.0)
+                u_vals_o.append(p.s * 0.5)
 
             uv0_o = [(u, 0.0) for u in u_vals_o]
-            # Vertical Skirt Dropping into Ground
+            # Vertical Foundation Skirt Dropping into Ground (prevents floating outer edges without apron)
             _append_oriented_strip(p_out_bot, p_out_top, out_norms, uv0_o, [(u, 1.0) for u in u_vals_o])
-            # Horizontal Outer Border
-            _append_oriented_strip(p_out_top, p_out_back, up_norms, uv0_o, [(u, 0.5) for u in u_vals_o])
 
         # ---------------------------------------------------------------------
-        # 3. Transverse End Caps (Watertight run ends)
+        # 3. Transverse End Caps (Watertight run ends — vertical, flush with curb face)
         # ---------------------------------------------------------------------
+        curb_overhang_cap = 0.015
         for endpoint, neighbor, is_start in [(run[0], run[1], True), (run[-1], run[-2], False)]:
             xe, ye, ze, we = endpoint.x, endpoint.y, endpoint.z, endpoint.lane_width
             uxe, uye = endpoint.inner_ux, endpoint.inner_uy
@@ -515,12 +598,14 @@ def build_sidewalk_curbs_geometry(
             in_x, in_y = xe + 0.5 * we * uxe, ye + 0.5 * we * uye
             out_x, out_y = xe + 0.5 * we * vxe, ye + 0.5 * we * vye
             z_te = ze + z_top_off
+            z_ge = ze + z_gut_off
             z_be = ze + z_bot_off
 
-            p_in_bot = (in_x + W_gutter * uxe, in_y + W_gutter * uye, z_be)
-            p_in_top = (in_x + 0.01 * uxe, in_y + 0.01 * uye, z_te)
-            p_out_top = (out_x + 0.02 * vxe, out_y + 0.02 * vye, z_te)
-            p_out_bot = (out_x + 0.02 * vxe, out_y + 0.02 * vye, z_be)
+            # Main vertical sidewalk/curb end-cap flush with curb top overhang (no diagonal fin over gutter!)
+            p_in_bot = (in_x + curb_overhang_cap * uxe, in_y + curb_overhang_cap * uye, z_be)
+            p_in_top = (in_x + curb_overhang_cap * uxe, in_y + curb_overhang_cap * uye, z_te)
+            p_out_top = (out_x, out_y, z_te - 0.004)
+            p_out_bot = (out_x, out_y, z_be)
 
             # Outward longitudinal normal points away from neighbor
             tx = xe - neighbor.x
@@ -530,8 +615,18 @@ def build_sidewalk_curbs_geometry(
             _append_oriented_quad(
                 p_in_bot, p_in_top, p_out_top, p_out_bot,
                 norm_cap,
-                [(0.0, 0.0), (0.0, 1.0), (we, 1.0), (we, 0.0)],
+                [(0.0, 0.0), (0.0, 0.5), (we * 0.5, 0.5), (we * 0.5, 0.0)],
             )
+            # Low-profile vertical gutter end-cap (flush at gutter height z_ge, never protrudes above road)
+            if config.inner_curbs:
+                p_gut_out_bot = (in_x + W_gutter * uxe, in_y + W_gutter * uye, z_be)
+                p_gut_out_top = (in_x + W_gutter * uxe, in_y + W_gutter * uye, z_ge)
+                p_gut_in_top = (in_x + curb_overhang_cap * uxe, in_y + curb_overhang_cap * uye, z_ge)
+                _append_oriented_quad(
+                    p_gut_out_bot, p_gut_out_top, p_gut_in_top, p_in_bot,
+                    norm_cap,
+                    [(0.0, 0.0), (0.0, 0.2), (W_gutter * 0.5, 0.2), (W_gutter * 0.5, 0.0)],
+                )
 
     metrics = {
         "sidewalk_runs": len(runs),
